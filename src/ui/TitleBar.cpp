@@ -24,8 +24,9 @@ TitleBar::TitleBar(QWidget* parent)
     layout->setSpacing(10);
 
     auto* brandMark = new QLabel(this);
-    brandMark->setPixmap(QIcon(QStringLiteral(":/icons/app.png")).pixmap(28, 28));
-    brandMark->setFixedSize(30, 30);
+    brandMark->setPixmap(QIcon(QStringLiteral(":/icons/app.png")).pixmap(34, 34));
+    brandMark->setFixedSize(34, 34);
+    brandMark->setAlignment(Qt::AlignCenter);
     brandMark->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     layout->addWidget(brandMark, 0, Qt::AlignVCenter);
 
