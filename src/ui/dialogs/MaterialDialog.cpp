@@ -9,9 +9,15 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPainter>
+#include <QPainterPath>
 #include <QShowEvent>
 #include <QVBoxLayout>
 #include <QWindow>
+
+#ifdef Q_OS_WIN
+#include <dwmapi.h>
+#include <windows.h>
+#endif
 
 MaterialDialog::MaterialDialog(QWidget* parent, const QString& title, const QString& subtitle)
     : QDialog(parent)
@@ -129,7 +135,14 @@ void MaterialDialog::clearError()
 void MaterialDialog::paintEvent(QPaintEvent*)
 {
     QPainter painter(this);
-    painter.fillRect(rect(), pal().backdrop);
+    if (m_backdropRadius > 0.0) {
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath path;
+        path.addRoundedRect(QRectF(rect()), m_backdropRadius, m_backdropRadius);
+        painter.fillPath(path, pal().backdrop);
+    } else {
+        painter.fillRect(rect(), pal().backdrop);
+    }
 }
 
 void MaterialDialog::showEvent(QShowEvent* event)
@@ -138,9 +151,51 @@ void MaterialDialog::showEvent(QShowEvent* event)
     QDialog::showEvent(event);
 }
 
+QWidget* MaterialDialog::hostWindow() const
+{
+    QWidget* candidate = parentWidget();
+    while (candidate) {
+        QWidget* top = candidate->window();
+        if (!top || !qobject_cast<MaterialDialog*>(top))
+            return top;
+        candidate = top->parentWidget();
+    }
+    return nullptr;
+}
+
+qreal MaterialDialog::computeBackdropCornerRadius() const
+{
+    QWidget* host = hostWindow();
+    if (!host || host->isMaximized() || host->isFullScreen())
+        return 0.0;
+
+#ifdef Q_OS_WIN
+    if (!host->testAttribute(Qt::WA_WState_Created))
+        return 0.0;
+    const HWND hwnd = reinterpret_cast<HWND>(host->internalWinId());
+    if (!hwnd)
+        return 0.0;
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+    int preference = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+                                        &preference, sizeof(preference)))) {
+        if (preference == 1)  // DWMWCP_DONOTROUND
+            return 0.0;
+        if (preference == 3)  // DWMWCP_ROUNDSMALL
+            return 4.0;
+        // DWMWCP_DEFAULT (0) and DWMWCP_ROUND (2) both use an 8 DIP radius on Windows 11.
+        return 8.0;
+    }
+#endif
+    return 0.0;
+}
+
 void MaterialDialog::positionOverParent()
 {
-    QWidget* parentWindow = parentWidget() ? parentWidget()->window() : nullptr;
+    QWidget* parentWindow = hostWindow();
+    m_backdropRadius = computeBackdropCornerRadius();
     if (!parentWindow)
         return;
     const QPoint globalTopLeft = parentWindow->mapToGlobal(QPoint(0, 0));

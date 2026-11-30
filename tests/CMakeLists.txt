@@ -89,6 +89,9 @@ nyanq_add_test(test_message_dialog
         ${CMAKE_CURRENT_SOURCE_DIR}/../resources/resources.qrc
     LIBS Qt6::Widgets Qt6::Gui
 )
+if(WIN32)
+    target_link_libraries(test_message_dialog PRIVATE dwmapi)
+endif()
 
 nyanq_add_test(test_script_engine
     SOURCES

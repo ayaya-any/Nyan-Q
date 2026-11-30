@@ -24,6 +24,7 @@ public:
     void setSubtitle(const QString& text);
     void setErrorText(const QString& text);
     void clearError();
+    qreal backdropCornerRadius() const { return m_backdropRadius; }
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -32,6 +33,8 @@ protected:
     virtual void requestClose();
 
 private:
+    QWidget* hostWindow() const;
+    qreal computeBackdropCornerRadius() const;
     void positionOverParent();
 
     M3Card* m_surface = nullptr;
@@ -43,4 +46,5 @@ private:
     QHBoxLayout* m_footerLayout = nullptr;
     M3Button* m_primary = nullptr;
     int m_width = 500;
+    qreal m_backdropRadius = 0.0;
 };
