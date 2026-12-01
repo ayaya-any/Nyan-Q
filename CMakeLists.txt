@@ -143,6 +143,7 @@ set(NYANQ_SOURCES
     src/core/MihomoProcess.cpp
     src/core/MihomoApi.cpp
     src/core/NetworkProbe.cpp
+    src/core/UpdateChecker.cpp
     src/core/SystemProxy.cpp
     src/core/ClashController.cpp
     src/service/ServiceClient.cpp
@@ -184,6 +185,7 @@ set(NYANQ_SOURCES
     src/ui/dialogs/ProfileDialog.cpp
     src/ui/dialogs/ConfirmDialog.cpp
     src/ui/dialogs/ScriptDialogs.cpp
+    src/ui/dialogs/UpdateDialog.cpp
 
     resources/resources.qrc
 )

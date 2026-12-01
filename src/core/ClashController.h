@@ -7,6 +7,7 @@
 #include "core/SettingsStore.h"
 #include "core/SystemProxy.h"
 #include "core/Types.h"
+#include "core/UpdateChecker.h"
 #include "scripts/ConfigComposer.h"
 #include "scripts/ScriptManager.h"
 
@@ -42,6 +43,10 @@ public:
     const ProfileStore* profileStore() const { return &m_profiles; }
     NetworkProbe* networkProbe() { return &m_networkProbe; }
     const NetworkProbe* networkProbe() const { return &m_networkProbe; }
+    UpdateChecker* updateChecker() { return &m_updater; }
+    const UpdateChecker* updateChecker() const { return &m_updater; }
+    bool hasAvailableUpdate() const { return m_updater.hasAvailableUpdate(); }
+    cq::UpdateInfo availableUpdate() const { return m_updater.availableUpdate(); }
     nq::scripts::ScriptManager* scriptManager() { return &m_scripts; }
     const nq::scripts::ScriptManager* scriptManager() const { return &m_scripts; }
     nq::scripts::ConfigComposer* configComposer() { return &m_composer; }
@@ -91,6 +96,8 @@ public slots:
     void refreshProfile(const QString& id);
     void removeProfile(const QString& id);
     void activateProfile(const QString& id);
+    void checkForUpdates(bool manual = true);
+    void skipUpdateVersion(const QString& version);
 
 signals:
     void stateChanged(cq::CoreState state);
@@ -109,6 +116,9 @@ signals:
     void delayUpdated(const QString& node, int delayMs);
     void logAdded(const cq::LogEntry& entry);
     void notification(const QString& message, bool error);
+    void updateAvailable(const cq::UpdateInfo& info, bool manual);
+    void updateCheckUpToDate(bool manual);
+    void updateCheckFailed(const QString& message, bool manual);
 
 private:
     void wire();
@@ -134,6 +144,7 @@ private:
     void syncSystemProxy(bool enabled);
     void persistSystemProxyPreference(bool enabled);
     void maybeAutoUpdateSubscription();
+    void maybeAutoCheckUpdate();
     void updateMemoryUsage();
     void scheduleConfigReload();
     void performConfigReload();
@@ -156,12 +167,14 @@ private:
     MihomoProcess m_process;
     MihomoApi m_api;
     NetworkProbe m_networkProbe;
+    UpdateChecker m_updater;
     SystemProxy m_systemProxy;
 
     QTimer m_probeTimer;
     QTimer m_startupTimer;
     QTimer m_statsTimer;
     QTimer m_subscriptionTimer;
+    QTimer m_updateTimer;
     QTimer m_demoTimer;
     QTimer m_configReloadTimer;
     QTimer m_memoryTimer;

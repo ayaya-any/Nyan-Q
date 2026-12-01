@@ -7,6 +7,7 @@
 class QAbstractButton;
 class QButtonGroup;
 class QLabel;
+class M3Button;
 class M3Card;
 class M3IconLabel;
 
@@ -21,11 +22,14 @@ public:
     void setCoreVersion(const QString& version);
     void setActiveProfileName(const QString& name);
     void setStats(const cq::SessionStats& stats);
+    void setAvailableUpdateVersion(const QString& version);
     int currentPage() const;
     QSize sizeHint() const override;
 
 signals:
     void pageSelected(int index);
+    void updateRequested();
+    void repositoryRequested();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -44,6 +48,7 @@ private:
     QLabel* m_stateLabel = nullptr;
     QLabel* m_profileName = nullptr;
     QLabel* m_sessionLabel = nullptr;
+    M3Button* m_updateButton = nullptr;
     QLabel* m_versionLabel = nullptr;
     cq::CoreState m_state = cq::CoreState::Stopped;
     cq::SessionStats m_stats;

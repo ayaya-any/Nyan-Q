@@ -58,6 +58,15 @@ cq::AppSettings SettingsStore::load()
     settings.closeToTray =
         ini.value(QStringLiteral("behavior/closeToTray"), settings.closeToTray).toBool();
 
+    settings.autoCheckUpdate =
+        ini.value(QStringLiteral("update/autoCheck"), settings.autoCheckUpdate).toBool();
+    settings.skippedUpdateVersion =
+        ini.value(QStringLiteral("update/skippedVersion"), QString()).toString().trimmed();
+    settings.updateEtag =
+        ini.value(QStringLiteral("update/etag"), QString()).toString().trimmed();
+    settings.lastUpdateCheckAt =
+        ini.value(QStringLiteral("update/lastCheckAt"), 0).toLongLong();
+
     settings.theme = ini.value(QStringLiteral("appearance/theme"), settings.theme).toString();
     if (settings.theme != QStringLiteral("light") && settings.theme != QStringLiteral("system"))
         settings.theme = QStringLiteral("dark");
@@ -111,6 +120,11 @@ void SettingsStore::save(const cq::AppSettings& settings)
     ini.setValue(QStringLiteral("behavior/autoLaunch"), settings.autoLaunch);
     ini.setValue(QStringLiteral("behavior/startMinimized"), settings.startMinimized);
     ini.setValue(QStringLiteral("behavior/closeToTray"), settings.closeToTray);
+
+    ini.setValue(QStringLiteral("update/autoCheck"), settings.autoCheckUpdate);
+    ini.setValue(QStringLiteral("update/skippedVersion"), settings.skippedUpdateVersion);
+    ini.setValue(QStringLiteral("update/etag"), settings.updateEtag);
+    ini.setValue(QStringLiteral("update/lastCheckAt"), settings.lastUpdateCheckAt);
 
     ini.setValue(QStringLiteral("appearance/theme"), settings.theme);
     ini.sync();

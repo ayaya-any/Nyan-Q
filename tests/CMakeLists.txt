@@ -55,6 +55,21 @@ nyanq_add_test(test_profile_store
     LIBS Qt6::Network
 )
 
+nyanq_add_test(test_update_checker
+    SOURCES
+        test_update_checker.cpp
+        http_test_server.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/UpdateChecker.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/app/AppPaths.cpp
+    LIBS Qt6::Network
+)
+target_compile_definitions(test_update_checker PRIVATE
+    NYANQ_VERSION="${PROJECT_VERSION}"
+)
+if(WIN32)
+    target_link_libraries(test_update_checker PRIVATE shell32)
+endif()
+
 nyanq_add_test(test_yaml_document
     SOURCES
         test_yaml_document.cpp

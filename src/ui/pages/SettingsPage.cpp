@@ -296,6 +296,45 @@ void SettingsPage::buildUi()
     m_aboutKernelPill->setTone(M3Pill::Tone::Neutral);
     aboutRowLayout->addWidget(m_aboutKernelPill, 0, Qt::AlignVCenter);
     aboutLayout->addWidget(aboutRow);
+
+    m_autoCheckUpdate = makeSwitch(about);
+    addRow(aboutLayout, about, QStringLiteral("自动检查更新"),
+           QStringLiteral("启动时自动从 GitHub 检测新版本发布"),
+           QStringLiteral("system_update"), m_autoCheckUpdate, true);
+
+    auto* updateTrailing = new QWidget(about);
+    auto* updateTrailingLayout = new QHBoxLayout(updateTrailing);
+    updateTrailingLayout->setContentsMargins(0, 0, 0, 0);
+    updateTrailingLayout->setSpacing(8);
+    m_updatePill = new M3Pill(QString(), updateTrailing);
+    m_updatePill->setTone(M3Pill::Tone::Primary);
+    m_updatePill->setDot(true);
+    m_updatePill->hide();
+    updateTrailingLayout->addWidget(m_updatePill, 0, Qt::AlignVCenter);
+    m_checkUpdateButton =
+        new M3Button(QStringLiteral("检查更新"), M3Button::Variant::Tonal, updateTrailing);
+    m_checkUpdateButton->setIconText(QStringLiteral("refresh"));
+    m_checkUpdateButton->setCompact(true);
+    updateTrailingLayout->addWidget(m_checkUpdateButton, 0, Qt::AlignVCenter);
+    m_updateRow = addRow(aboutLayout, about, QStringLiteral("软件更新"),
+                         QStringLiteral("当前版本 v%1").arg(AppPaths::appVersion()),
+                         QStringLiteral("update"), updateTrailing, true);
+    connect(m_checkUpdateButton, &QAbstractButton::clicked, this, [this] {
+        if (!m_controller)
+            return;
+        if (m_controller->hasAvailableUpdate())
+            emit showUpdateRequested();
+        else
+            m_controller->checkForUpdates(true);
+    });
+
+    auto* repoButton = new M3Button(QStringLiteral("打开 GitHub"), M3Button::Variant::Tonal, about);
+    repoButton->setIconText(QStringLiteral("open_in_new"));
+    repoButton->setCompact(true);
+    addRow(aboutLayout, about, QStringLiteral("项目仓库"), AppPaths::repositoryUrl(),
+           QStringLiteral("code"), repoButton, true);
+    connect(repoButton, &QAbstractButton::clicked, this, &SettingsPage::openRepository);
+
     m_sections->addStretch(1);
 
     connect(m_save, &QAbstractButton::clicked, this, &SettingsPage::apply);
@@ -310,6 +349,7 @@ void SettingsPage::buildUi()
     connectSwitch(m_startMinimized);
     connectSwitch(m_closeToTray);
     connectSwitch(m_appLogToFile);
+    connectSwitch(m_autoCheckUpdate);
 
     for (QLineEdit* edit : {m_mixedPort, m_controllerPort, m_delayUrl, m_corePath}) {
         connect(edit, &QLineEdit::textChanged, this, [this](const QString&) {
@@ -336,12 +376,26 @@ void SettingsPage::wire()
             [this](const QString&) { updateCoreInfo(); });
     connect(m_controller, &ClashController::stateChanged, this,
             [this](cq::CoreState) { updateCoreInfo(); });
+    connect(m_controller->updateChecker(), &UpdateChecker::checkingChanged, this,
+            [this](bool) { updateVersionInfo(); });
+    connect(m_controller, &ClashController::updateAvailable, this,
+            [this](const cq::UpdateInfo&, bool) { updateVersionInfo(); });
+    connect(m_controller, &ClashController::updateCheckUpToDate, this, [this](bool manual) {
+        updateVersionInfo(manual ? QStringLiteral("当前已是最新版本（v%1）")
+                                       .arg(AppPaths::appVersion())
+                                 : QString());
+    });
+    connect(m_controller, &ClashController::updateCheckFailed, this,
+            [this](const QString& message, bool manual) {
+                updateVersionInfo(manual ? message : QString());
+            });
 }
 
 void SettingsPage::refresh()
 {
     refreshFromSettings();
     updateCoreInfo();
+    updateVersionInfo();
     updateDirtyUi();
 }
 
@@ -365,6 +419,7 @@ void SettingsPage::refreshFromSettings()
     m_autoLaunch->setChecked(settings.autoLaunch);
     m_startMinimized->setChecked(settings.startMinimized);
     m_closeToTray->setChecked(settings.closeToTray);
+    m_autoCheckUpdate->setChecked(settings.autoCheckUpdate);
 
     m_delayUrl->setText(settings.delayTestUrl);
     m_corePath->setText(settings.corePath);
@@ -423,6 +478,7 @@ void SettingsPage::apply()
     next.autoLaunch = m_autoLaunch->isChecked();
     next.startMinimized = m_startMinimized->isChecked();
     next.closeToTray = m_closeToTray->isChecked();
+    next.autoCheckUpdate = m_autoCheckUpdate->isChecked();
     next.delayTestUrl = m_delayUrl->text().trimmed();
     next.corePath = m_corePath->text().trimmed();
     next.theme = m_theme->currentIndex() == 1   ? QStringLiteral("light")
@@ -460,6 +516,57 @@ void SettingsPage::browseCore()
 void SettingsPage::openDataDirectory()
 {
     QDesktopServices::openUrl(QUrl::fromLocalFile(AppPaths::dataDir()));
+}
+
+void SettingsPage::openRepository()
+{
+    QDesktopServices::openUrl(QUrl(AppPaths::repositoryUrl()));
+}
+
+void SettingsPage::updateVersionInfo(const QString& statusOverride)
+{
+    if (!m_controller || !m_updateRow || !m_checkUpdateButton || !m_updatePill)
+        return;
+
+    const UpdateChecker* updater = m_controller->updateChecker();
+    const bool checking = updater && updater->isChecking();
+    const bool hasUpdate = updater && updater->hasAvailableUpdate();
+
+    if (checking) {
+        m_updatePill->hide();
+        m_updateRow->setSubtitle(QStringLiteral("正在连接 GitHub 检查新版本…"));
+        m_checkUpdateButton->setEnabled(false);
+        m_checkUpdateButton->setVariant(M3Button::Variant::Tonal);
+        m_checkUpdateButton->setText(QStringLiteral("检查中…"));
+        m_checkUpdateButton->setIconText(QStringLiteral("sync"));
+        return;
+    }
+
+    m_checkUpdateButton->setEnabled(true);
+    if (hasUpdate) {
+        const cq::UpdateInfo info = updater->availableUpdate();
+        const QString tag = info.tagName.isEmpty()
+                                ? QStringLiteral("v%1").arg(info.version)
+                                : info.tagName;
+        m_updatePill->setText(QStringLiteral("发现 %1").arg(tag));
+        m_updatePill->setTone(M3Pill::Tone::Primary);
+        m_updatePill->show();
+        m_updateRow->setSubtitle(
+            QStringLiteral("当前 v%1 · 点击查看更新内容并下载安装").arg(AppPaths::appVersion()));
+        m_checkUpdateButton->setVariant(M3Button::Variant::Filled);
+        m_checkUpdateButton->setText(QStringLiteral("查看更新"));
+        m_checkUpdateButton->setIconText(QStringLiteral("download"));
+        return;
+    }
+
+    m_updatePill->hide();
+    m_checkUpdateButton->setVariant(M3Button::Variant::Tonal);
+    m_checkUpdateButton->setText(QStringLiteral("检查更新"));
+    m_checkUpdateButton->setIconText(QStringLiteral("refresh"));
+    m_updateRow->setSubtitle(
+        statusOverride.isEmpty()
+            ? QStringLiteral("当前版本 v%1 · 支持 SHA-256 校验安装").arg(AppPaths::appVersion())
+            : statusOverride);
 }
 
 void SettingsPage::updateCoreInfo()

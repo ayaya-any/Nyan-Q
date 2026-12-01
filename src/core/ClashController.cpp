@@ -91,6 +91,7 @@ ClashController::ClashController(QObject* parent)
     m_startupTimer.setInterval(kStartupTimeoutMs);
     m_statsTimer.setInterval(1000);
     m_subscriptionTimer.setInterval(15 * 60 * 1000);
+    m_updateTimer.setInterval(6 * 60 * 60 * 1000);
     m_demoTimer.setInterval(1100);
     m_configReloadTimer.setSingleShot(true);
     m_configReloadTimer.setInterval(160);
@@ -105,6 +106,7 @@ ClashController::ClashController(QObject* parent)
     connect(&m_statsTimer, &QTimer::timeout, this, &ClashController::updateStatsTick);
     connect(&m_subscriptionTimer, &QTimer::timeout, this,
             &ClashController::maybeAutoUpdateSubscription);
+    connect(&m_updateTimer, &QTimer::timeout, this, &ClashController::maybeAutoCheckUpdate);
     connect(&m_demoTimer, &QTimer::timeout, this, &ClashController::demoTick);
     connect(&m_configReloadTimer, &QTimer::timeout, this,
             &ClashController::performConfigReload);
@@ -137,8 +139,10 @@ void ClashController::wire()
         if (state == cq::CoreState::Running) {
             m_networkProbe.setProxyPort(m_settings.mixedPort);
             m_networkProbe.setRunning(true);
+            m_updater.setProxyPort(m_settings.mixedPort);
         } else {
             m_networkProbe.setRunning(false);
+            m_updater.setProxyPort(0);
         }
         updateMemoryUsage();
     });
@@ -263,6 +267,53 @@ void ClashController::wire()
             [this](const QString&) {
                 log(cq::LogLevel::Debug, QStringLiteral("正在生成 JavaScript 覆写配置…"));
             });
+
+    connect(&m_updater, &UpdateChecker::etagUpdated, this, [this](const QString& etag) {
+        if (m_demo || m_ephemeral || m_settings.updateEtag == etag)
+            return;
+        m_settings.updateEtag = etag;
+        m_settingsStore.save(m_settings);
+    });
+    connect(&m_updater, &UpdateChecker::updateAvailable, this,
+            [this](const cq::UpdateInfo& info, bool manual) {
+                if (!m_demo && !m_ephemeral) {
+                    m_settings.lastUpdateCheckAt = QDateTime::currentSecsSinceEpoch();
+                    m_settingsStore.save(m_settings);
+                }
+                log(cq::LogLevel::Info,
+                    QStringLiteral("发现新版本 v%1（当前 v%2）")
+                        .arg(info.version, AppPaths::appVersion()));
+                emit updateAvailable(info, manual);
+            });
+    connect(&m_updater, &UpdateChecker::upToDate, this, [this](bool manual) {
+        if (!m_demo && !m_ephemeral) {
+            m_settings.lastUpdateCheckAt = QDateTime::currentSecsSinceEpoch();
+            m_settingsStore.save(m_settings);
+        }
+        emit updateCheckUpToDate(manual);
+        if (manual) {
+            const QString message =
+                QStringLiteral("当前已是最新版本（v%1）").arg(AppPaths::appVersion());
+            log(cq::LogLevel::Info, message);
+            emit notification(message, false);
+        }
+    });
+    connect(&m_updater, &UpdateChecker::checkFailed, this,
+            [this](const QString& message, bool manual) {
+                log(manual ? cq::LogLevel::Warning : cq::LogLevel::Debug, message);
+                emit updateCheckFailed(message, manual);
+                if (manual)
+                    emit notification(message, true);
+            });
+    connect(&m_updater, &UpdateChecker::downloadReady, this,
+            [this](const QString& filePath, const QString& sha256) {
+                log(cq::LogLevel::Info,
+                    QStringLiteral("更新包下载并校验通过：%1 (SHA-256: %2)")
+                        .arg(QFileInfo(filePath).fileName(), sha256.left(16)));
+            });
+    connect(&m_updater, &UpdateChecker::downloadFailed, this, [this](const QString& message) {
+        log(cq::LogLevel::Warning, message);
+    });
 }
 
 void ClashController::initializeScripts()
@@ -390,6 +441,7 @@ void ClashController::initialize(bool demo, bool ephemeral)
     m_api.setEndpoint(m_settings.controllerPort);
     m_api.setSecret(m_settings.secret);
     m_api.setDelayTestUrl(m_settings.delayTestUrl);
+    m_updater.setEtag(m_settings.updateEtag);
 
     if (!m_demo && !m_ephemeral) {
         QString launchError;
@@ -397,6 +449,10 @@ void ClashController::initialize(bool demo, bool ephemeral)
             log(cq::LogLevel::Warning, launchError);
         m_subscriptionTimer.start();
         QTimer::singleShot(60000, this, &ClashController::maybeAutoUpdateSubscription);
+        if (m_settings.autoCheckUpdate) {
+            m_updateTimer.start();
+            QTimer::singleShot(20000, this, &ClashController::maybeAutoCheckUpdate);
+        }
     }
 
     connect(qApp, &QCoreApplication::aboutToQuit, this, &ClashController::shutdown);
@@ -1239,6 +1295,12 @@ bool ClashController::updateSettings(const cq::AppSettings& settings, bool resta
     m_api.setEndpoint(m_settings.controllerPort);
     m_api.setSecret(m_settings.secret);
     m_api.setDelayTestUrl(m_settings.delayTestUrl);
+    if (!m_demo && !m_ephemeral) {
+        if (m_settings.autoCheckUpdate && !m_updateTimer.isActive())
+            m_updateTimer.start();
+        else if (!m_settings.autoCheckUpdate && m_updateTimer.isActive())
+            m_updateTimer.stop();
+    }
 
     if (modeDidChange) {
         emit modeChanged(m_mode);
@@ -1510,6 +1572,34 @@ void ClashController::activateProfile(const QString& id)
     m_profiles.activate(id);
 }
 
+void ClashController::checkForUpdates(bool manual)
+{
+    if (m_shuttingDown)
+        return;
+    if (m_demo) {
+        if (manual)
+            emit notification(QStringLiteral("演示模式下不连接远程更新服务器"), false);
+        return;
+    }
+    if (m_state == cq::CoreState::Running)
+        m_updater.setProxyPort(m_settings.mixedPort);
+    else
+        m_updater.setProxyPort(0);
+    m_updater.check(manual);
+}
+
+void ClashController::skipUpdateVersion(const QString& version)
+{
+    const QString normalized = UpdateChecker::normalizeVersion(version);
+    if (normalized.isEmpty() || m_settings.skippedUpdateVersion == normalized)
+        return;
+    m_settings.skippedUpdateVersion = normalized;
+    if (!m_demo && !m_ephemeral)
+        m_settingsStore.save(m_settings);
+    emit settingsChanged();
+    log(cq::LogLevel::Info, QStringLiteral("已跳过版本 v%1 的自动更新提醒").arg(normalized));
+}
+
 void ClashController::scheduleConfigReload()
 {
     if (m_demo)
@@ -1746,6 +1836,7 @@ void ClashController::handleConfigReloadFinished(bool success, const QString& er
     log(cq::LogLevel::Info, QStringLiteral("配置已热重载，Mihomo 内核进程保持运行"));
     m_networkProbe.setProxyPort(m_settings.mixedPort);
     m_networkProbe.refreshAll();
+    m_updater.setProxyPort(m_settings.mixedPort);
 
     if (m_systemProxyEnabled && m_systemProxy.port() != m_settings.mixedPort) {
         QString proxyError;
@@ -1855,6 +1946,18 @@ void ClashController::maybeAutoUpdateSubscription()
             return;
         }
     }
+}
+
+void ClashController::maybeAutoCheckUpdate()
+{
+    if (m_demo || m_ephemeral || m_shuttingDown || !m_settings.autoCheckUpdate)
+        return;
+    if (m_updater.isChecking() || m_updater.isDownloading())
+        return;
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    if (m_settings.lastUpdateCheckAt > 0 && now - m_settings.lastUpdateCheckAt < 24 * 3600)
+        return;
+    checkForUpdates(false);
 }
 
 QString ClashController::controllerEndpoint() const
@@ -1984,6 +2087,8 @@ void ClashController::shutdown()
     m_statsTimer.stop();
     m_configReloadTimer.stop();
     m_subscriptionTimer.stop();
+    m_updateTimer.stop();
+    m_updater.shutdown();
     m_demoTimer.stop();
     m_memoryTimer.stop();
     m_networkProbe.setRunning(false);

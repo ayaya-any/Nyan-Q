@@ -3,6 +3,7 @@
 #include "core/Types.h"
 
 #include <QMainWindow>
+#include <QPointer>
 
 class ClashController;
 class ConfigEditorView;
@@ -15,6 +16,7 @@ class ProxiesPage;
 class RulesPage;
 class ScriptsPage;
 class SettingsPage;
+class UpdateDialog;
 class QAction;
 class QActionGroup;
 class QStackedWidget;
@@ -64,6 +66,10 @@ private:
     void layoutResizeHandles();
     void closeConfigEditor();
     bool ensureEditorClosable();
+    void handleUpdateAvailable(const cq::UpdateInfo& info, bool manual);
+    void showUpdateDialog(const cq::UpdateInfo& info);
+    void installDownloadedUpdate(const QString& installerPath);
+    void openRepository();
 
     ClashController* m_controller = nullptr;
     TitleBar* m_titleBar = nullptr;
@@ -80,6 +86,7 @@ private:
     LogsPage* m_logs = nullptr;
     ScriptsPage* m_scriptsPage = nullptr;
     SettingsPage* m_settings = nullptr;
+    QPointer<UpdateDialog> m_updateDialog;
     M3Snackbar* m_snackbar = nullptr;
     QWidget* m_resizeHandles[8] = {};
 

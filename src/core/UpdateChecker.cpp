@@ -1,0 +1,817 @@
+#include "core/UpdateChecker.h"
+
+#include "app/AppPaths.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QVersionNumber>
+
+#ifdef Q_OS_WIN
+#include <windows.h>
+#include <shellapi.h>
+#endif
+
+namespace {
+constexpr int kCheckTimeoutMs = 15000;
+constexpr int kChecksumsTimeoutMs = 20000;
+constexpr int kAssetTimeoutMs = 120000;
+constexpr qint64 kMaxChecksumsSize = 512LL * 1024;
+constexpr qint64 kMaxAssetSize = 512LL * 1024 * 1024;
+
+bool isLoopbackHost(const QString& host)
+{
+    const QString lower = host.toLower();
+    return lower == QStringLiteral("127.0.0.1") || lower == QStringLiteral("localhost") ||
+           lower == QStringLiteral("::1");
+}
+
+QString lookupChecksum(const QHash<QString, QString>& sums, const QString& assetName)
+{
+    if (sums.contains(assetName))
+        return sums.value(assetName);
+    for (auto it = sums.cbegin(); it != sums.cend(); ++it) {
+        if (it.key().compare(assetName, Qt::CaseInsensitive) == 0)
+            return it.value();
+    }
+    return {};
+}
+}  // namespace
+
+UpdateChecker::UpdateChecker(QObject* parent)
+    : QObject(parent)
+    , m_apiUrl(AppPaths::latestReleaseApiUrl())
+    , m_currentVersion(AppPaths::appVersion())
+    , m_portableMode(AppPaths::isPortable())
+{
+    m_directNetwork.setProxy(QNetworkProxy::DefaultProxy);
+    m_proxyNetwork.setProxy(QNetworkProxy::DefaultProxy);
+}
+
+UpdateChecker::~UpdateChecker()
+{
+    shutdown();
+}
+
+void UpdateChecker::setApiUrl(const QUrl& url)
+{
+    if (url.isValid())
+        m_apiUrl = url;
+}
+
+void UpdateChecker::setCurrentVersion(const QString& version)
+{
+    m_currentVersion = version.trimmed();
+}
+
+void UpdateChecker::setPortableMode(bool portable)
+{
+    m_portableMode = portable;
+}
+
+void UpdateChecker::setProxyPort(int port)
+{
+    if (m_proxyPort == port)
+        return;
+    m_proxyPort = port;
+    if (m_proxyPort > 0) {
+        m_proxyNetwork.setProxy(QNetworkProxy(QNetworkProxy::HttpProxy,
+                                              QStringLiteral("127.0.0.1"),
+                                              static_cast<quint16>(m_proxyPort)));
+    } else {
+        m_proxyNetwork.setProxy(QNetworkProxy::DefaultProxy);
+    }
+}
+
+void UpdateChecker::setEtag(const QString& etag)
+{
+    m_etag = etag.trimmed();
+}
+
+QString UpdateChecker::normalizeVersion(const QString& raw)
+{
+    QString trimmed = raw.trimmed();
+    if (trimmed.startsWith(QLatin1Char('v'), Qt::CaseInsensitive))
+        trimmed.remove(0, 1);
+    return trimmed.trimmed();
+}
+
+bool UpdateChecker::isNewerVersion(const QString& remoteVersion, const QString& currentVersion)
+{
+    const QString remoteText = normalizeVersion(remoteVersion);
+    const QString currentText = normalizeVersion(currentVersion);
+    qsizetype remoteSuffix = 0;
+    qsizetype currentSuffix = 0;
+    const QVersionNumber remote = QVersionNumber::fromString(remoteText, &remoteSuffix);
+    const QVersionNumber current = QVersionNumber::fromString(currentText, &currentSuffix);
+    if (remote.isNull() || current.isNull())
+        return false;
+    return QVersionNumber::compare(remote, current) > 0;
+}
+
+bool UpdateChecker::isAllowedUrl(const QUrl& url)
+{
+    if (!url.isValid() || url.host().trimmed().isEmpty())
+        return false;
+    const QString scheme = url.scheme().toLower();
+    if (scheme == QStringLiteral("https"))
+        return true;
+    return scheme == QStringLiteral("http") && isLoopbackHost(url.host());
+}
+
+bool UpdateChecker::isSafeFileName(const QString& name)
+{
+    const QString trimmed = name.trimmed();
+    if (trimmed.isEmpty() || trimmed == QStringLiteral(".") || trimmed == QStringLiteral(".."))
+        return false;
+    if (trimmed.contains(QLatin1Char('/')) || trimmed.contains(QLatin1Char('\\')) ||
+        trimmed.contains(QLatin1Char(':')) || trimmed.contains(QStringLiteral(".."))) {
+        return false;
+    }
+    for (const QChar ch : trimmed) {
+        if (ch.unicode() < 32)
+            return false;
+    }
+    return true;
+}
+
+bool UpdateChecker::parseReleaseJson(const QByteArray& json, bool portableMode, cq::UpdateInfo* out,
+                                     bool* skippedNonRelease, QString* error)
+{
+    if (skippedNonRelease)
+        *skippedNonRelease = false;
+    if (error)
+        error->clear();
+
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(json, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (error)
+            *error = QStringLiteral("无法解析版本响应数据");
+        return false;
+    }
+
+    const QJsonObject root = doc.object();
+    if (root.value(QStringLiteral("draft")).toBool() ||
+        root.value(QStringLiteral("prerelease")).toBool()) {
+        if (skippedNonRelease)
+            *skippedNonRelease = true;
+        return false;
+    }
+
+    const QString tagName = root.value(QStringLiteral("tag_name")).toString().trimmed();
+    const QString version = normalizeVersion(tagName);
+    if (version.isEmpty() || QVersionNumber::fromString(version).isNull()) {
+        if (error)
+            *error = QStringLiteral("发布信息中缺少有效的版本号");
+        return false;
+    }
+
+    cq::UpdateInfo info;
+    info.tagName = tagName;
+    info.version = version;
+    info.title = root.value(QStringLiteral("name")).toString().trimmed();
+    if (info.title.isEmpty())
+        info.title = QStringLiteral("Nyan-Q %1").arg(tagName);
+    info.releaseNotes = root.value(QStringLiteral("body")).toString().trimmed();
+    info.publishedAt = QDateTime::fromString(
+        root.value(QStringLiteral("published_at")).toString().trimmed(), Qt::ISODate);
+    info.releasePageUrl = QUrl(root.value(QStringLiteral("html_url")).toString().trimmed());
+    if (!info.releasePageUrl.isValid())
+        info.releasePageUrl = QUrl(AppPaths::repositoryUrl() + QStringLiteral("/releases/latest"));
+
+    struct AssetCandidate {
+        QString name;
+        QUrl url;
+        qint64 size = 0;
+        int priority = 0;
+    };
+    AssetCandidate setupCandidate;
+    AssetCandidate zipCandidate;
+
+    const QString expectedSetupName =
+        QStringLiteral("Nyan-Q-%1-win64-setup.exe").arg(version);
+    const QString expectedZipName =
+        QStringLiteral("Nyan-Q-%1-win64.zip").arg(version);
+
+    const QJsonArray assets = root.value(QStringLiteral("assets")).toArray();
+    for (const QJsonValue& value : assets) {
+        if (!value.isObject())
+            continue;
+        const QJsonObject asset = value.toObject();
+        const QString name = asset.value(QStringLiteral("name")).toString().trimmed();
+        const QUrl downloadUrl(
+            asset.value(QStringLiteral("browser_download_url")).toString().trimmed());
+        const qint64 size = static_cast<qint64>(asset.value(QStringLiteral("size")).toDouble());
+        if (!isSafeFileName(name) || !isAllowedUrl(downloadUrl))
+            continue;
+
+        if (name.compare(QStringLiteral("SHA256SUMS.txt"), Qt::CaseInsensitive) == 0) {
+            info.checksumsUrl = downloadUrl;
+            continue;
+        }
+
+        const QString lower = name.toLower();
+        if (lower.endsWith(QStringLiteral(".exe"))) {
+            int priority = 0;
+            if (name.compare(expectedSetupName, Qt::CaseInsensitive) == 0)
+                priority = 3;
+            else if (lower.endsWith(QStringLiteral("-win64-setup.exe")))
+                priority = 2;
+            else if (lower.endsWith(QStringLiteral("-setup.exe")))
+                priority = 1;
+            if (priority > setupCandidate.priority) {
+                setupCandidate = {name, downloadUrl, size, priority};
+            }
+        } else if (lower.endsWith(QStringLiteral(".zip"))) {
+            int priority = 0;
+            if (name.compare(expectedZipName, Qt::CaseInsensitive) == 0)
+                priority = 3;
+            else if (lower.endsWith(QStringLiteral("-win64.zip")))
+                priority = 2;
+            if (priority > zipCandidate.priority) {
+                zipCandidate = {name, downloadUrl, size, priority};
+            }
+        }
+    }
+
+    auto assignAsset = [&](const AssetCandidate& candidate, bool portable) {
+        info.assetName = candidate.name;
+        info.assetUrl = candidate.url;
+        info.assetSize = candidate.size;
+        info.portableAsset = portable;
+    };
+
+    if (portableMode) {
+        if (zipCandidate.priority > 0)
+            assignAsset(zipCandidate, true);
+        else if (setupCandidate.priority > 0)
+            assignAsset(setupCandidate, false);
+    } else {
+        if (setupCandidate.priority > 0)
+            assignAsset(setupCandidate, false);
+        else if (zipCandidate.priority > 0)
+            assignAsset(zipCandidate, true);
+    }
+
+    if (out)
+        *out = info;
+    return true;
+}
+
+QHash<QString, QString> UpdateChecker::parseSha256Sums(const QByteArray& content)
+{
+    QHash<QString, QString> result;
+    static const QRegularExpression lineRe(
+        QStringLiteral(R"(^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$)"));
+
+    const QString text = QString::fromUtf8(content);
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    for (QString line : lines) {
+        line.remove(QLatin1Char('\r'));
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('#')))
+            continue;
+        const QRegularExpressionMatch match = lineRe.match(trimmed);
+        if (!match.hasMatch())
+            continue;
+        const QString hash = match.captured(1).toLower();
+        QString fileName = match.captured(2).trimmed();
+        if (fileName.startsWith(QStringLiteral("./")))
+            fileName.remove(0, 2);
+        if (!fileName.isEmpty())
+            result.insert(fileName, hash);
+    }
+    return result;
+}
+
+QString UpdateChecker::fileSha256(const QString& filePath, QString* error)
+{
+    if (error)
+        error->clear();
+    QFile file(filePath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error)
+            *error = QStringLiteral("无法打开文件进行校验：%1").arg(file.errorString());
+        return {};
+    }
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    if (!hash.addData(&file)) {
+        if (error)
+            *error = QStringLiteral("读取文件计算 SHA-256 失败");
+        return {};
+    }
+    return QString::fromLatin1(hash.result().toHex()).toLower();
+}
+
+bool UpdateChecker::launchInstaller(const QString& filePath, QString* error)
+{
+    if (error)
+        error->clear();
+    const QFileInfo info(filePath);
+    if (!info.exists() || !info.isFile()) {
+        if (error)
+            *error = QStringLiteral("安装程序文件不存在");
+        return false;
+    }
+    if (!info.fileName().endsWith(QStringLiteral(".exe"), Qt::CaseInsensitive)) {
+        if (error)
+            *error = QStringLiteral("目标文件不是可执行的安装程序");
+        return false;
+    }
+
+#ifdef Q_OS_WIN
+    const QString nativeFile = QDir::toNativeSeparators(info.absoluteFilePath());
+    const QString nativeDir = QDir::toNativeSeparators(info.absolutePath());
+    const std::wstring fileW = nativeFile.toStdWString();
+    const std::wstring dirW = nativeDir.toStdWString();
+
+    const HINSTANCE result =
+        ShellExecuteW(nullptr, L"open", fileW.c_str(), nullptr, dirW.c_str(), SW_SHOWNORMAL);
+    const qintptr code = reinterpret_cast<qintptr>(result);
+    if (code <= 32) {
+        const DWORD lastError = GetLastError();
+        if (error) {
+            if (lastError == ERROR_CANCELLED || code == SE_ERR_ACCESSDENIED) {
+                *error = QStringLiteral("安装程序启动已取消或权限不足");
+            } else {
+                *error = QStringLiteral("无法启动安装程序（错误代码 %1）").arg(code);
+            }
+        }
+        return false;
+    }
+    return true;
+#else
+    if (!QProcess::startDetached(info.absoluteFilePath(), {})) {
+        if (error)
+            *error = QStringLiteral("无法启动安装程序");
+        return false;
+    }
+    return true;
+#endif
+}
+
+bool UpdateChecker::revealInExplorer(const QString& filePath)
+{
+    const QFileInfo info(filePath);
+    if (!info.exists())
+        return false;
+#ifdef Q_OS_WIN
+    const QString native = QDir::toNativeSeparators(info.absoluteFilePath());
+    return QProcess::startDetached(QStringLiteral("explorer.exe"),
+                                   {QStringLiteral("/select,%1").arg(native)});
+#else
+    return false;
+#endif
+}
+
+QNetworkAccessManager* UpdateChecker::managerFor(bool useProxy)
+{
+    return (useProxy && m_proxyPort > 0) ? &m_proxyNetwork : &m_directNetwork;
+}
+
+QNetworkRequest UpdateChecker::makeRequest(const QUrl& url, const QByteArray& accept,
+                                           int timeoutMs) const
+{
+    QNetworkRequest request(url);
+    request.setRawHeader(
+        "User-Agent",
+        QStringLiteral("Nyan-Q/%1").arg(m_currentVersion.isEmpty() ? QStringLiteral("0.0.0")
+                                                                  : m_currentVersion)
+            .toUtf8());
+    request.setRawHeader("Accept", accept);
+    request.setRawHeader("Cache-Control", "no-cache");
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
+                         QNetworkRequest::AlwaysNetwork);
+    request.setTransferTimeout(timeoutMs);
+    return request;
+}
+
+bool UpdateChecker::shouldFallbackToDirect(const QNetworkReply* reply, bool usedProxy)
+{
+    if (!usedProxy || !reply)
+        return false;
+    if (reply->error() == QNetworkReply::NoError ||
+        reply->error() == QNetworkReply::OperationCanceledError) {
+        return false;
+    }
+    const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    return httpStatus == 0;
+}
+
+void UpdateChecker::setChecking(bool checking)
+{
+    if (m_checking == checking)
+        return;
+    m_checking = checking;
+    emit checkingChanged(checking);
+}
+
+void UpdateChecker::setDownloadState(DownloadState state)
+{
+    if (m_downloadState == state)
+        return;
+    m_downloadState = state;
+    emit downloadStateChanged(state);
+}
+
+void UpdateChecker::check(bool manual)
+{
+    if (m_checking) {
+        if (manual)
+            m_checkManual = true;
+        return;
+    }
+    if (!isAllowedUrl(m_apiUrl)) {
+        emit checkFailed(QStringLiteral("更新检查地址无效"), manual);
+        return;
+    }
+    m_checkManual = manual;
+    setChecking(true);
+    startCheckRequest(m_proxyPort > 0);
+}
+
+void UpdateChecker::cancelCheck()
+{
+    if (m_checkReply) {
+        QNetworkReply* reply = m_checkReply;
+        m_checkReply = nullptr;
+        reply->abort();
+        reply->deleteLater();
+    }
+    setChecking(false);
+}
+
+void UpdateChecker::startCheckRequest(bool useProxy)
+{
+    QNetworkRequest request =
+        makeRequest(m_apiUrl, QByteArrayLiteral("application/vnd.github+json"), kCheckTimeoutMs);
+    request.setRawHeader("X-GitHub-Api-Version", "2022-11-28");
+    if (!m_etag.isEmpty() && m_latestInfo.valid())
+        request.setRawHeader("If-None-Match", m_etag.toUtf8());
+
+    QNetworkReply* reply = managerFor(useProxy)->get(request);
+    m_checkReply = reply;
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, useProxy] { finishCheckReply(reply, useProxy); });
+}
+
+void UpdateChecker::finishCheckReply(QNetworkReply* reply, bool usedProxy)
+{
+    reply->deleteLater();
+    if (m_checkReply != reply)
+        return;
+    m_checkReply = nullptr;
+
+    if (shouldFallbackToDirect(reply, usedProxy)) {
+        startCheckRequest(false);
+        return;
+    }
+
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    const bool manual = m_checkManual;
+
+    if (status == 304 && m_latestInfo.valid()) {
+        setChecking(false);
+        if (isNewerVersion(m_latestInfo.version, m_currentVersion)) {
+            m_availableUpdate = m_latestInfo;
+            emit updateAvailable(m_availableUpdate, manual);
+        } else {
+            m_availableUpdate = {};
+            emit upToDate(manual);
+        }
+        return;
+    }
+
+    if (reply->error() != QNetworkReply::NoError) {
+        setChecking(false);
+        QString message;
+        if (status == 403 || status == 429) {
+            message = QStringLiteral("GitHub API 请求频率受限，请稍后再试");
+        } else if (status == 404) {
+            message = QStringLiteral("尚未找到正式发布版本");
+        } else if (status >= 400) {
+            message = QStringLiteral("版本服务器返回 HTTP %1").arg(status);
+        } else {
+            message = QStringLiteral("检查更新失败：%1").arg(reply->errorString());
+        }
+        emit checkFailed(message, manual);
+        return;
+    }
+
+    if (status >= 400) {
+        setChecking(false);
+        emit checkFailed(QStringLiteral("版本服务器返回 HTTP %1").arg(status), manual);
+        return;
+    }
+
+    const QString responseEtag = QString::fromUtf8(reply->rawHeader("ETag")).trimmed();
+    if (!responseEtag.isEmpty() && responseEtag != m_etag) {
+        m_etag = responseEtag;
+        emit etagUpdated(m_etag);
+    }
+
+    cq::UpdateInfo info;
+    bool skippedNonRelease = false;
+    QString parseError;
+    if (!parseReleaseJson(reply->readAll(), m_portableMode, &info, &skippedNonRelease,
+                          &parseError)) {
+        setChecking(false);
+        if (skippedNonRelease) {
+            m_availableUpdate = {};
+            emit upToDate(manual);
+        } else {
+            emit checkFailed(parseError.isEmpty() ? QStringLiteral("解析更新信息失败") : parseError,
+                             manual);
+        }
+        return;
+    }
+
+    m_latestInfo = info;
+    setChecking(false);
+    if (isNewerVersion(info.version, m_currentVersion)) {
+        m_availableUpdate = info;
+        emit updateAvailable(m_availableUpdate, manual);
+    } else {
+        m_availableUpdate = {};
+        emit upToDate(manual);
+    }
+}
+
+void UpdateChecker::downloadUpdate(const cq::UpdateInfo& info, const QString& destDir)
+{
+    if (isDownloading())
+        return;
+    if (!info.valid() || !info.downloadable() || !isSafeFileName(info.assetName) ||
+        !isAllowedUrl(info.assetUrl)) {
+        failDownload(QStringLiteral("该版本缺少可下载的发布文件，请前往 GitHub 手动下载"));
+        return;
+    }
+    if (!info.checksumsUrl.isValid() || !isAllowedUrl(info.checksumsUrl)) {
+        failDownload(QStringLiteral(
+            "该版本缺少 SHA256SUMS.txt 校验文件，为确保安全请前往 GitHub 发布页手动下载"));
+        return;
+    }
+
+    const QString cleanedDir = QDir::cleanPath(destDir);
+    if (cleanedDir.isEmpty() || !QDir().mkpath(cleanedDir)) {
+        failDownload(QStringLiteral("无法创建更新下载目录"));
+        return;
+    }
+
+    // Remove stale partial downloads from earlier aborted attempts.
+    const QDir dir(cleanedDir);
+    for (const QFileInfo& entry :
+         dir.entryInfoList({QStringLiteral("*.part")}, QDir::Files | QDir::NoDotAndDotDot)) {
+        QFile::remove(entry.absoluteFilePath());
+    }
+
+    m_downloadInfo = info;
+    m_destDir = cleanedDir;
+    m_downloadedFilePath = dir.filePath(info.assetName);
+    m_partFilePath = m_downloadedFilePath + QStringLiteral(".part");
+    m_expectedSha256.clear();
+    m_verifiedSha256.clear();
+    m_receivedBytes = 0;
+    m_downloadWriteFailed = false;
+    m_downloadWriteError.clear();
+
+    setDownloadState(DownloadState::FetchingChecksums);
+    startChecksumsRequest(m_proxyPort > 0);
+}
+
+void UpdateChecker::startChecksumsRequest(bool useProxy)
+{
+    QNetworkRequest request =
+        makeRequest(m_downloadInfo.checksumsUrl, QByteArrayLiteral("text/plain, */*"),
+                    kChecksumsTimeoutMs);
+    QNetworkReply* reply = managerFor(useProxy)->get(request);
+    m_checksumsReply = reply;
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, useProxy] { finishChecksumsReply(reply, useProxy); });
+}
+
+void UpdateChecker::finishChecksumsReply(QNetworkReply* reply, bool usedProxy)
+{
+    reply->deleteLater();
+    if (m_checksumsReply != reply)
+        return;
+    m_checksumsReply = nullptr;
+
+    if (shouldFallbackToDirect(reply, usedProxy)) {
+        startChecksumsRequest(false);
+        return;
+    }
+
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (reply->error() != QNetworkReply::NoError || status >= 400) {
+        const QString reason =
+            status >= 400 ? QStringLiteral("HTTP %1").arg(status) : reply->errorString();
+        failDownload(QStringLiteral("下载 SHA256SUMS.txt 校验文件失败：%1").arg(reason));
+        return;
+    }
+
+    const QByteArray payload = reply->readAll();
+    if (payload.isEmpty() || payload.size() > kMaxChecksumsSize) {
+        failDownload(QStringLiteral("SHA256SUMS.txt 文件内容异常，已取消下载"));
+        return;
+    }
+
+    const QHash<QString, QString> sums = parseSha256Sums(payload);
+    const QString expected = lookupChecksum(sums, m_downloadInfo.assetName);
+    if (expected.isEmpty()) {
+        failDownload(QStringLiteral("校验文件中未找到「%1」的 SHA-256 记录，已取消下载")
+                         .arg(m_downloadInfo.assetName));
+        return;
+    }
+    m_expectedSha256 = expected;
+
+    // Reuse an already downloaded file if its SHA-256 already matches.
+    if (QFileInfo::exists(m_downloadedFilePath)) {
+        setDownloadState(DownloadState::Verifying);
+        const QString existingHash = fileSha256(m_downloadedFilePath);
+        if (!existingHash.isEmpty() && existingHash == m_expectedSha256) {
+            m_verifiedSha256 = existingHash;
+            const qint64 existingSize = QFileInfo(m_downloadedFilePath).size();
+            emit downloadProgress(existingSize, existingSize);
+            setDownloadState(DownloadState::Ready);
+            emit downloadReady(m_downloadedFilePath, m_verifiedSha256);
+            return;
+        }
+        QFile::remove(m_downloadedFilePath);
+    }
+
+    setDownloadState(DownloadState::Downloading);
+    startAssetDownload(m_proxyPort > 0);
+}
+
+void UpdateChecker::startAssetDownload(bool useProxy)
+{
+    cleanupPartFile();
+    m_receivedBytes = 0;
+    m_downloadWriteFailed = false;
+    m_downloadWriteError.clear();
+
+    m_partFile.setFileName(m_partFilePath);
+    if (!m_partFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        failDownload(QStringLiteral("无法创建临时下载文件：%1").arg(m_partFile.errorString()));
+        return;
+    }
+    m_hasher = std::make_unique<QCryptographicHash>(QCryptographicHash::Sha256);
+
+    QNetworkRequest request =
+        makeRequest(m_downloadInfo.assetUrl, QByteArrayLiteral("application/octet-stream, */*"),
+                    kAssetTimeoutMs);
+    QNetworkReply* reply = managerFor(useProxy)->get(request);
+    m_assetReply = reply;
+
+    connect(reply, &QNetworkReply::readyRead, this, &UpdateChecker::handleAssetReadyRead);
+    connect(reply, &QNetworkReply::downloadProgress, this,
+            [this](qint64 received, qint64 total) {
+                const qint64 effectiveTotal =
+                    total > 0 ? total : m_downloadInfo.assetSize;
+                emit downloadProgress(received, effectiveTotal);
+            });
+    connect(reply, &QNetworkReply::finished, this,
+            [this, reply, useProxy] { finishAssetReply(reply, useProxy); });
+}
+
+void UpdateChecker::handleAssetReadyRead()
+{
+    if (!m_assetReply || !m_partFile.isOpen() || !m_hasher || m_downloadWriteFailed)
+        return;
+    const QByteArray chunk = m_assetReply->readAll();
+    if (chunk.isEmpty())
+        return;
+    m_receivedBytes += chunk.size();
+    if (m_receivedBytes > kMaxAssetSize) {
+        m_downloadWriteFailed = true;
+        m_downloadWriteError = QStringLiteral("安装包体积超过安全上限，已中止下载");
+        m_assetReply->abort();
+        return;
+    }
+    if (m_partFile.write(chunk) != chunk.size()) {
+        m_downloadWriteFailed = true;
+        m_downloadWriteError =
+            QStringLiteral("写入下载文件失败：%1").arg(m_partFile.errorString());
+        m_assetReply->abort();
+        return;
+    }
+    m_hasher->addData(chunk);
+}
+
+void UpdateChecker::finishAssetReply(QNetworkReply* reply, bool usedProxy)
+{
+    reply->deleteLater();
+    if (m_assetReply != reply)
+        return;
+
+    handleAssetReadyRead();
+    m_assetReply = nullptr;
+
+    if (m_partFile.isOpen()) {
+        m_partFile.flush();
+        m_partFile.close();
+    }
+
+    if (m_downloadWriteFailed) {
+        failDownload(m_downloadWriteError);
+        return;
+    }
+
+    if (m_receivedBytes == 0 && shouldFallbackToDirect(reply, usedProxy)) {
+        startAssetDownload(false);
+        return;
+    }
+
+    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (reply->error() != QNetworkReply::NoError || status >= 400) {
+        const QString reason =
+            status >= 400 ? QStringLiteral("HTTP %1").arg(status) : reply->errorString();
+        failDownload(QStringLiteral("下载安装包失败：%1").arg(reason));
+        return;
+    }
+
+    if (m_receivedBytes <= 0 || !m_hasher) {
+        failDownload(QStringLiteral("下载的安装包为空"));
+        return;
+    }
+
+    setDownloadState(DownloadState::Verifying);
+    const QString actualSha256 = QString::fromLatin1(m_hasher->result().toHex()).toLower();
+    m_hasher.reset();
+
+    if (actualSha256 != m_expectedSha256) {
+        failDownload(QStringLiteral(
+            "文件 SHA-256 校验失败，安装包可能已损坏或被篡改。\n预期：%1\n实际：%2")
+                         .arg(m_expectedSha256.left(16), actualSha256.left(16)));
+        return;
+    }
+
+    if (QFileInfo::exists(m_downloadedFilePath) && !QFile::remove(m_downloadedFilePath)) {
+        failDownload(QStringLiteral("无法覆盖已有更新文件：%1").arg(m_downloadedFilePath));
+        return;
+    }
+    if (!QFile::rename(m_partFilePath, m_downloadedFilePath)) {
+        failDownload(QStringLiteral("保存更新文件失败"));
+        return;
+    }
+
+    m_verifiedSha256 = actualSha256;
+    emit downloadProgress(m_receivedBytes, m_receivedBytes);
+    setDownloadState(DownloadState::Ready);
+    emit downloadReady(m_downloadedFilePath, m_verifiedSha256);
+}
+
+void UpdateChecker::failDownload(const QString& message)
+{
+    cleanupPartFile();
+    m_hasher.reset();
+    setDownloadState(DownloadState::Failed);
+    emit downloadFailed(message);
+}
+
+void UpdateChecker::cleanupPartFile()
+{
+    if (m_partFile.isOpen())
+        m_partFile.close();
+    if (!m_partFilePath.isEmpty() && QFileInfo::exists(m_partFilePath))
+        QFile::remove(m_partFilePath);
+}
+
+void UpdateChecker::cancelDownload()
+{
+    const bool wasActive = isDownloading();
+    if (m_checksumsReply) {
+        QNetworkReply* reply = m_checksumsReply;
+        m_checksumsReply = nullptr;
+        reply->abort();
+        reply->deleteLater();
+    }
+    if (m_assetReply) {
+        QNetworkReply* reply = m_assetReply;
+        m_assetReply = nullptr;
+        reply->abort();
+        reply->deleteLater();
+    }
+    cleanupPartFile();
+    m_hasher.reset();
+    setDownloadState(DownloadState::Idle);
+    if (wasActive)
+        emit downloadCanceled();
+}
+
+void UpdateChecker::shutdown()
+{
+    cancelCheck();
+    cancelDownload();
+}

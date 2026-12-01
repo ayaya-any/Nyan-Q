@@ -68,6 +68,11 @@ QString runtimeDir()
     return dataDir() + QStringLiteral("/runtime");
 }
 
+QString updatesDir()
+{
+    return dataDir() + QStringLiteral("/updates");
+}
+
 QString settingsFile()
 {
     return dataDir() + QStringLiteral("/settings.ini");
@@ -124,6 +129,16 @@ QString resolveCorePath(const QString& preferred)
 QString appVersion()
 {
     return QStringLiteral(NYANQ_VERSION);
+}
+
+QString repositoryUrl()
+{
+    return QStringLiteral("https://github.com/ayaya-any/Nyan-Q");
+}
+
+QString latestReleaseApiUrl()
+{
+    return QStringLiteral("https://api.github.com/repos/ayaya-any/Nyan-Q/releases/latest");
 }
 
 void setDataDirOverride(const QString& path)

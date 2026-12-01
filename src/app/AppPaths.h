@@ -10,6 +10,7 @@ QString dataDir();
 QString profilesDir();
 QString scriptsDir();
 QString runtimeDir();
+QString updatesDir();
 QString settingsFile();
 QString logFile();
 QString runtimeConfigFile();
@@ -18,6 +19,8 @@ QString coreLogFile();
 QString bundledCorePath();
 QString resolveCorePath(const QString& preferred = {});
 QString appVersion();
+QString repositoryUrl();
+QString latestReleaseApiUrl();
 
 void ensureDirectories();
 void setDataDirOverride(const QString& path);

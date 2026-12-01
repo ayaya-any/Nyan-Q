@@ -23,6 +23,9 @@ public:
     void refresh();
     void apply();
 
+signals:
+    void showUpdateRequested();
+
 private:
     void buildUi();
     void wire();
@@ -30,8 +33,10 @@ private:
     void markDirty();
     void updateDirtyUi();
     void updateCoreInfo();
+    void updateVersionInfo(const QString& statusOverride = {});
     void browseCore();
     void openDataDirectory();
+    void openRepository();
 
     ClashController* m_controller = nullptr;
     PageHeader* m_header = nullptr;
@@ -50,6 +55,7 @@ private:
     M3Switch* m_autoLaunch = nullptr;
     M3Switch* m_startMinimized = nullptr;
     M3Switch* m_closeToTray = nullptr;
+    M3Switch* m_autoCheckUpdate = nullptr;
     QLineEdit* m_delayUrl = nullptr;
     QLineEdit* m_corePath = nullptr;
     M3SegmentedControl* m_logLevel = nullptr;
@@ -57,8 +63,11 @@ private:
     M3Switch* m_appLogToFile = nullptr;
     M3SettingRow* m_corePathRow = nullptr;
     M3SettingRow* m_dataRow = nullptr;
+    M3SettingRow* m_updateRow = nullptr;
     M3Pill* m_coreStatusPill = nullptr;
     M3Pill* m_aboutKernelPill = nullptr;
+    M3Pill* m_updatePill = nullptr;
+    M3Button* m_checkUpdateButton = nullptr;
     M3Button* m_restartCore = nullptr;
     bool m_dirty = false;
     bool m_syncing = false;

@@ -4,6 +4,7 @@
 #include <QMetaType>
 #include <QString>
 #include <QStringList>
+#include <QUrl>
 #include <QVector>
 
 namespace cq {
@@ -29,6 +30,27 @@ struct AppSettings {
     QString theme = QStringLiteral("dark");
     QString corePath;
     QString delayTestUrl = QStringLiteral("http://www.gstatic.com/generate_204");
+    bool autoCheckUpdate = true;
+    QString skippedUpdateVersion;
+    QString updateEtag;
+    qint64 lastUpdateCheckAt = 0;
+};
+
+struct UpdateInfo {
+    QString version;
+    QString tagName;
+    QString title;
+    QString releaseNotes;
+    QDateTime publishedAt;
+    QUrl releasePageUrl;
+    QString assetName;
+    QUrl assetUrl;
+    qint64 assetSize = 0;
+    QUrl checksumsUrl;
+    bool portableAsset = false;
+
+    bool valid() const { return !version.isEmpty(); }
+    bool downloadable() const { return assetUrl.isValid() && !assetName.isEmpty(); }
 };
 
 struct ProfileMeta {
@@ -162,3 +184,4 @@ Q_DECLARE_METATYPE(cq::LogEntry)
 Q_DECLARE_METATYPE(cq::ExitInfo)
 Q_DECLARE_METATYPE(cq::SiteLatency)
 Q_DECLARE_METATYPE(cq::MemoryUsage)
+Q_DECLARE_METATYPE(cq::UpdateInfo)

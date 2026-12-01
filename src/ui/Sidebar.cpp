@@ -179,10 +179,22 @@ Sidebar::Sidebar(QWidget* parent)
         child->setAttribute(Qt::WA_TransparentForMouseEvents, true);
     root->addWidget(m_profileCard);
 
+    m_updateButton = new M3Button(QStringLiteral("发现新版本"), M3Button::Variant::Tonal, this);
+    m_updateButton->setIconText(QStringLiteral("system_update"));
+    m_updateButton->setCompact(true);
+    m_updateButton->setToolTip(QStringLiteral("点击查看更新说明并下载安装"));
+    m_updateButton->hide();
+    connect(m_updateButton, &QAbstractButton::clicked, this, &Sidebar::updateRequested);
+    root->addWidget(m_updateButton);
+
     m_versionLabel = new QLabel(this);
     m_versionLabel->setProperty("role", "micro");
     m_versionLabel->setAlignment(Qt::AlignCenter);
+    m_versionLabel->setCursor(Qt::PointingHandCursor);
+    m_versionLabel->setToolTip(
+        QStringLiteral("打开项目仓库：%1").arg(AppPaths::repositoryUrl()));
     m_versionLabel->setText(QStringLiteral("Nyan-Q %1").arg(AppPaths::appVersion()));
+    m_versionLabel->installEventFilter(this);
     root->addWidget(m_versionLabel);
     root->addSpacing(2);
 
@@ -289,6 +301,22 @@ void Sidebar::setStats(const cq::SessionStats& stats)
     updateProfileCard();
 }
 
+void Sidebar::setAvailableUpdateVersion(const QString& version)
+{
+    if (!m_updateButton)
+        return;
+    const QString trimmed = version.trimmed();
+    if (trimmed.isEmpty()) {
+        m_updateButton->hide();
+        return;
+    }
+    const QString tag = trimmed.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)
+                            ? trimmed
+                            : QStringLiteral("v%1").arg(trimmed);
+    m_updateButton->setText(QStringLiteral("发现新版本 %1").arg(tag));
+    m_updateButton->show();
+}
+
 void Sidebar::updateProfileCard()
 {
     if (!m_sessionLabel)
@@ -309,6 +337,10 @@ bool Sidebar::eventFilter(QObject* watched, QEvent* event)
 {
     if (watched == m_profileCard && event->type() == QEvent::MouseButtonRelease) {
         emit pageSelected(2);
+        return true;
+    }
+    if (watched == m_versionLabel && event->type() == QEvent::MouseButtonRelease) {
+        emit repositoryRequested();
         return true;
     }
     return QWidget::eventFilter(watched, event);

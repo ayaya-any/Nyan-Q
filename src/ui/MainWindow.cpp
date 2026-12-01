@@ -10,6 +10,7 @@
 #include "ui/Sidebar.h"
 #include "ui/TitleBar.h"
 #include "ui/dialogs/MessageDialog.h"
+#include "ui/dialogs/UpdateDialog.h"
 #include "ui/editor/ConfigEditorView.h"
 #include "ui/pages/ConnectionsPage.h"
 #include "ui/pages/DashboardPage.h"
@@ -26,6 +27,7 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QCursor>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QHBoxLayout>
@@ -41,6 +43,7 @@
 #include <QStringList>
 #include <QSystemTrayIcon>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 #include <QWindow>
 
@@ -231,6 +234,11 @@ void MainWindow::buildUi()
     m_snackbar = new M3Snackbar(this);
 
     connect(m_sidebar, &Sidebar::pageSelected, this, &MainWindow::setCurrentPage);
+    connect(m_sidebar, &Sidebar::updateRequested, this, [this] {
+        if (m_controller && m_controller->hasAvailableUpdate())
+            showUpdateDialog(m_controller->availableUpdate());
+    });
+    connect(m_sidebar, &Sidebar::repositoryRequested, this, &MainWindow::openRepository);
     connect(m_dashboard, &DashboardPage::navigateRequested, this, &MainWindow::setCurrentPage);
     connect(m_proxies, &ProxiesPage::navigateRequested, this, &MainWindow::setCurrentPage);
     connect(m_profiles, &ProfilesPage::editConfigRequested, this,
@@ -241,6 +249,10 @@ void MainWindow::buildUi()
                 if (m_scriptsPage)
                     m_scriptsPage->createScriptForProfile(profileId);
             });
+    connect(m_settings, &SettingsPage::showUpdateRequested, this, [this] {
+        if (m_controller && m_controller->hasAvailableUpdate())
+            showUpdateDialog(m_controller->availableUpdate());
+    });
     connect(m_titleBar, &TitleBar::minimizeRequested, this, &QWidget::showMinimized);
     connect(m_titleBar, &TitleBar::maximizeRequested, this, &MainWindow::toggleMaximize);
     connect(m_titleBar, &TitleBar::closeRequested, this, &QWidget::close);
@@ -292,6 +304,8 @@ void MainWindow::wire()
                     m_tray->showMessage(QStringLiteral("Nyan-Q"), message.left(180),
                                         QSystemTrayIcon::Warning, 3500);
             });
+    connect(m_controller, &ClashController::updateAvailable, this,
+            &MainWindow::handleUpdateAvailable);
 }
 
 void MainWindow::setCurrentPage(int index)
@@ -357,6 +371,89 @@ void MainWindow::closeConfigEditor()
 bool MainWindow::ensureEditorClosable()
 {
     return !m_editorView || m_editorView->confirmClose();
+}
+
+void MainWindow::openRepository()
+{
+    QDesktopServices::openUrl(QUrl(AppPaths::repositoryUrl()));
+}
+
+void MainWindow::handleUpdateAvailable(const cq::UpdateInfo& info, bool manual)
+{
+    if (!info.valid())
+        return;
+
+    const bool skipped = !manual && m_controller &&
+                         !m_controller->settings().skippedUpdateVersion.isEmpty() &&
+                         info.version == m_controller->settings().skippedUpdateVersion;
+    if (!skipped && m_sidebar)
+        m_sidebar->setAvailableUpdateVersion(info.version);
+
+    if (skipped)
+        return;
+
+    if (manual) {
+        showUpdateDialog(info);
+        return;
+    }
+
+    if (isVisible() && !isMinimized() && !m_editorView) {
+        showUpdateDialog(info);
+    } else if (m_tray && m_tray->isVisible()) {
+        m_tray->showMessage(
+            QStringLiteral("Nyan-Q 发现新版本"),
+            QStringLiteral("新版本 v%1 已发布，打开主窗口即可查看更新并安装。").arg(info.version),
+            QSystemTrayIcon::Information, 5000);
+    }
+}
+
+void MainWindow::showUpdateDialog(const cq::UpdateInfo& info)
+{
+    if (!info.valid() || !m_controller)
+        return;
+    if (m_updateDialog) {
+        m_updateDialog->setUpdateInfo(info);
+        m_updateDialog->raise();
+        m_updateDialog->activateWindow();
+        return;
+    }
+
+    auto* dialog = new UpdateDialog(m_controller, info, this);
+    m_updateDialog = dialog;
+    connect(dialog, &UpdateDialog::installRequested, this,
+            &MainWindow::installDownloadedUpdate);
+    connect(dialog, &UpdateDialog::versionSkipped, this, [this](const QString&) {
+        if (m_sidebar)
+            m_sidebar->setAvailableUpdateVersion({});
+    });
+    connect(dialog, &QDialog::finished, dialog, &QObject::deleteLater);
+    dialog->show();
+}
+
+void MainWindow::installDownloadedUpdate(const QString& installerPath)
+{
+    if (!ensureEditorClosable())
+        return;
+
+    QString error;
+    if (!UpdateChecker::launchInstaller(installerPath, &error)) {
+        const QString message = error.isEmpty() ? QStringLiteral("无法启动安装程序") : error;
+        if (m_updateDialog)
+            m_updateDialog->reportInstallError(message);
+        if (m_snackbar)
+            m_snackbar->showMessage(message, true);
+        return;
+    }
+
+    if (m_updateDialog)
+        m_updateDialog->accept();
+    m_forceQuit = true;
+    saveWindowGeometry();
+    if (m_controller)
+        m_controller->shutdown();
+    if (m_tray)
+        m_tray->hide();
+    QTimer::singleShot(0, qApp, &QCoreApplication::quit);
 }
 
 void MainWindow::setupShortcuts()
