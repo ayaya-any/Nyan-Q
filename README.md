@@ -20,11 +20,12 @@ Material 3 风格组件，通过本机 REST API 管理 Mihomo 内核。
   `strict-route`、`route-exclude-address` 等设置
 - TUN 首次启用时安装常驻 Helper 服务，之后无需重启整个应用或重复 UAC
 - 连接页同时显示域名和目标 IP，并标注 `DNS 反查` / `fake-ip` 来源
-- 导入 Clash / Mihomo YAML 订阅或本地文件，支持配额、到期时间、自动更新和热重载
-- 全窗口 YAML 编辑器，支持查找替换、未保存保护、配置重命名
+- 导入 Clash / Mihomo YAML 订阅或本地文件（不再自带内置直连配置），支持配额、到期时间、按订阅独立设置自动更新间隔与热重载
+- 全窗口 YAML 编辑器，支持查找替换、未保存保护、配置重命名及远程订阅自动更新调整
 - 内置语言插件为 YAML 与 JavaScript 提供语法高亮、语法检查和代码提示，无外部 LSP 进程
 - 编辑器支持 `Shift+Alt+F` 一键格式化：YAML 重新整理块结构缩进（保留注释，块标量内容随父级偏移），JavaScript 整理缩进与空行；格式化前会校验不会改变文档语义
 - JavaScript 配置覆写：QuickJS 独立沙箱、全局/订阅专属脚本、排序、远程脚本更新、历史版本与回滚、预览差异
+- 应用内新版本检测与更新：支持自动检查开关、本地代理优先与直连回退、流式下载、`SHA256SUMS.txt` 严格校验及启动安装程序 / 定位便携包，并在设置页与侧边栏提供项目仓库与 Mihomo 内核仓库快捷跳转
 - 深色 / 浅色 / 跟随系统主题
 - 状态感知系统托盘图标（待机 / 规则 / 全局 / 直连 / TUN）、单实例、开机启动、启动时最小化、关闭到托盘
 
@@ -82,7 +83,7 @@ build\Release\Nyan-Q.exe
 输出：
 
 - `dist\Nyan-Q\`
-- `dist\Nyan-Q-0.2.6-win64.zip`
+- `dist\Nyan-Q-0.2.7-win64.zip`
 
 制作简体中文安装包：
 
@@ -92,7 +93,7 @@ build\Release\Nyan-Q.exe
 
 输出：
 
-- `dist\Nyan-Q-0.2.6-win64-setup.exe`
+- `dist\Nyan-Q-0.2.7-win64-setup.exe`
 - 默认安装到 `%LOCALAPPDATA%\Programs\Nyan-Q`
 - 安装前检测并安装所需的 MSVC x64 运行库
 - 卸载默认保留 `%LOCALAPPDATA%\Nyan-Q` 中的配置和订阅
@@ -100,7 +101,7 @@ build\Release\Nyan-Q.exe
 安装包由 `nyan-setup.exe pack` 生成，可用以下命令无界面校验归档完整性：
 
 ```powershell
-.\dist\Nyan-Q-0.2.6-win64-setup.exe --extract-to .\build\installer-verify
+.\dist\Nyan-Q-0.2.7-win64-setup.exe --extract-to .\build\installer-verify
 ```
 
 ### 发布
@@ -116,12 +117,13 @@ build\Release\Nyan-Q.exe
 
 ## 使用
 
-1. 打开 **订阅**，导入订阅链接或本地 YAML 文件。
+1. 打开 **配置**，导入远程订阅（可同时设置自动更新间隔）或本地 YAML 文件；导入首个配置后会自动启动 Mihomo 内核。
 2. 在 **代理** 页选择代理组和节点。
 3. 在仪表盘或设置页开启系统代理；首次开启 TUN 会安装 Helper 服务，之后无需重启应用。
-4. 在 **配置** 页编辑 YAML，保存后当前配置会自动热重载。
+4. 在 **配置** 页点击订阅设置或打开 YAML 编辑器调整配置与自动更新，保存后当前配置会自动热重载。
 5. 在 **脚本** 页新建或导入 JavaScript，按需关联订阅。脚本会在独立 QuickJS
    上下文中执行，生成的最终配置先经 `mihomo -t` 校验，通过后才加载到内核。
+6. 在 **设置 → 关于** 中可开启自动检查更新、手动检测并校验安装新版本，或一键打开 Nyan-Q 项目仓库与 Mihomo 内核仓库。
 
 详细设计、示例和安全边界见
 [JavaScript 配置覆写](docs/2026-11-09-javascript-overrides.md)。
@@ -155,9 +157,9 @@ TUN 需要管理员权限，但 Nyan-Q 不再让 GUI 以管理员身份重启。
 
 Helper 短暂失联时，Nyan-Q 会自动重连并核验内核状态。若故障持续，请查看应用内的
 **日志**页，或按 [Helper 通信故障排查](docs/helper-service.md#通信故障与恢复) 查找日志文件。
-本版本（0.2.6）与 0.2.3–0.2.5 兼容：Helper 协议、数据目录与配置格式未变化，升级不需要
+本版本（0.2.7）与 0.2.3–0.2.6 兼容：Helper 协议、数据目录与核心配置格式未变化，升级不需要
 更新 Helper 或确认额外 UAC，详见
-[0.2.6 升级说明](docs/release-notes/v0.2.6.md#升级说明)。安装位置、安全边界和卸载命令见
+[0.2.7 升级说明](docs/release-notes/v0.2.7.md#升级说明)。安装位置、安全边界和卸载命令见
 [Helper 服务](docs/helper-service.md)。
 
 TUN 设置会合并保留订阅或脚本里的 `tun` 字段：`stack`、`mtu`、`strict-route`、
@@ -207,6 +209,7 @@ settings.ini       应用设置
 profiles/          订阅与配置
 scripts/           JavaScript 脚本、历史版本与运行日志
 runtime/           运行时配置和内核日志
+updates/           应用内更新下载与校验缓存
 nyan-q.log         应用日志
 ```
 

@@ -48,7 +48,7 @@ libyaml 以静态库形式链接进 Nyan-Q，仅处理内存中的 YAML 文本�
 
 ## Nyan Setup
 
-- 版本：v0.1.3（`nyan-setup.exe`，由 `scripts/fetch-deps.ps1` 下载并校验）。
+- 版本：v0.1.5（`nyan-setup.exe`，由 `scripts/fetch-deps.ps1` 下载并校验）。
 - 用途：构建 Windows 安装包的自解压安装器生成器。
 - 授权：MIT License。
 - 许可证：`licenses/Nyan-Setup-LICENSE.txt`。
