@@ -157,6 +157,13 @@ void SettingsPage::buildUi()
                : QStringLiteral("虚拟网卡全局透明代理，首次开启会安装 Helper 服务"),
            QStringLiteral("security"), m_tun, true);
 
+    m_delayUrl = new QLineEdit(network);
+    m_delayUrl->setMinimumWidth(310);
+    m_delayUrl->setPlaceholderText(QStringLiteral("http://www.gstatic.com/generate_204"));
+    addRow(networkLayout, network, QStringLiteral("延迟测试地址"),
+           QStringLiteral("测速时请求的 204 地址，应返回空响应"), QStringLiteral("speed"),
+           m_delayUrl, true);
+
     // Startup and behavior
     M3Card* behavior = makeSection(
         m_content, m_sections, QStringLiteral("启动与行为"),
@@ -166,7 +173,7 @@ void SettingsPage::buildUi()
     m_autoLaunch = makeSwitch(behavior);
     addRow(behaviorLayout, behavior, QStringLiteral("开机自动启动"),
            QStringLiteral("通过 Windows 当前用户启动项添加 Nyan-Q"), QStringLiteral("login"),
-           m_autoLaunch, true);
+           m_autoLaunch, false);
 
     m_startMinimized = makeSwitch(behavior);
     addRow(behaviorLayout, behavior, QStringLiteral("启动时最小化"),
@@ -177,29 +184,6 @@ void SettingsPage::buildUi()
     addRow(behaviorLayout, behavior, QStringLiteral("关闭时最小化到托盘"),
            QStringLiteral("关闭主窗口时继续在后台运行内核"), QStringLiteral("notifications"),
            m_closeToTray, true);
-
-    // Subscription
-    M3Card* subscription = makeSection(
-        m_content, m_sections, QStringLiteral("订阅"),
-        QStringLiteral("自动更新会在后台下载当前远程订阅，并热重载配置。"));
-    auto* subscriptionLayout = qobject_cast<QVBoxLayout*>(subscription->layout());
-
-    m_updateInterval = new M3SegmentedControl(
-        {QStringLiteral("关闭"), QStringLiteral("6 小时"), QStringLiteral("12 小时"),
-         QStringLiteral("24 小时")},
-        subscription);
-    m_updateInterval->setCompact(true);
-    m_updateInterval->setFixedWidth(390);
-    addRow(subscriptionLayout, subscription, QStringLiteral("自动更新订阅"),
-           QStringLiteral("仅对当前激活的远程订阅生效"), QStringLiteral("update"),
-           m_updateInterval, false);
-
-    m_delayUrl = new QLineEdit(subscription);
-    m_delayUrl->setMinimumWidth(310);
-    m_delayUrl->setPlaceholderText(QStringLiteral("http://www.gstatic.com/generate_204"));
-    addRow(subscriptionLayout, subscription, QStringLiteral("延迟测试地址"),
-           QStringLiteral("测速时请求的 204 地址，应返回空响应"), QStringLiteral("speed"),
-           m_delayUrl, true);
 
     // Application logging
     M3Card* logging = makeSection(
@@ -335,8 +319,6 @@ void SettingsPage::buildUi()
     }
     connect(m_theme, &M3SegmentedControl::currentChanged, this,
             [this](int, const QString&) { markDirty(); });
-    connect(m_updateInterval, &M3SegmentedControl::currentChanged, this,
-            [this](int, const QString&) { markDirty(); });
     connect(m_logLevel, &M3SegmentedControl::currentChanged, this,
             [this](int, const QString&) { markDirty(); });
     connect(m_appLogLevel, &M3SegmentedControl::currentChanged, this,
@@ -384,14 +366,6 @@ void SettingsPage::refreshFromSettings()
     m_startMinimized->setChecked(settings.startMinimized);
     m_closeToTray->setChecked(settings.closeToTray);
 
-    int intervalIndex = 0;
-    if (settings.subscriptionIntervalHours >= 24)
-        intervalIndex = 3;
-    else if (settings.subscriptionIntervalHours >= 12)
-        intervalIndex = 2;
-    else if (settings.subscriptionIntervalHours > 0)
-        intervalIndex = 1;
-    m_updateInterval->setCurrentIndex(intervalIndex);
     m_delayUrl->setText(settings.delayTestUrl);
     m_corePath->setText(settings.corePath);
 
@@ -462,8 +436,6 @@ void SettingsPage::apply()
     next.appLogLevel =
         appLevels.value(m_appLogLevel->currentIndex(), QStringLiteral("info"));
     next.appLogToFile = m_appLogToFile->isChecked();
-    static const QList<int> intervals = {0, 6, 12, 24};
-    next.subscriptionIntervalHours = intervals.value(m_updateInterval->currentIndex(), 0);
     // The mode is controlled from the dashboard; preserve its current value.
     next.mode = m_controller->settings().mode;
 

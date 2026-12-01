@@ -29,13 +29,12 @@ struct AppSettings {
     QString theme = QStringLiteral("dark");
     QString corePath;
     QString delayTestUrl = QStringLiteral("http://www.gstatic.com/generate_204");
-    int subscriptionIntervalHours = 0;
 };
 
 struct ProfileMeta {
     QString id;
     QString name;
-    QString type;   // remote, local, builtin
+    QString type;   // remote, local
     QString url;
     QString fileName;
     QDateTime updatedAt;

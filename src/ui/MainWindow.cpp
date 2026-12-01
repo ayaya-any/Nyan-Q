@@ -262,6 +262,9 @@ void MainWindow::wire()
         m_sidebar->setActiveProfileName(m_controller->activeProfileName());
         updateWindowStatus();
     });
+    connect(m_controller->profileStore(), &ProfileStore::changed, this, [this] {
+        m_sidebar->setActiveProfileName(m_controller->activeProfileName());
+    });
     connect(m_controller, &ClashController::coreVersionChanged, this,
             [this](const QString&) {
                 updateWindowStatus();

@@ -14,6 +14,7 @@
 #include <QLineEdit>
 #include <QPainter>
 #include <QShortcut>
+#include <QSpinBox>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QVBoxLayout>
@@ -150,6 +151,47 @@ void ConfigEditorView::buildUi()
     m_fileName->setProperty("role", "micro");
     m_fileName->setWordWrap(true);
     sideLayout->addWidget(m_fileName);
+
+    if (m_profile.remote()) {
+        sideLayout->addWidget(new M3Divider(side));
+
+        auto* autoRow = new QHBoxLayout;
+        autoRow->setContentsMargins(0, 0, 0, 0);
+        autoRow->addWidget(captionLabel(QStringLiteral("自动更新订阅"), side));
+        autoRow->addStretch();
+        m_autoUpdateSwitch = new M3Switch(side);
+        m_autoUpdateSwitch->setChecked(m_profile.updateIntervalHours > 0);
+        autoRow->addWidget(m_autoUpdateSwitch);
+        sideLayout->addLayout(autoRow);
+
+        auto* intervalRow = new QHBoxLayout;
+        intervalRow->setContentsMargins(0, 0, 0, 0);
+        intervalRow->addWidget(captionLabel(QStringLiteral("更新间隔"), side));
+        intervalRow->addStretch();
+        m_updateIntervalSpin = new QSpinBox(side);
+        m_updateIntervalSpin->setRange(1, 24 * 30);
+        m_updateIntervalSpin->setSuffix(QStringLiteral(" 小时"));
+        m_updateIntervalSpin->setFixedWidth(104);
+        m_updateIntervalSpin->setValue(
+            m_profile.updateIntervalHours > 0 ? m_profile.updateIntervalHours : 24);
+        m_updateIntervalSpin->setEnabled(m_profile.updateIntervalHours > 0);
+        intervalRow->addWidget(m_updateIntervalSpin);
+        sideLayout->addLayout(intervalRow);
+
+        connect(m_autoUpdateSwitch, &QAbstractButton::toggled, this, [this](bool checked) {
+            if (m_syncingMeta)
+                return;
+            if (m_updateIntervalSpin)
+                m_updateIntervalSpin->setEnabled(checked);
+            commitAutoUpdate();
+        });
+        connect(m_updateIntervalSpin, QOverload<int>::of(&QSpinBox::valueChanged), this,
+                [this](int) {
+                    if (m_syncingMeta || !m_autoUpdateSwitch || !m_autoUpdateSwitch->isChecked())
+                        return;
+                    commitAutoUpdate();
+                });
+    }
 
     sideLayout->addWidget(new M3Divider(side));
 
@@ -550,6 +592,31 @@ void ConfigEditorView::commitName()
     m_profile.name = name;
     m_nameEdit->setText(name);
     setFeedback(QStringLiteral("配置名称已更新"));
+    emit profileChanged();
+}
+
+void ConfigEditorView::commitAutoUpdate()
+{
+    if (!m_controller || !m_controller->profileStore() || !m_autoUpdateSwitch ||
+        !m_updateIntervalSpin) {
+        return;
+    }
+    const int hours =
+        m_autoUpdateSwitch->isChecked() ? qBound(1, m_updateIntervalSpin->value(), 24 * 30) : 0;
+    QString error;
+    if (!m_controller->profileStore()->setUpdateInterval(m_profile.id, hours, &error)) {
+        m_syncingMeta = true;
+        m_autoUpdateSwitch->setChecked(m_profile.updateIntervalHours > 0);
+        m_updateIntervalSpin->setEnabled(m_profile.updateIntervalHours > 0);
+        if (m_profile.updateIntervalHours > 0)
+            m_updateIntervalSpin->setValue(m_profile.updateIntervalHours);
+        m_syncingMeta = false;
+        setFeedback(error, true);
+        return;
+    }
+    m_profile.updateIntervalHours = hours;
+    setFeedback(hours > 0 ? QStringLiteral("已开启自动更新（每 %1 小时）").arg(hours)
+                          : QStringLiteral("已关闭自动更新"));
     emit profileChanged();
 }
 

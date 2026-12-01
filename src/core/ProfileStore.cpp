@@ -52,8 +52,14 @@ cq::ProfileMeta profileFromJson(const QJsonObject& o)
     p.download = static_cast<qint64>(o.value(QStringLiteral("download")).toDouble());
     p.total = static_cast<qint64>(o.value(QStringLiteral("total")).toDouble());
     p.expireAt = static_cast<qint64>(o.value(QStringLiteral("expireAt")).toDouble());
-    p.updateIntervalHours = o.value(QStringLiteral("updateIntervalHours")).toInt();
+    const int interval = o.value(QStringLiteral("updateIntervalHours")).toInt();
+    p.updateIntervalHours = interval > 0 ? qBound(1, interval, 24 * 30) : 0;
     return p;
+}
+
+int normalizedUpdateInterval(int hours)
+{
+    return hours > 0 ? qBound(1, hours, 24 * 30) : 0;
 }
 
 QString normalizedName(const QString& raw)
@@ -79,7 +85,6 @@ void ProfileStore::initialize(const QString& profilesDir)
     m_directory = QDir::cleanPath(profilesDir);
     QDir().mkpath(m_directory);
     loadMetadata();
-    ensureBuiltin();
     ensureActive();
 }
 
@@ -102,6 +107,7 @@ void ProfileStore::loadMetadata()
         return;
     const QJsonObject root = doc.object();
     m_activeId = root.value(QStringLiteral("active")).toString();
+    bool migratedBuiltin = false;
     const QJsonArray list = root.value(QStringLiteral("profiles")).toArray();
     for (const QJsonValue& value : list) {
         if (!value.isObject())
@@ -109,11 +115,20 @@ void ProfileStore::loadMetadata()
         cq::ProfileMeta profile = profileFromJson(value.toObject());
         if (profile.id.isEmpty() || profile.fileName.isEmpty())
             continue;
+        if (profile.type == QStringLiteral("builtin")) {
+            QFile::remove(configPath(profile));
+            if (m_activeId == profile.id)
+                m_activeId.clear();
+            migratedBuiltin = true;
+            continue;
+        }
         if (!QFileInfo::exists(configPath(profile)))
             continue;
         profile.active = profile.id == m_activeId;
         m_profiles.append(profile);
     }
+    if (migratedBuiltin)
+        saveMetadata();
 }
 
 void ProfileStore::saveMetadata() const
@@ -134,34 +149,13 @@ void ProfileStore::saveMetadata() const
     file.commit();
 }
 
-void ProfileStore::ensureBuiltin()
-{
-    if (!m_profiles.isEmpty())
-        return;
-
-    QFile resource(QStringLiteral(":/config/starter.yaml"));
-    if (!resource.open(QIODevice::ReadOnly))
-        return;
-    const QByteArray data = resource.readAll();
-
-    cq::ProfileMeta profile;
-    profile.id = makeId();
-    profile.name = QStringLiteral("内置 · 直连");
-    profile.type = QStringLiteral("builtin");
-    profile.fileName = QStringLiteral("builtin-%1.yaml").arg(profile.id.left(6));
-    profile.updatedAt = QDateTime::currentDateTime();
-    if (!writeProfileFile(profile.fileName, data, nullptr))
-        return;
-
-    m_profiles.append(profile);
-    m_activeId = profile.id;
-    saveMetadata();
-}
-
 void ProfileStore::ensureActive()
 {
     if (m_profiles.isEmpty()) {
-        ensureBuiltin();
+        if (!m_activeId.isEmpty()) {
+            m_activeId.clear();
+            saveMetadata();
+        }
         return;
     }
 
@@ -269,8 +263,6 @@ bool ProfileStore::saveConfigContent(const QString& id, const QByteArray& conten
         return false;
 
     profile.updatedAt = QDateTime::currentDateTime();
-    if (profile.type == QStringLiteral("builtin"))
-        profile.type = QStringLiteral("local");
     saveMetadata();
 
     emit changed();
@@ -325,6 +317,104 @@ bool ProfileStore::renameProfile(const QString& id, const QString& name, QString
     if (m_activeId == id)
         emit activeChanged(id);
     emit operationSucceeded(QStringLiteral("配置名称已更新"));
+    return true;
+}
+
+bool ProfileStore::updateSubscription(const QString& id, const QString& name, const QUrl& url,
+                                      int updateIntervalHours, QString* error)
+{
+    if (error)
+        error->clear();
+    if (m_busy) {
+        if (error)
+            *error = QStringLiteral("订阅任务进行中，暂时无法修改设置");
+        return false;
+    }
+
+    const QString trimmed = normalizedName(name);
+    if (trimmed.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("配置名称不能为空");
+        return false;
+    }
+    if (!url.isValid() || (url.scheme() != QStringLiteral("http") &&
+                           url.scheme() != QStringLiteral("https"))) {
+        if (error)
+            *error = QStringLiteral("订阅地址必须是有效的 http/https URL");
+        return false;
+    }
+
+    int index = -1;
+    for (int i = 0; i < m_profiles.size(); ++i) {
+        if (m_profiles.at(i).id == id) {
+            index = i;
+            break;
+        }
+    }
+    if (index < 0) {
+        if (error)
+            *error = QStringLiteral("找不到这个订阅");
+        return false;
+    }
+    if (!m_profiles.at(index).remote()) {
+        if (error)
+            *error = QStringLiteral("只有远程订阅支持修改订阅设置");
+        return false;
+    }
+    for (int i = 0; i < m_profiles.size(); ++i) {
+        if (i != index && m_profiles.at(i).name.compare(trimmed, Qt::CaseInsensitive) == 0) {
+            if (error)
+                *error = QStringLiteral("已存在同名配置");
+            return false;
+        }
+    }
+
+    cq::ProfileMeta& profile = m_profiles[index];
+    const int normalizedInterval = normalizedUpdateInterval(updateIntervalHours);
+    const QString urlString = url.toString();
+    if (profile.name == trimmed && profile.url == urlString &&
+        profile.updateIntervalHours == normalizedInterval) {
+        return true;
+    }
+
+    profile.name = trimmed;
+    profile.url = urlString;
+    profile.updateIntervalHours = normalizedInterval;
+    saveMetadata();
+    emit changed();
+    emit operationSucceeded(QStringLiteral("订阅「%1」设置已保存").arg(profile.name));
+    return true;
+}
+
+bool ProfileStore::setUpdateInterval(const QString& id, int updateIntervalHours, QString* error)
+{
+    if (error)
+        error->clear();
+    int index = -1;
+    for (int i = 0; i < m_profiles.size(); ++i) {
+        if (m_profiles.at(i).id == id) {
+            index = i;
+            break;
+        }
+    }
+    if (index < 0) {
+        if (error)
+            *error = QStringLiteral("找不到这个订阅");
+        return false;
+    }
+    if (!m_profiles.at(index).remote()) {
+        if (error)
+            *error = QStringLiteral("只有远程订阅支持自动更新");
+        return false;
+    }
+
+    cq::ProfileMeta& profile = m_profiles[index];
+    const int normalizedInterval = normalizedUpdateInterval(updateIntervalHours);
+    if (profile.updateIntervalHours == normalizedInterval)
+        return true;
+    profile.updateIntervalHours = normalizedInterval;
+    saveMetadata();
+    emit changed();
     return true;
 }
 
@@ -463,7 +553,7 @@ void ProfileStore::setBusy(bool busy)
     emit busyChanged(busy);
 }
 
-void ProfileStore::importUrl(const QString& name, const QUrl& url)
+void ProfileStore::importUrl(const QString& name, const QUrl& url, int updateIntervalHours)
 {
     if (m_busy) {
         emit operationFailed(QStringLiteral("已有订阅任务正在进行"));
@@ -474,7 +564,8 @@ void ProfileStore::importUrl(const QString& name, const QUrl& url)
         emit operationFailed(QStringLiteral("订阅地址必须是有效的 http/https URL"));
         return;
     }
-    beginDownload(PendingKind::Import, QString(), name, url);
+    beginDownload(PendingKind::Import, QString(), name, url,
+                  normalizedUpdateInterval(updateIntervalHours));
 }
 
 void ProfileStore::refreshProfile(const QString& id)
@@ -492,11 +583,12 @@ void ProfileStore::refreshProfile(const QString& id)
         emit operationFailed(QStringLiteral("本地配置无法从网络更新"));
         return;
     }
-    beginDownload(PendingKind::Refresh, id, profile->name, QUrl(profile->url));
+    beginDownload(PendingKind::Refresh, id, profile->name, QUrl(profile->url),
+                  profile->updateIntervalHours);
 }
 
 void ProfileStore::beginDownload(PendingKind kind, const QString& profileId, const QString& name,
-                                 const QUrl& url)
+                                 const QUrl& url, int updateIntervalHours)
 {
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::UserAgentHeader, userAgent());
@@ -510,6 +602,7 @@ void ProfileStore::beginDownload(PendingKind kind, const QString& profileId, con
     m_pending.profileId = profileId;
     m_pending.requestedName = name;
     m_pending.url = url;
+    m_pending.updateIntervalHours = normalizedUpdateInterval(updateIntervalHours);
     m_pending.reply = m_network.get(request);
 
     QNetworkReply* reply = m_pending.reply;
@@ -557,6 +650,7 @@ void ProfileStore::finishDownload(QNetworkReply* reply)
         profile.type = QStringLiteral("remote");
         profile.url = pending.url.toString();
         profile.fileName = fileNameForId(profile.id);
+        profile.updateIntervalHours = normalizedUpdateInterval(pending.updateIntervalHours);
     }
 
     QString desiredName = pending.requestedName;
@@ -570,10 +664,6 @@ void ProfileStore::finishDownload(QNetworkReply* reply)
 
     profile.updatedAt = QDateTime::currentDateTime();
     applyUserInfo(reply->rawHeader("subscription-userinfo"), profile);
-    bool ok = false;
-    const int interval = reply->rawHeader("profile-update-interval").toInt(&ok);
-    if (ok && interval > 0)
-        profile.updateIntervalHours = qBound(1, interval, 24 * 30);
 
     QString writeError;
     if (!writeProfileFile(profile.fileName, data, &writeError)) {
@@ -711,8 +801,6 @@ void ProfileStore::removeProfile(const QString& id)
         if (!m_profiles.isEmpty())
             m_activeId = m_profiles.first().id;
     }
-    if (m_profiles.isEmpty())
-        ensureBuiltin();
     ensureActive();
     saveMetadata();
     emit changed();

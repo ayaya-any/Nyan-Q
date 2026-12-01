@@ -9,8 +9,10 @@ class CodeEditor;
 class M3Button;
 class M3IconButton;
 class M3Pill;
+class M3Switch;
 class QLabel;
 class QLineEdit;
+class QSpinBox;
 
 class ConfigEditorView final : public QWidget {
     Q_OBJECT
@@ -40,6 +42,7 @@ private:
     void saveContent();
     void revertContent();
     void commitName();
+    void commitAutoUpdate();
     void updateModifiedState();
     void updateCursorStatus(int line, int column);
     void showFindBar(bool replace);
@@ -58,6 +61,8 @@ private:
     QLineEdit* m_findEdit = nullptr;
     QLineEdit* m_replaceEdit = nullptr;
     QLineEdit* m_nameEdit = nullptr;
+    M3Switch* m_autoUpdateSwitch = nullptr;
+    QSpinBox* m_updateIntervalSpin = nullptr;
     M3Button* m_saveButton = nullptr;
     M3Button* m_revertButton = nullptr;
     M3Pill* m_modifiedPill = nullptr;
@@ -68,4 +73,5 @@ private:
     QLabel* m_issueLabel = nullptr;
     QString m_originalText;
     bool m_readError = false;
+    bool m_syncingMeta = false;
 };

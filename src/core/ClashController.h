@@ -10,7 +10,9 @@
 #include "scripts/ConfigComposer.h"
 #include "scripts/ScriptManager.h"
 
+#include <QDateTime>
 #include <QElapsedTimer>
+#include <QHash>
 #include <QObject>
 #include <QTimer>
 #include <QUrl>
@@ -82,7 +84,9 @@ public slots:
     void closeConnection(const QString& id);
     void closeAllConnections();
 
-    void importUrl(const QString& name, const QUrl& url);
+    void importUrl(const QString& name, const QUrl& url, int updateIntervalHours = 0);
+    bool updateSubscription(const QString& id, const QString& name, const QUrl& url,
+                            int updateIntervalHours, QString* error = nullptr);
     void importFile(const QString& path);
     void refreshProfile(const QString& id);
     void removeProfile(const QString& id);
@@ -197,4 +201,5 @@ private:
     int m_demoTick = 0;
     QElapsedTimer m_lastApiErrorAt;
     QString m_lastApiError;
+    QHash<QString, QDateTime> m_lastAutoUpdateAttempt;
 };

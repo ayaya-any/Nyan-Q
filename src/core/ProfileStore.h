@@ -31,10 +31,14 @@ public:
                            QString* error = nullptr);
     bool renameProfile(const QString& id, const QString& name,
                        QString* error = nullptr);
+    bool updateSubscription(const QString& id, const QString& name, const QUrl& url,
+                            int updateIntervalHours, QString* error = nullptr);
+    bool setUpdateInterval(const QString& id, int updateIntervalHours,
+                           QString* error = nullptr);
     bool isBusy() const { return m_busy; }
     QString directory() const { return m_directory; }
 
-    void importUrl(const QString& name, const QUrl& url);
+    void importUrl(const QString& name, const QUrl& url, int updateIntervalHours = 0);
     void importFile(const QString& path, const QString& name = {});
     void importContent(const QString& name, const QByteArray& content,
                        const QString& type = QStringLiteral("local"), const QUrl& source = {});
@@ -59,16 +63,16 @@ private:
         QString profileId;
         QString requestedName;
         QUrl url;
+        int updateIntervalHours = 0;
         QNetworkReply* reply = nullptr;
     };
 
     void loadMetadata();
     void saveMetadata() const;
-    void ensureBuiltin();
     void ensureActive();
     void setBusy(bool busy);
     void beginDownload(PendingKind kind, const QString& profileId, const QString& name,
-                       const QUrl& url);
+                       const QUrl& url, int updateIntervalHours = 0);
     void finishDownload(QNetworkReply* reply);
     void fail(const QString& message);
     bool validateContent(const QByteArray& data, QString* error) const;

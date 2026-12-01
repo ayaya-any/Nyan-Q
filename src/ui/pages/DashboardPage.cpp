@@ -620,6 +620,8 @@ void DashboardPage::wire()
             });
     connect(m_controller->profileStore(), &ProfileStore::profileUpdated, this,
             [this](const QString&) { updateConfigCard(); });
+    connect(m_controller->profileStore(), &ProfileStore::changed, this,
+            [this] { updateConfigCard(); });
     connect(m_controller, &ClashController::modeChanged, this,
             [this](const QString&) { updateSettings(); });
     connect(m_controller, &ClashController::systemProxyChanged, this,
@@ -856,9 +858,6 @@ void DashboardPage::updateConfigCard()
     if (profile->remote()) {
         m_configTypePill->setText(QStringLiteral("订阅"));
         m_configTypePill->setTone(M3Pill::Tone::Info);
-    } else if (profile->type == QStringLiteral("builtin")) {
-        m_configTypePill->setText(QStringLiteral("内置"));
-        m_configTypePill->setTone(M3Pill::Tone::Neutral);
     } else {
         m_configTypePill->setText(QStringLiteral("本地"));
         m_configTypePill->setTone(M3Pill::Tone::Neutral);
@@ -868,8 +867,6 @@ void DashboardPage::updateConfigCard()
         const QUrl url(profile->url);
         m_configSource->setText(url.host().isEmpty() ? QStringLiteral("远程订阅")
                                                      : url.host());
-    } else if (profile->type == QStringLiteral("builtin")) {
-        m_configSource->setText(QStringLiteral("随应用内置的配置"));
     } else {
         m_configSource->setText(QStringLiteral("本地 YAML 文件"));
     }
@@ -879,9 +876,11 @@ void DashboardPage::updateConfigCard()
     m_configExpiry->setText(profile->expireAt > 0 ? Formatters::expiry(profile->expireAt)
                                                   : QStringLiteral("—"));
     m_configInterval->setText(
-        profile->updateIntervalHours > 0
-            ? QStringLiteral("每 %1 小时").arg(profile->updateIntervalHours)
-            : QStringLiteral("未开启"));
+        profile->remote()
+            ? (profile->updateIntervalHours > 0
+                   ? QStringLiteral("每 %1 小时").arg(profile->updateIntervalHours)
+                   : QStringLiteral("未开启"))
+            : QStringLiteral("—"));
     m_configFile->setText(profile->fileName.isEmpty() ? QStringLiteral("—")
                                                       : profile->fileName);
     m_configFile->setToolTip(m_configFile->text());

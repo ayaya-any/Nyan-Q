@@ -26,11 +26,8 @@ ProfileCard::ProfileCard(const cq::ProfileMeta& profile, QWidget* parent)
     root->setContentsMargins(20, 16, 18, 16);
     root->setSpacing(16);
 
-    auto* icon = new M3IconLabel(profile.type == QStringLiteral("remote")
-                                     ? QStringLiteral("cloud_download")
-                                     : profile.type == QStringLiteral("builtin")
-                                           ? QStringLiteral("bolt")
-                                           : QStringLiteral("description"),
+    auto* icon = new M3IconLabel(profile.remote() ? QStringLiteral("cloud_download")
+                                                  : QStringLiteral("description"),
                                  this);
     icon->setBadge(true);
     icon->setFixedBox(44, 44);
@@ -69,8 +66,6 @@ ProfileCard::ProfileCard(const cq::ProfileMeta& profile, QWidget* parent)
         if (sourceText.size() > 64)
             sourceText = sourceText.left(64) + QStringLiteral("…");
         sourceText = QStringLiteral("订阅 · %1").arg(sourceText);
-    } else if (profile.type == QStringLiteral("builtin")) {
-        sourceText = QStringLiteral("随应用内置的直连配置");
     } else {
         sourceText = QStringLiteral("本地配置文件");
     }
@@ -91,6 +86,14 @@ ProfileCard::ProfileCard(const cq::ProfileMeta& profile, QWidget* parent)
             QStringLiteral("到期 %1").arg(Formatters::expiry(profile.expireAt)), this);
         expiry->setProperty("role", "caption");
         metaRow->addWidget(expiry);
+
+        auto* autoUpdate = new QLabel(
+            profile.updateIntervalHours > 0
+                ? QStringLiteral("自动更新 · 每 %1 小时").arg(profile.updateIntervalHours)
+                : QStringLiteral("自动更新关闭"),
+            this);
+        autoUpdate->setProperty("role", "caption");
+        metaRow->addWidget(autoUpdate);
     }
     metaRow->addStretch();
     center->addLayout(metaRow);
@@ -154,6 +157,15 @@ ProfileCard::ProfileCard(const cq::ProfileMeta& profile, QWidget* parent)
         connect(update, &QAbstractButton::clicked, this,
                 [this] { emit updateRequested(m_profile.id); });
         actions->addWidget(update);
+
+        auto* settings = new M3IconButton(QStringLiteral("tune"), this);
+        settings->setDiameter(32);
+        settings->setGlyphSize(17);
+        settings->setToolTip(QStringLiteral("订阅设置（名称、地址与自动更新）"));
+        settings->setAccessibleName(QStringLiteral("订阅设置 %1").arg(profile.name));
+        connect(settings, &QAbstractButton::clicked, this,
+                [this] { emit settingsRequested(m_profile.id); });
+        actions->addWidget(settings);
     }
 
     auto* createScript = new M3IconButton(QStringLiteral("code"), this);

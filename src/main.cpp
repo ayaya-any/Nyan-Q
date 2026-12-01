@@ -278,6 +278,12 @@ int main(int argc, char* argv[])
     controller.initialize(demo, smokeTest);
 
     if (smokeTest) {
+        QFile starter(QStringLiteral(":/config/starter.yaml"));
+        if (starter.open(QIODevice::ReadOnly)) {
+            controller.profileStore()->importContent(QStringLiteral("Smoke Test"),
+                                                     starter.readAll(),
+                                                     QStringLiteral("local"));
+        }
         QString scriptError;
         const QString scriptId = controller.scriptManager()->createLocalScript(
             QStringLiteral("smoke-script"), QStringLiteral("integration smoke test"),
@@ -628,7 +634,7 @@ int main(int argc, char* argv[])
     if (!startHidden)
         window.show();
 
-    if (!demo) {
+    if (!demo && controller.profileStore()->activeProfile().has_value()) {
         const bool needsStartupElevation =
             !smokeTest && !relaunchElevated && controller.tunEnabled() &&
             !controller.isElevated();

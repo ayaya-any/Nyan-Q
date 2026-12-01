@@ -32,6 +32,7 @@ private:
     void updateBusyState();
     void importUrl();
     void importFile();
+    void editSubscriptionSettings(const cq::ProfileMeta& profile);
     void editProfile(const cq::ProfileMeta& profile);
     void requestDelete(const cq::ProfileMeta& profile);
 

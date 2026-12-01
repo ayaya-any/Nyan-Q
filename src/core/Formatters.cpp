@@ -231,9 +231,7 @@ QString profileTypeLabel(const QString& type)
 {
     if (type == QStringLiteral("remote"))
         return QStringLiteral("订阅");
-    if (type == QStringLiteral("local"))
-        return QStringLiteral("本地");
-    return QStringLiteral("内置");
+    return QStringLiteral("本地");
 }
 
 }  // namespace cq

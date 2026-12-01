@@ -50,7 +50,6 @@ private:
     M3Switch* m_autoLaunch = nullptr;
     M3Switch* m_startMinimized = nullptr;
     M3Switch* m_closeToTray = nullptr;
-    M3SegmentedControl* m_updateInterval = nullptr;
     QLineEdit* m_delayUrl = nullptr;
     QLineEdit* m_corePath = nullptr;
     M3SegmentedControl* m_logLevel = nullptr;

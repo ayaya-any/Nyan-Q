@@ -90,7 +90,7 @@ ClashController::ClashController(QObject* parent)
     m_startupTimer.setSingleShot(true);
     m_startupTimer.setInterval(kStartupTimeoutMs);
     m_statsTimer.setInterval(1000);
-    m_subscriptionTimer.setInterval(30 * 60 * 1000);
+    m_subscriptionTimer.setInterval(15 * 60 * 1000);
     m_demoTimer.setInterval(1100);
     m_configReloadTimer.setSingleShot(true);
     m_configReloadTimer.setInterval(160);
@@ -231,7 +231,22 @@ void ClashController::wire()
     connect(&m_profiles, &ProfileStore::activeChanged, this, [this](const QString& id) {
         m_scripts.setActiveProfileId(id);
         emit activeProfileChanged();
-        scheduleConfigReload();
+        if (m_demo || m_ephemeral || m_shuttingDown)
+            return;
+        if (id.isEmpty()) {
+            if (m_state == cq::CoreState::Running || m_state == cq::CoreState::Starting ||
+                m_process.isRunning()) {
+                log(cq::LogLevel::Info, QStringLiteral("当前已无可用配置，正在停止 Mihomo 核心…"));
+                stop();
+            }
+            return;
+        }
+        if (m_initialized &&
+            (m_state == cq::CoreState::Stopped || m_state == cq::CoreState::Failed)) {
+            start();
+        } else {
+            scheduleConfigReload();
+        }
     });
     connect(&m_profiles, &ProfileStore::profileUpdated, this, [this](const QString& id) {
         if (id != m_profiles.activeId())
@@ -381,6 +396,7 @@ void ClashController::initialize(bool demo, bool ephemeral)
         if (!SettingsStore::applyLaunchAtLogin(m_settings.autoLaunch, &launchError))
             log(cq::LogLevel::Warning, launchError);
         m_subscriptionTimer.start();
+        QTimer::singleShot(60000, this, &ClashController::maybeAutoUpdateSubscription);
     }
 
     connect(qApp, &QCoreApplication::aboutToQuit, this, &ClashController::shutdown);
@@ -393,6 +409,10 @@ void ClashController::initialize(bool demo, bool ephemeral)
         log(cq::LogLevel::Info,
             QStringLiteral("Nyan-Q %1 已启动 · 数据目录 %2")
                 .arg(AppPaths::appVersion(), QDir::toNativeSeparators(AppPaths::dataDir())));
+        if (!m_ephemeral && !m_profiles.activeProfile()) {
+            log(cq::LogLevel::Info,
+                QStringLiteral("尚未导入配置，导入订阅或本地 YAML 后将自动启动内核"));
+        }
     }
     m_initialized = true;
 }
@@ -667,7 +687,13 @@ void ClashController::start()
 
     const auto active = m_profiles.activeProfile();
     if (!active) {
-        failStartup(QStringLiteral("没有可用的配置，请先导入订阅"));
+        if (m_ephemeral) {
+            failStartup(QStringLiteral("没有可用的配置，请先导入订阅"));
+        } else {
+            const QString message = QStringLiteral("没有可用的配置，请先导入订阅或本地 YAML");
+            log(cq::LogLevel::Warning, message);
+            emit notification(message, true);
+        }
         return;
     }
     const QString sourcePath = m_profiles.configPath(*active);
@@ -1441,9 +1467,26 @@ void ClashController::closeAllConnections()
     }
 }
 
-void ClashController::importUrl(const QString& name, const QUrl& url)
+void ClashController::importUrl(const QString& name, const QUrl& url, int updateIntervalHours)
 {
-    m_profiles.importUrl(name, url);
+    m_profiles.importUrl(name, url, updateIntervalHours);
+}
+
+bool ClashController::updateSubscription(const QString& id, const QString& name, const QUrl& url,
+                                         int updateIntervalHours, QString* error)
+{
+    QString localError;
+    if (!m_profiles.updateSubscription(id, name, url, updateIntervalHours, &localError)) {
+        if (error)
+            *error = localError;
+        else if (!localError.isEmpty())
+            emit notification(localError, true);
+        return false;
+    }
+    m_lastAutoUpdateAttempt.remove(id);
+    if (id == m_profiles.activeId())
+        emit activeProfileChanged();
+    return true;
 }
 
 void ClashController::importFile(const QString& path)
@@ -1458,6 +1501,7 @@ void ClashController::refreshProfile(const QString& id)
 
 void ClashController::removeProfile(const QString& id)
 {
+    m_lastAutoUpdateAttempt.remove(id);
     m_profiles.removeProfile(id);
 }
 
@@ -1779,17 +1823,38 @@ void ClashController::updateMemoryUsage()
 
 void ClashController::maybeAutoUpdateSubscription()
 {
-    if (m_demo || m_settings.subscriptionIntervalHours <= 0 || m_profiles.isBusy())
+    if (m_demo || m_ephemeral || m_shuttingDown || m_profiles.isBusy())
         return;
+
+    const QDateTime now = QDateTime::currentDateTime();
+    const auto isDue = [&](const cq::ProfileMeta& profile) {
+        if (!profile.remote() || profile.url.isEmpty() || profile.updateIntervalHours <= 0)
+            return false;
+        const QDateTime lastAttempt = m_lastAutoUpdateAttempt.value(profile.id);
+        if (lastAttempt.isValid() && lastAttempt.secsTo(now) < 30 * 60)
+            return false;
+        const qint64 interval = static_cast<qint64>(profile.updateIntervalHours) * 3600;
+        return !profile.updatedAt.isValid() || profile.updatedAt.secsTo(now) >= interval;
+    };
+
     const auto active = m_profiles.activeProfile();
-    if (!active || !active->remote() || active->url.isEmpty())
+    if (active && isDue(*active)) {
+        m_lastAutoUpdateAttempt.insert(active->id, now);
+        log(cq::LogLevel::Info, QStringLiteral("开始自动更新订阅「%1」…").arg(active->name));
+        m_profiles.refreshProfile(active->id);
         return;
-    const qint64 interval = static_cast<qint64>(m_settings.subscriptionIntervalHours) * 3600;
-    if (active->updatedAt.isValid() &&
-        active->updatedAt.secsTo(QDateTime::currentDateTime()) < interval)
-        return;
-    log(cq::LogLevel::Info, QStringLiteral("开始自动更新当前订阅…"));
-    m_profiles.refreshProfile(active->id);
+    }
+
+    for (const cq::ProfileMeta& profile : m_profiles.profiles()) {
+        if (active && profile.id == active->id)
+            continue;
+        if (isDue(profile)) {
+            m_lastAutoUpdateAttempt.insert(profile.id, now);
+            log(cq::LogLevel::Info, QStringLiteral("开始自动更新订阅「%1」…").arg(profile.name));
+            m_profiles.refreshProfile(profile.id);
+            return;
+        }
+    }
 }
 
 QString ClashController::controllerEndpoint() const

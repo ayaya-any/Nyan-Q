@@ -57,10 +57,6 @@ cq::AppSettings SettingsStore::load()
         ini.value(QStringLiteral("behavior/startMinimized"), settings.startMinimized).toBool();
     settings.closeToTray =
         ini.value(QStringLiteral("behavior/closeToTray"), settings.closeToTray).toBool();
-    settings.subscriptionIntervalHours =
-        ini.value(QStringLiteral("behavior/subscriptionIntervalHours"),
-                  settings.subscriptionIntervalHours)
-            .toInt();
 
     settings.theme = ini.value(QStringLiteral("appearance/theme"), settings.theme).toString();
     if (settings.theme != QStringLiteral("light") && settings.theme != QStringLiteral("system"))
@@ -115,8 +111,6 @@ void SettingsStore::save(const cq::AppSettings& settings)
     ini.setValue(QStringLiteral("behavior/autoLaunch"), settings.autoLaunch);
     ini.setValue(QStringLiteral("behavior/startMinimized"), settings.startMinimized);
     ini.setValue(QStringLiteral("behavior/closeToTray"), settings.closeToTray);
-    ini.setValue(QStringLiteral("behavior/subscriptionIntervalHours"),
-                 settings.subscriptionIntervalHours);
 
     ini.setValue(QStringLiteral("appearance/theme"), settings.theme);
     ini.sync();

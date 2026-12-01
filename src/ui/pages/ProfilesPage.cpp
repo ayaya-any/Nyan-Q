@@ -112,7 +112,8 @@ void ProfilesPage::importUrl()
     ProfileDialog dialog(window());
     if (dialog.exec() != QDialog::Accepted)
         return;
-    m_controller->importUrl(dialog.profileName(), dialog.profileUrl());
+    m_controller->importUrl(dialog.profileName(), dialog.profileUrl(),
+                            dialog.updateIntervalHours());
 }
 
 void ProfilesPage::importFile()
@@ -122,6 +123,22 @@ void ProfilesPage::importFile()
         QStringLiteral("Clash 配置 (*.yaml *.yml);;所有文件 (*.*)"));
     if (!path.isEmpty())
         m_controller->importFile(path);
+}
+
+void ProfilesPage::editSubscriptionSettings(const cq::ProfileMeta& profile)
+{
+    if (!profile.remote())
+        return;
+    QStringList otherNames;
+    for (const cq::ProfileMeta& item : m_controller->profileStore()->profiles()) {
+        if (item.id != profile.id)
+            otherNames.append(item.name);
+    }
+    ProfileDialog dialog(profile, otherNames, window());
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    m_controller->updateSubscription(profile.id, dialog.profileName(), dialog.profileUrl(),
+                                     dialog.updateIntervalHours());
 }
 
 void ProfilesPage::openActiveConfigEditor()
@@ -138,11 +155,15 @@ void ProfilesPage::editProfile(const cq::ProfileMeta& profile)
 
 void ProfilesPage::requestDelete(const cq::ProfileMeta& profile)
 {
+    const bool isLast = m_controller->profileStore()->profiles().size() <= 1;
     const QString message =
         profile.active
-            ? QStringLiteral("「%1」当前正在使用。删除后将自动切换到其他配置，"
-                             "并重启正在运行的 Mihomo 内核。")
-                  .arg(profile.name)
+            ? (isLast
+                   ? QStringLiteral("「%1」是最后一个配置。删除后将停止正在运行的 Mihomo 内核，"
+                                    "此操作无法撤销。")
+                         .arg(profile.name)
+                   : QStringLiteral("「%1」当前正在使用。删除后将自动切换到其他配置并重新加载。")
+                         .arg(profile.name))
             : QStringLiteral("将删除本地保存的「%1」，此操作无法撤销。").arg(profile.name);
     if (ConfirmDialog::ask(window(), QStringLiteral("删除配置"), message, QStringLiteral("删除"),
                            true)) {
@@ -182,6 +203,9 @@ void ProfilesPage::rebuild()
         connect(card, &ProfileCard::updateRequested, this, [this](const QString& id) {
             m_controller->refreshProfile(id);
         });
+        connect(card, &ProfileCard::settingsRequested, this, [this, profile](const QString&) {
+            editSubscriptionSettings(profile);
+        });
         connect(card, &ProfileCard::editRequested, this, [this, profile](const QString&) {
             editProfile(profile);
         });
@@ -194,10 +218,13 @@ void ProfilesPage::rebuild()
     }
 
     if (profiles.isEmpty()) {
+        m_listLayout->addStretch(1);
         auto* empty = new M3EmptyState(
             QStringLiteral("layers"), QStringLiteral("还没有配置文件"),
             QStringLiteral("导入 Clash 订阅或本地 YAML 配置以开始使用。"), m_content);
-        m_listLayout->addWidget(empty);
+        auto* action = empty->addAction(QStringLiteral("导入订阅"));
+        connect(action, &QAbstractButton::clicked, this, &ProfilesPage::importUrl);
+        m_listLayout->addWidget(empty, 0, Qt::AlignHCenter);
     }
 
     m_listLayout->addStretch(1);
