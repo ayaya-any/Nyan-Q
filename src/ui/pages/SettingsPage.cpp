@@ -276,7 +276,7 @@ void SettingsPage::buildUi()
     auto* logo = new QLabel(aboutRow);
     logo->setPixmap(Theme::instance().appIcon().pixmap(48, 48));
     logo->setFixedSize(48, 48);
-    aboutRowLayout->addWidget(logo);
+    aboutRowLayout->addWidget(logo, 0, Qt::AlignVCenter);
     auto* aboutText = new QVBoxLayout;
     aboutText->setContentsMargins(0, 0, 0, 0);
     aboutText->setSpacing(3);
@@ -291,34 +291,57 @@ void SettingsPage::buildUi()
         new QLabel(QStringLiteral("界面与控制器源代码开源构建，内核以独立进程运行。"), aboutRow);
     copyright->setProperty("role", "micro");
     aboutText->addWidget(copyright);
+    m_updateStatusLabel = new QLabel(aboutRow);
+    m_updateStatusLabel->setProperty("role", "micro");
+    m_updateStatusLabel->setWordWrap(true);
+    m_updateStatusLabel->hide();
+    aboutText->addWidget(m_updateStatusLabel);
     aboutRowLayout->addLayout(aboutText, 1);
-    m_aboutKernelPill = new M3Pill(QStringLiteral("内核未运行"), aboutRow);
-    m_aboutKernelPill->setTone(M3Pill::Tone::Neutral);
-    aboutRowLayout->addWidget(m_aboutKernelPill, 0, Qt::AlignVCenter);
-    aboutLayout->addWidget(aboutRow);
 
-    m_autoCheckUpdate = makeSwitch(about);
-    addRow(aboutLayout, about, QStringLiteral("自动检查更新"),
-           QStringLiteral("启动时自动从 GitHub 检测新版本发布"),
-           QStringLiteral("system_update"), m_autoCheckUpdate, true);
+    auto* aboutActions = new QHBoxLayout;
+    aboutActions->setContentsMargins(0, 0, 0, 0);
+    aboutActions->setSpacing(6);
 
-    auto* updateTrailing = new QWidget(about);
-    auto* updateTrailingLayout = new QHBoxLayout(updateTrailing);
-    updateTrailingLayout->setContentsMargins(0, 0, 0, 0);
-    updateTrailingLayout->setSpacing(8);
-    m_updatePill = new M3Pill(QString(), updateTrailing);
+    m_updatePill = new M3Pill(QString(), aboutRow);
     m_updatePill->setTone(M3Pill::Tone::Primary);
     m_updatePill->setDot(true);
     m_updatePill->hide();
-    updateTrailingLayout->addWidget(m_updatePill, 0, Qt::AlignVCenter);
-    m_checkUpdateButton =
-        new M3Button(QStringLiteral("检查更新"), M3Button::Variant::Tonal, updateTrailing);
-    m_checkUpdateButton->setIconText(QStringLiteral("refresh"));
-    m_checkUpdateButton->setCompact(true);
-    updateTrailingLayout->addWidget(m_checkUpdateButton, 0, Qt::AlignVCenter);
-    m_updateRow = addRow(aboutLayout, about, QStringLiteral("软件更新"),
-                         QStringLiteral("当前版本 v%1").arg(AppPaths::appVersion()),
-                         QStringLiteral("update"), updateTrailing, true);
+    aboutActions->addWidget(m_updatePill, 0, Qt::AlignVCenter);
+
+    m_aboutKernelPill = new M3Pill(QStringLiteral("内核未运行"), aboutRow);
+    m_aboutKernelPill->setTone(M3Pill::Tone::Neutral);
+    aboutActions->addWidget(m_aboutKernelPill, 0, Qt::AlignVCenter);
+    aboutActions->addSpacing(4);
+
+    auto* repoButton = new M3IconButton(QStringLiteral("code"), aboutRow);
+    repoButton->setDiameter(34);
+    repoButton->setGlyphSize(18);
+    repoButton->setKind(M3IconButton::Kind::Tonal);
+    repoButton->setToolTip(
+        QStringLiteral("项目仓库\n%1").arg(AppPaths::repositoryUrl()));
+    repoButton->setAccessibleName(QStringLiteral("打开项目仓库"));
+    aboutActions->addWidget(repoButton, 0, Qt::AlignVCenter);
+    connect(repoButton, &QAbstractButton::clicked, this, &SettingsPage::openRepository);
+
+    auto* kernelRepoButton = new M3IconButton(QStringLiteral("memory"), aboutRow);
+    kernelRepoButton->setDiameter(34);
+    kernelRepoButton->setGlyphSize(18);
+    kernelRepoButton->setKind(M3IconButton::Kind::Tonal);
+    kernelRepoButton->setToolTip(
+        QStringLiteral("内核仓库（Mihomo）\n%1").arg(AppPaths::kernelRepositoryUrl()));
+    kernelRepoButton->setAccessibleName(QStringLiteral("打开内核仓库"));
+    aboutActions->addWidget(kernelRepoButton, 0, Qt::AlignVCenter);
+    connect(kernelRepoButton, &QAbstractButton::clicked, this,
+            &SettingsPage::openKernelRepository);
+
+    m_checkUpdateButton = new M3IconButton(QStringLiteral("system_update"), aboutRow);
+    m_checkUpdateButton->setDiameter(34);
+    m_checkUpdateButton->setGlyphSize(18);
+    m_checkUpdateButton->setKind(M3IconButton::Kind::Tonal);
+    m_checkUpdateButton->setToolTip(
+        QStringLiteral("检查软件更新（当前 v%1）").arg(AppPaths::appVersion()));
+    m_checkUpdateButton->setAccessibleName(QStringLiteral("检查软件更新"));
+    aboutActions->addWidget(m_checkUpdateButton, 0, Qt::AlignVCenter);
     connect(m_checkUpdateButton, &QAbstractButton::clicked, this, [this] {
         if (!m_controller)
             return;
@@ -328,12 +351,13 @@ void SettingsPage::buildUi()
             m_controller->checkForUpdates(true);
     });
 
-    auto* repoButton = new M3Button(QStringLiteral("打开 GitHub"), M3Button::Variant::Tonal, about);
-    repoButton->setIconText(QStringLiteral("open_in_new"));
-    repoButton->setCompact(true);
-    addRow(aboutLayout, about, QStringLiteral("项目仓库"), AppPaths::repositoryUrl(),
-           QStringLiteral("code"), repoButton, true);
-    connect(repoButton, &QAbstractButton::clicked, this, &SettingsPage::openRepository);
+    aboutRowLayout->addLayout(aboutActions, 0);
+    aboutLayout->addWidget(aboutRow);
+
+    m_autoCheckUpdate = makeSwitch(about);
+    addRow(aboutLayout, about, QStringLiteral("自动检查更新"),
+           QStringLiteral("启动时自动从 GitHub 检测新版本发布"),
+           QStringLiteral("system_update"), m_autoCheckUpdate, true);
 
     m_sections->addStretch(1);
 
@@ -523,9 +547,14 @@ void SettingsPage::openRepository()
     QDesktopServices::openUrl(QUrl(AppPaths::repositoryUrl()));
 }
 
+void SettingsPage::openKernelRepository()
+{
+    QDesktopServices::openUrl(QUrl(AppPaths::kernelRepositoryUrl()));
+}
+
 void SettingsPage::updateVersionInfo(const QString& statusOverride)
 {
-    if (!m_controller || !m_updateRow || !m_checkUpdateButton || !m_updatePill)
+    if (!m_controller || !m_checkUpdateButton || !m_updatePill || !m_updateStatusLabel)
         return;
 
     const UpdateChecker* updater = m_controller->updateChecker();
@@ -534,11 +563,12 @@ void SettingsPage::updateVersionInfo(const QString& statusOverride)
 
     if (checking) {
         m_updatePill->hide();
-        m_updateRow->setSubtitle(QStringLiteral("正在连接 GitHub 检查新版本…"));
+        m_updateStatusLabel->setText(QStringLiteral("正在连接 GitHub 检查新版本…"));
+        m_updateStatusLabel->show();
         m_checkUpdateButton->setEnabled(false);
-        m_checkUpdateButton->setVariant(M3Button::Variant::Tonal);
-        m_checkUpdateButton->setText(QStringLiteral("检查中…"));
-        m_checkUpdateButton->setIconText(QStringLiteral("sync"));
+        m_checkUpdateButton->setKind(M3IconButton::Kind::Tonal);
+        m_checkUpdateButton->setGlyph(QStringLiteral("sync"));
+        m_checkUpdateButton->setToolTip(QStringLiteral("正在检查更新…"));
         return;
     }
 
@@ -551,22 +581,28 @@ void SettingsPage::updateVersionInfo(const QString& statusOverride)
         m_updatePill->setText(QStringLiteral("发现 %1").arg(tag));
         m_updatePill->setTone(M3Pill::Tone::Primary);
         m_updatePill->show();
-        m_updateRow->setSubtitle(
-            QStringLiteral("当前 v%1 · 点击查看更新内容并下载安装").arg(AppPaths::appVersion()));
-        m_checkUpdateButton->setVariant(M3Button::Variant::Filled);
-        m_checkUpdateButton->setText(QStringLiteral("查看更新"));
-        m_checkUpdateButton->setIconText(QStringLiteral("download"));
+        m_updateStatusLabel->setText(
+            QStringLiteral("新版本 %1 可用 · 点击右侧下载更新并校验安装").arg(tag));
+        m_updateStatusLabel->show();
+        m_checkUpdateButton->setKind(M3IconButton::Kind::Filled);
+        m_checkUpdateButton->setGlyph(QStringLiteral("download"));
+        m_checkUpdateButton->setToolTip(
+            QStringLiteral("发现新版本 %1，点击查看更新并下载安装").arg(tag));
         return;
     }
 
     m_updatePill->hide();
-    m_checkUpdateButton->setVariant(M3Button::Variant::Tonal);
-    m_checkUpdateButton->setText(QStringLiteral("检查更新"));
-    m_checkUpdateButton->setIconText(QStringLiteral("refresh"));
-    m_updateRow->setSubtitle(
-        statusOverride.isEmpty()
-            ? QStringLiteral("当前版本 v%1 · 支持 SHA-256 校验安装").arg(AppPaths::appVersion())
-            : statusOverride);
+    m_checkUpdateButton->setKind(M3IconButton::Kind::Tonal);
+    m_checkUpdateButton->setGlyph(QStringLiteral("system_update"));
+    m_checkUpdateButton->setToolTip(
+        QStringLiteral("检查软件更新（当前 v%1）").arg(AppPaths::appVersion()));
+    if (statusOverride.isEmpty()) {
+        m_updateStatusLabel->clear();
+        m_updateStatusLabel->hide();
+    } else {
+        m_updateStatusLabel->setText(statusOverride);
+        m_updateStatusLabel->show();
+    }
 }
 
 void SettingsPage::updateCoreInfo()

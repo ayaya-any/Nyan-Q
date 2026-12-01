@@ -4,6 +4,7 @@
 
 class ClashController;
 class M3Button;
+class M3IconButton;
 class M3Pill;
 class M3SegmentedControl;
 class M3SettingRow;
@@ -37,6 +38,7 @@ private:
     void browseCore();
     void openDataDirectory();
     void openRepository();
+    void openKernelRepository();
 
     ClashController* m_controller = nullptr;
     PageHeader* m_header = nullptr;
@@ -63,11 +65,11 @@ private:
     M3Switch* m_appLogToFile = nullptr;
     M3SettingRow* m_corePathRow = nullptr;
     M3SettingRow* m_dataRow = nullptr;
-    M3SettingRow* m_updateRow = nullptr;
     M3Pill* m_coreStatusPill = nullptr;
     M3Pill* m_aboutKernelPill = nullptr;
     M3Pill* m_updatePill = nullptr;
-    M3Button* m_checkUpdateButton = nullptr;
+    QLabel* m_updateStatusLabel = nullptr;
+    M3IconButton* m_checkUpdateButton = nullptr;
     M3Button* m_restartCore = nullptr;
     bool m_dirty = false;
     bool m_syncing = false;

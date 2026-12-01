@@ -136,6 +136,11 @@ QString repositoryUrl()
     return QStringLiteral("https://github.com/ayaya-any/Nyan-Q");
 }
 
+QString kernelRepositoryUrl()
+{
+    return QStringLiteral("https://github.com/MetaCubeX/mihomo");
+}
+
 QString latestReleaseApiUrl()
 {
     return QStringLiteral("https://api.github.com/repos/ayaya-any/Nyan-Q/releases/latest");

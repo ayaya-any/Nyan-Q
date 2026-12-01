@@ -20,6 +20,7 @@ QString bundledCorePath();
 QString resolveCorePath(const QString& preferred = {});
 QString appVersion();
 QString repositoryUrl();
+QString kernelRepositoryUrl();
 QString latestReleaseApiUrl();
 
 void ensureDirectories();
