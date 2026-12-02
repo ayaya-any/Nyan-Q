@@ -61,7 +61,7 @@ nyanq_add_test(test_update_checker
         http_test_server.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/core/UpdateChecker.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../src/app/AppPaths.cpp
-    LIBS Qt6::Network
+    LIBS Qt6::Network Qt6::Gui
 )
 target_compile_definitions(test_update_checker PRIVATE
     NYANQ_VERSION="${PROJECT_VERSION}"

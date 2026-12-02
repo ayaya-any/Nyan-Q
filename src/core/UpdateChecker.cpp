@@ -116,6 +116,163 @@ bool UpdateChecker::isNewerVersion(const QString& remoteVersion, const QString& 
     return QVersionNumber::compare(remote, current) > 0;
 }
 
+QString UpdateChecker::formatReleaseNotesMarkdown(const QString& rawMarkdown)
+{
+    if (rawMarkdown.isEmpty())
+        return {};
+
+    QString normalized = rawMarkdown;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+
+    static const QRegularExpression fenceRe(QStringLiteral(R"(^\s*(`{3,}|~{3,}))"));
+    static const QRegularExpression tokenRe(QStringLiteral(
+        R"(\[[^\]]+\]\([^)\s]+\)|<?https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(compare|commits|commit|pull|issues|releases/tag)/([A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+)>?)"));
+
+    auto formatTextSegment = [](const QString& segment) -> QString {
+        QString out;
+        out.reserve(segment.size() + 32);
+        qsizetype lastPos = 0;
+
+        QRegularExpressionMatchIterator it = tokenRe.globalMatch(segment);
+        while (it.hasNext()) {
+            const QRegularExpressionMatch match = it.next();
+            const qsizetype start = match.capturedStart();
+            const qsizetype end = match.capturedEnd();
+            out.append(segment.mid(lastPos, start - lastPos));
+
+            const QString whole = match.captured(0);
+            if (whole.startsWith(QLatin1Char('['))) {
+                out.append(whole);
+                lastPos = end;
+                continue;
+            }
+
+            // Do not rewrite URLs inside raw HTML attributes (e.g. href="...").
+            if (start > 0) {
+                const QChar prev = segment.at(start - 1);
+                if (prev == QLatin1Char('"') || prev == QLatin1Char('\'') ||
+                    prev == QLatin1Char('=')) {
+                    out.append(whole);
+                    lastPos = end;
+                    continue;
+                }
+            }
+
+            const bool hadOpeningAngle = whole.startsWith(QLatin1Char('<'));
+            const bool hadClosingAngle = whole.endsWith(QLatin1Char('>'));
+            QString url = whole;
+            if (hadOpeningAngle)
+                url.remove(0, 1);
+            if (hadClosingAngle)
+                url.chop(1);
+
+            QString trailing;
+            while (!url.isEmpty()) {
+                const QChar c = url.back();
+                if (c == QLatin1Char('.') || c == QLatin1Char(',') || c == QLatin1Char(';') ||
+                    c == QLatin1Char(':') || c == QLatin1Char('!') || c == QLatin1Char('?') ||
+                    c == QLatin1Char(')') || c == QLatin1Char(']')) {
+                    trailing.prepend(c);
+                    url.chop(1);
+                } else {
+                    break;
+                }
+            }
+
+            const QString kind = match.captured(2);
+            QString tail = match.captured(3);
+            if (!trailing.isEmpty() && tail.endsWith(trailing))
+                tail.chop(trailing.size());
+
+            // Strip optional query/fragment when computing the concise display label.
+            QString labelTail = tail;
+            const qsizetype queryPos = labelTail.indexOf(QLatin1Char('?'));
+            if (queryPos >= 0)
+                labelTail = labelTail.left(queryPos);
+            const qsizetype hashPos = labelTail.indexOf(QLatin1Char('#'));
+            if (hashPos >= 0)
+                labelTail = labelTail.left(hashPos);
+            while (labelTail.endsWith(QLatin1Char('/')))
+                labelTail.chop(1);
+
+            QString label;
+            if (kind == QStringLiteral("compare") || kind == QStringLiteral("commits") ||
+                kind == QStringLiteral("releases/tag")) {
+                label = labelTail;
+            } else if (kind == QStringLiteral("pull") || kind == QStringLiteral("issues")) {
+                label = QStringLiteral("#%1").arg(labelTail);
+            } else if (kind == QStringLiteral("commit")) {
+                label = labelTail.left(7);
+            }
+
+            if (!label.isEmpty() && !url.isEmpty()) {
+                out.append(QStringLiteral("[%1](%2)").arg(label, url));
+                out.append(trailing);
+            } else {
+                out.append(whole);
+            }
+            lastPos = end;
+        }
+        out.append(segment.mid(lastPos));
+        return out;
+    };
+
+    auto formatInlineLine = [&](const QString& line) -> QString {
+        QString result;
+        result.reserve(line.size() + 32);
+        qsizetype pos = 0;
+        const qsizetype len = line.size();
+        while (pos < len) {
+            const qsizetype tickStart = line.indexOf(QLatin1Char('`'), pos);
+            if (tickStart < 0) {
+                result.append(formatTextSegment(line.mid(pos)));
+                break;
+            }
+            if (tickStart > pos)
+                result.append(formatTextSegment(line.mid(pos, tickStart - pos)));
+            qsizetype tickEnd = tickStart;
+            while (tickEnd < len && line.at(tickEnd) == QLatin1Char('`'))
+                ++tickEnd;
+            const QString delimiter = line.mid(tickStart, tickEnd - tickStart);
+            const qsizetype closing = line.indexOf(delimiter, tickEnd);
+            if (closing < 0) {
+                result.append(line.mid(tickStart));
+                break;
+            }
+            const qsizetype codeEnd = closing + delimiter.size();
+            result.append(line.mid(tickStart, codeEnd - tickStart));
+            pos = codeEnd;
+        }
+        return result;
+    };
+
+    const QStringList lines = normalized.split(QLatin1Char('\n'));
+    QStringList outLines;
+    outLines.reserve(lines.size());
+    bool inFence = false;
+    QChar fenceChar;
+    qsizetype fenceLen = 0;
+
+    for (const QString& line : lines) {
+        const QRegularExpressionMatch fenceMatch = fenceRe.match(line);
+        if (fenceMatch.hasMatch()) {
+            const QString marker = fenceMatch.captured(1);
+            if (!inFence) {
+                inFence = true;
+                fenceChar = marker.at(0);
+                fenceLen = marker.size();
+            } else if (marker.at(0) == fenceChar && marker.size() >= fenceLen) {
+                inFence = false;
+            }
+            outLines.append(line);
+            continue;
+        }
+        outLines.append(inFence ? line : formatInlineLine(line));
+    }
+    return outLines.join(QLatin1Char('\n'));
+}
+
 bool UpdateChecker::isAllowedUrl(const QUrl& url)
 {
     if (!url.isValid() || url.host().trimmed().isEmpty())
@@ -309,6 +466,43 @@ QString UpdateChecker::fileSha256(const QString& filePath, QString* error)
         return {};
     }
     return QString::fromLatin1(hash.result().toHex()).toLower();
+}
+
+int UpdateChecker::cleanupOldInstallers(const QString& updatesDir, const QString& currentVersion,
+                                        const QString& keepFileName)
+{
+    const QDir dir(updatesDir);
+    if (updatesDir.trimmed().isEmpty() || !dir.exists())
+        return 0;
+
+    static const QRegularExpression packageRe(
+        QStringLiteral(R"(^Nyan-Q-([0-9]+(?:\.[0-9]+)+)-win64(?:-setup\.exe|\.zip)$)"),
+        QRegularExpression::CaseInsensitiveOption);
+
+    const QString normalizedCurrent = normalizeVersion(currentVersion);
+    const bool hasValidCurrent = !QVersionNumber::fromString(normalizedCurrent).isNull();
+
+    int removed = 0;
+    const QFileInfoList entries =
+        dir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot);
+    for (const QFileInfo& entry : entries) {
+        const QString name = entry.fileName();
+        if (!keepFileName.isEmpty() && name.compare(keepFileName, Qt::CaseInsensitive) == 0)
+            continue;
+
+        bool shouldRemove = false;
+        if (name.endsWith(QStringLiteral(".part"), Qt::CaseInsensitive)) {
+            shouldRemove = true;
+        } else if (hasValidCurrent) {
+            const QRegularExpressionMatch match = packageRe.match(name);
+            if (match.hasMatch() && !isNewerVersion(match.captured(1), normalizedCurrent))
+                shouldRemove = true;
+        }
+
+        if (shouldRemove && QFile::remove(entry.absoluteFilePath()))
+            ++removed;
+    }
+    return removed;
 }
 
 bool UpdateChecker::launchInstaller(const QString& filePath, QString* error)
@@ -568,13 +762,11 @@ void UpdateChecker::downloadUpdate(const cq::UpdateInfo& info, const QString& de
         return;
     }
 
-    // Remove stale partial downloads from earlier aborted attempts.
-    const QDir dir(cleanedDir);
-    for (const QFileInfo& entry :
-         dir.entryInfoList({QStringLiteral("*.part")}, QDir::Files | QDir::NoDotAndDotDot)) {
-        QFile::remove(entry.absoluteFilePath());
-    }
+    // Remove stale partial downloads and installers for already-installed
+    // versions before starting a new download.
+    cleanupOldInstallers(cleanedDir, m_currentVersion, info.assetName);
 
+    const QDir dir(cleanedDir);
     m_downloadInfo = info;
     m_destDir = cleanedDir;
     m_downloadedFilePath = dir.filePath(info.assetName);

@@ -189,6 +189,10 @@ void UpdateDialog::applyNotesStyle()
     if (!m_notesView)
         return;
     const Palette& p = pal();
+    QPalette viewPalette = m_notesView->palette();
+    viewPalette.setColor(QPalette::Link, p.primary);
+    viewPalette.setColor(QPalette::LinkVisited, p.primary);
+    m_notesView->setPalette(viewPalette);
     m_notesView->setStyleSheet(
         QStringLiteral("QTextBrowser {"
                        " color: %1;"
@@ -201,6 +205,28 @@ void UpdateDialog::applyNotesStyle()
                        "}")
             .arg(p.onSurface.name(), p.surfaceContainer.name(), p.outlineVariant.name(),
                  p.primary.name(), p.onPrimary.name()));
+    m_notesView->document()->setDefaultStyleSheet(
+        QStringLiteral("a { color: %1; text-decoration: none; }"
+                       "code { background-color: %2; padding: 1px 4px; border-radius: 4px;"
+                       " font-family: \"Cascadia Mono\", \"Consolas\", monospace; }"
+                       "hr { border: none; border-top: 1px solid %3; }"
+                       "table { border-collapse: collapse; margin: 6px 0; }"
+                       "th, td { border: 1px solid %3; padding: 4px 8px; }")
+            .arg(p.primary.name(), p.surfaceContainerHigh.name(), p.outlineVariant.name()));
+    if (m_info.valid())
+        renderReleaseNotes();
+}
+
+void UpdateDialog::renderReleaseNotes()
+{
+    if (!m_notesView)
+        return;
+    if (!m_info.releaseNotes.trimmed().isEmpty()) {
+        m_notesView->setMarkdown(UpdateChecker::formatReleaseNotesMarkdown(m_info.releaseNotes));
+    } else {
+        m_notesView->setPlainText(
+            QStringLiteral("该版本未提供详细更新说明，请点击左下角前往 GitHub 发布页查看完整变更记录。"));
+    }
 }
 
 void UpdateDialog::setUpdateInfo(const cq::UpdateInfo& info)
@@ -237,12 +263,7 @@ void UpdateDialog::refreshInfo()
         metaParts.append(m_info.portableAsset ? QStringLiteral("便携包") : QStringLiteral("安装包"));
     m_metaLabel->setText(metaParts.join(QStringLiteral(" · ")));
 
-    if (!m_info.releaseNotes.trimmed().isEmpty()) {
-        m_notesView->setMarkdown(m_info.releaseNotes);
-    } else {
-        m_notesView->setPlainText(
-            QStringLiteral("该版本未提供详细更新说明，请点击左下角前往 GitHub 发布页查看完整变更记录。"));
-    }
+    renderReleaseNotes();
 
     // Reuse previously verified download if it belongs to this same version.
     if (m_controller) {

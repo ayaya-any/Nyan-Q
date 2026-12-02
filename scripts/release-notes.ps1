@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Tag,
     [Parameter(Mandatory)][string]$Version,
@@ -174,7 +174,8 @@ $lines.Add("")
 $lines.Add("## 完整变更记录")
 $lines.Add("")
 if ($changesUrl) {
-    $lines.Add($changesUrl)
+    $changesLabel = if ($PreviousTag) { "$PreviousTag...$Tag" } else { $Tag }
+    $lines.Add("[$changesLabel]($changesUrl)")
 } else {
     $lines.Add("无可用仓库链接。")
 }

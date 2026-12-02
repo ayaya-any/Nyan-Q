@@ -209,7 +209,7 @@ settings.ini       应用设置
 profiles/          订阅与配置
 scripts/           JavaScript 脚本、历史版本与运行日志
 runtime/           运行时配置和内核日志
-updates/           应用内更新下载与校验缓存
+updates/           应用内更新下载与校验缓存（启动后自动清理旧版本安装包）
 nyan-q.log         应用日志
 ```
 

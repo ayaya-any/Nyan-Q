@@ -449,6 +449,16 @@ void ClashController::initialize(bool demo, bool ephemeral)
             log(cq::LogLevel::Warning, launchError);
         m_subscriptionTimer.start();
         QTimer::singleShot(60000, this, &ClashController::maybeAutoUpdateSubscription);
+        QTimer::singleShot(5000, this, [this] {
+            if (m_shuttingDown || m_updater.isDownloading())
+                return;
+            const int removed = UpdateChecker::cleanupOldInstallers(AppPaths::updatesDir(),
+                                                                    AppPaths::appVersion());
+            if (removed > 0) {
+                log(cq::LogLevel::Info,
+                    QStringLiteral("已自动清理 %1 个旧版本更新安装包").arg(removed));
+            }
+        });
         if (m_settings.autoCheckUpdate) {
             m_updateTimer.start();
             QTimer::singleShot(20000, this, &ClashController::maybeAutoCheckUpdate);

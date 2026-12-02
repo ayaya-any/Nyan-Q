@@ -12,6 +12,7 @@
 #include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextDocument>
 
 class UpdateCheckerTest : public QObject {
     Q_OBJECT
@@ -26,6 +27,8 @@ private slots:
     void downloadsVerifiesAndReusesMatchingInstaller();
     void rejectsSha256MismatchAndDeletesTempFile();
     void rejectsMissingChecksumsAsset();
+    void cleansUpOldInstallersAndPartFiles();
+    void formatsGitHubReleaseNotesLinks();
 };
 
 namespace {
@@ -340,6 +343,94 @@ void UpdateCheckerTest::rejectsMissingChecksumsAsset()
     QVERIFY(failedSpy.first().at(0).toString().contains(QStringLiteral("SHA256SUMS.txt")));
 }
 
-QTEST_GUILESS_MAIN(UpdateCheckerTest)
+void UpdateCheckerTest::cleansUpOldInstallersAndPartFiles()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+
+    auto touch = [&](const QString& name) {
+        QFile file(QDir(dir.path()).filePath(name));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("dummy");
+        file.close();
+    };
+
+    touch(QStringLiteral("Nyan-Q-0.2.5-win64-setup.exe"));
+    touch(QStringLiteral("Nyan-Q-0.2.7-win64-setup.exe"));
+    touch(QStringLiteral("Nyan-Q-0.2.6-win64.zip"));
+    touch(QStringLiteral("Nyan-Q-0.2.8-win64-setup.exe"));
+    touch(QStringLiteral("Nyan-Q-0.2.8-win64-setup.exe.part"));
+    touch(QStringLiteral("user-notes.txt"));
+
+    const int removed =
+        UpdateChecker::cleanupOldInstallers(dir.path(), QStringLiteral("0.2.7"));
+    QCOMPARE(removed, 4);
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("Nyan-Q-0.2.5-win64-setup.exe"))));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("Nyan-Q-0.2.7-win64-setup.exe"))));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("Nyan-Q-0.2.6-win64.zip"))));
+    QVERIFY(!QFile::exists(QDir(dir.path()).filePath(QStringLiteral("Nyan-Q-0.2.8-win64-setup.exe.part"))));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath(QStringLiteral("Nyan-Q-0.2.8-win64-setup.exe"))));
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath(QStringLiteral("user-notes.txt"))));
+
+    // keepFileName must preserve a matching file even if its version <= current.
+    touch(QStringLiteral("Nyan-Q-0.2.7-win64-setup.exe"));
+    QCOMPARE(UpdateChecker::cleanupOldInstallers(dir.path(), QStringLiteral("0.2.7"),
+                                                 QStringLiteral("Nyan-Q-0.2.7-win64-setup.exe")),
+             0);
+    QVERIFY(QFile::exists(QDir(dir.path()).filePath(QStringLiteral("Nyan-Q-0.2.7-win64-setup.exe"))));
+}
+
+void UpdateCheckerTest::formatsGitHubReleaseNotesLinks()
+{
+    const QString raw = QStringLiteral(
+        "## 完整变更记录\r\n"
+        "\r\n"
+        "https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7\r\n"
+        "\r\n"
+        "参考 PR：https://github.com/ayaya-any/Nyan-Q/pull/42，以及"
+        "`https://github.com/ayaya-any/Nyan-Q/compare/v0.2.5...v0.2.6`。\r\n"
+        "\r\n"
+        "已有链接：[v0.2.6...v0.2.7](https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7)\r\n"
+        "\r\n"
+        "```\r\n"
+        "https://github.com/ayaya-any/Nyan-Q/compare/v0.1.0...v0.2.0\r\n"
+        "```\r\n"
+        "\r\n"
+        "---\r\n"
+        "\r\n"
+        "本发布说明由 GitHub Actions 根据 Git 提交记录和构建产物生成。\r\n");
+
+    const QString formatted = UpdateChecker::formatReleaseNotesMarkdown(raw);
+    QVERIFY(formatted.contains(
+        QStringLiteral("\n[v0.2.6...v0.2.7](https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7)\n")));
+    QVERIFY(formatted.contains(
+        QStringLiteral("[#42](https://github.com/ayaya-any/Nyan-Q/pull/42)")));
+    // Inline code and fenced code blocks must remain untouched.
+    QVERIFY(formatted.contains(
+        QStringLiteral("`https://github.com/ayaya-any/Nyan-Q/compare/v0.2.5...v0.2.6`")));
+    QVERIFY(formatted.contains(
+        QStringLiteral("```\nhttps://github.com/ayaya-any/Nyan-Q/compare/v0.1.0...v0.2.0\n```")));
+    // Existing Markdown links must not be double-wrapped.
+    QVERIFY(!formatted.contains(QStringLiteral("[[v0.2.6...v0.2.7]")));
+    QVERIFY(formatted.contains(
+        QStringLiteral("已有链接：[v0.2.6...v0.2.7](https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7)")));
+
+    // Verify QTextDocument::setMarkdown actually renders the compare link as
+    // clickable text "v0.2.6...v0.2.7" rather than raw URL or literal brackets.
+    QTextDocument doc;
+    doc.setMarkdown(UpdateChecker::formatReleaseNotesMarkdown(QStringLiteral(
+        "## 完整变更记录\n\n"
+        "https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7\n\n"
+        "---\n\n"
+        "本发布说明由 GitHub Actions 生成。\n")));
+    const QString plain = doc.toPlainText();
+    const QString html = doc.toHtml();
+    QVERIFY(plain.contains(QStringLiteral("v0.2.6...v0.2.7")));
+    QVERIFY(!plain.contains(QStringLiteral("https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7")));
+    QVERIFY(!plain.contains(QStringLiteral("[v0.2.6...v0.2.7]")));
+    QVERIFY(html.contains(QStringLiteral("href=\"https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7\"")));
+}
+
+QTEST_MAIN(UpdateCheckerTest)
 
 #include "test_update_checker.moc"

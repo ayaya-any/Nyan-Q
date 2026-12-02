@@ -561,6 +561,8 @@ void MainWindow::applyTheme()
     appPalette.setColor(QPalette::BrightText, p.error);
     appPalette.setColor(QPalette::Highlight, p.primary);
     appPalette.setColor(QPalette::HighlightedText, p.onPrimary);
+    appPalette.setColor(QPalette::Link, p.primary);
+    appPalette.setColor(QPalette::LinkVisited, p.primary);
     appPalette.setColor(QPalette::ToolTipBase, p.surfaceContainerHighest);
     appPalette.setColor(QPalette::ToolTipText, p.onSurface);
     appPalette.setColor(QPalette::Light, p.surfaceContainerHighest);

@@ -34,6 +34,7 @@ private:
     void buildUi();
     void wire();
     void applyNotesStyle();
+    void renderReleaseNotes();
     void refreshInfo();
     void syncDownloadUi();
     void handlePrimaryAction();

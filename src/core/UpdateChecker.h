@@ -62,12 +62,15 @@ public:
 
     static QString normalizeVersion(const QString& raw);
     static bool isNewerVersion(const QString& remoteVersion, const QString& currentVersion);
+    static QString formatReleaseNotesMarkdown(const QString& rawMarkdown);
     static bool parseReleaseJson(const QByteArray& json, bool portableMode, cq::UpdateInfo* out,
                                  bool* skippedNonRelease = nullptr, QString* error = nullptr);
     static QHash<QString, QString> parseSha256Sums(const QByteArray& content);
     static bool isAllowedUrl(const QUrl& url);
     static bool isSafeFileName(const QString& name);
     static QString fileSha256(const QString& filePath, QString* error = nullptr);
+    static int cleanupOldInstallers(const QString& updatesDir, const QString& currentVersion,
+                                    const QString& keepFileName = {});
     static bool launchInstaller(const QString& filePath, QString* error = nullptr);
     static bool revealInExplorer(const QString& filePath);
 
