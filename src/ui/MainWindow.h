@@ -14,6 +14,7 @@ class M3Snackbar;
 class ProfilesPage;
 class ProxiesPage;
 class RulesPage;
+class ScriptEditorView;
 class ScriptsPage;
 class SettingsPage;
 class UpdateDialog;
@@ -38,6 +39,7 @@ public:
     void showFromTray();
     bool hasTrayIcon() const;
     void openConfigEditor(const QString& profileId);
+    void openScriptEditor(const QString& scriptId);
 
 protected:
     void closeEvent(QCloseEvent* event) override;
@@ -65,6 +67,7 @@ private:
     void setupResizeHandles();
     void layoutResizeHandles();
     void closeConfigEditor();
+    void closeScriptEditor();
     bool ensureEditorClosable();
     void handleUpdateAvailable(const cq::UpdateInfo& info, bool manual);
     void showUpdateDialog(const cq::UpdateInfo& info);
@@ -75,6 +78,7 @@ private:
     TitleBar* m_titleBar = nullptr;
     QStackedWidget* m_bodyStack = nullptr;
     ConfigEditorView* m_editorView = nullptr;
+    ScriptEditorView* m_scriptEditorView = nullptr;
     int m_editorReturnPage = 0;
     Sidebar* m_sidebar = nullptr;
     QStackedWidget* m_stack = nullptr;

@@ -357,6 +357,10 @@ void ScriptEditorView::wire()
                                   .arg(m_editor->document()->blockCount())
                                   .arg(m_editor->toPlainText().size()));
     });
+    connect(&Theme::instance(), &Theme::changed, this, [this] {
+        m_editor->update();
+        update();
+    });
     connect(m_editor, &CodeEditor::cursorInfoChanged, this, [this](int line, int column) {
         m_cursorLabel->setText(QStringLiteral("行 %1，列 %2").arg(line).arg(column));
     });

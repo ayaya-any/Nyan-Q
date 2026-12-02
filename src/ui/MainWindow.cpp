@@ -5,6 +5,7 @@
 #include "app/Theme.h"
 #include "core/ClashController.h"
 #include "core/Formatters.h"
+#include "scripts/ScriptManager.h"
 #include "service/ServiceClient.h"
 #include "service/ServiceInstaller.h"
 #include "ui/Sidebar.h"
@@ -12,6 +13,7 @@
 #include "ui/dialogs/MessageDialog.h"
 #include "ui/dialogs/UpdateDialog.h"
 #include "ui/editor/ConfigEditorView.h"
+#include "ui/editor/ScriptEditorView.h"
 #include "ui/pages/ConnectionsPage.h"
 #include "ui/pages/DashboardPage.h"
 #include "ui/pages/LogsPage.h"
@@ -249,6 +251,8 @@ void MainWindow::buildUi()
                 if (m_scriptsPage)
                     m_scriptsPage->createScriptForProfile(profileId);
             });
+    connect(m_scriptsPage, &ScriptsPage::editScriptRequested, this,
+            &MainWindow::openScriptEditor);
     connect(m_settings, &SettingsPage::showUpdateRequested, this, [this] {
         if (m_controller && m_controller->hasAvailableUpdate())
             showUpdateDialog(m_controller->availableUpdate());
@@ -310,7 +314,7 @@ void MainWindow::wire()
 
 void MainWindow::setCurrentPage(int index)
 {
-    if (m_editorView)
+    if (m_editorView || m_scriptEditorView)
         return;
     if (index < 0 || index >= m_stack->count())
         return;
@@ -331,12 +335,13 @@ void MainWindow::openConfigEditor(const QString& profileId)
     if (!profile)
         return;
 
-    if (m_editorView) {
-        if (m_editorView->profileId() == profileId)
-            return;
+    if (m_editorView && m_editorView->profileId() == profileId)
+        return;
+    if (m_editorView || m_scriptEditorView) {
         if (!ensureEditorClosable())
             return;
         closeConfigEditor();
+        closeScriptEditor();
     }
 
     m_editorReturnPage = m_stack->currentIndex();
@@ -368,9 +373,54 @@ void MainWindow::closeConfigEditor()
     m_sidebar->setCurrentPage(m_editorReturnPage);
 }
 
+void MainWindow::openScriptEditor(const QString& scriptId)
+{
+    if (!m_controller || !m_controller->scriptManager() || !m_bodyStack)
+        return;
+    if (!m_controller->scriptManager()->find(scriptId))
+        return;
+
+    if (m_scriptEditorView && m_scriptEditorView->scriptId() == scriptId)
+        return;
+    if (m_editorView || m_scriptEditorView) {
+        if (!ensureEditorClosable())
+            return;
+        closeConfigEditor();
+        closeScriptEditor();
+    }
+
+    m_editorReturnPage = m_stack->currentIndex();
+    m_scriptEditorView = new ScriptEditorView(m_controller, scriptId, m_bodyStack);
+    connect(m_scriptEditorView, &ScriptEditorView::closeRequested, this,
+            &MainWindow::closeScriptEditor);
+    connect(m_scriptEditorView, &ScriptEditorView::saved, this, [this] {
+        if (m_scriptsPage)
+            m_scriptsPage->refresh();
+    });
+    m_bodyStack->addWidget(m_scriptEditorView);
+    m_bodyStack->setCurrentWidget(m_scriptEditorView);
+}
+
+void MainWindow::closeScriptEditor()
+{
+    if (!m_scriptEditorView)
+        return;
+    m_bodyStack->setCurrentIndex(0);
+    m_scriptEditorView->deleteLater();
+    m_scriptEditorView = nullptr;
+    m_stack->setCurrentIndex(m_editorReturnPage);
+    m_sidebar->setCurrentPage(m_editorReturnPage);
+    if (m_scriptsPage)
+        m_scriptsPage->refresh();
+}
+
 bool MainWindow::ensureEditorClosable()
 {
-    return !m_editorView || m_editorView->confirmClose();
+    if (m_editorView && !m_editorView->confirmClose())
+        return false;
+    if (m_scriptEditorView && !m_scriptEditorView->confirmClose())
+        return false;
+    return true;
 }
 
 void MainWindow::openRepository()
@@ -397,7 +447,7 @@ void MainWindow::handleUpdateAvailable(const cq::UpdateInfo& info, bool manual)
         return;
     }
 
-    if (isVisible() && !isMinimized() && !m_editorView) {
+    if (isVisible() && !isMinimized() && !m_editorView && !m_scriptEditorView) {
         showUpdateDialog(info);
     } else if (m_tray && m_tray->isVisible()) {
         m_tray->showMessage(

@@ -8,9 +8,7 @@ class M3Pill;
 class PageHeader;
 class QLabel;
 class QScrollArea;
-class QStackedWidget;
 class QVBoxLayout;
-class ScriptEditorView;
 
 class ScriptsPage final : public QWidget {
     Q_OBJECT
@@ -22,6 +20,9 @@ public:
     void openScriptEditor(const QString& id) { openEditor(id); }
     void createScriptForProfile(const QString& profileId);
 
+signals:
+    void editScriptRequested(const QString& id);
+
 private:
     void buildUi();
     void wire();
@@ -32,8 +33,6 @@ private:
     void openSettings();
     void previewAll();
     void openEditor(const QString& id);
-    void closeEditor();
-    void clearEditor();
     void deleteScript(const QString& id);
     void checkUpdate(const QString& id);
     void openBindings(const QString& id);
@@ -44,11 +43,6 @@ private:
     void setFeedback(const QString& message, bool error = false);
 
     ClashController* m_controller = nullptr;
-    QStackedWidget* m_stack = nullptr;
-    QWidget* m_listPage = nullptr;
-    QWidget* m_editorPage = nullptr;
-    QVBoxLayout* m_editorLayout = nullptr;
-    ScriptEditorView* m_editor = nullptr;
     PageHeader* m_header = nullptr;
     M3Button* m_newButton = nullptr;
     M3Button* m_importFileButton = nullptr;

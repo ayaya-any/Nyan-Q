@@ -6,7 +6,6 @@
 #include "ui/PageHeader.h"
 #include "ui/dialogs/ConfirmDialog.h"
 #include "ui/dialogs/ScriptDialogs.h"
-#include "ui/editor/ScriptEditorView.h"
 #include "ui/widgets/MaterialWidgets.h"
 #include "ui/widgets/ScriptCard.h"
 
@@ -16,7 +15,6 @@
 #include <QLayout>
 #include <QScrollArea>
 #include <QScrollBar>
-#include <QStackedWidget>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -34,46 +32,39 @@ ScriptsPage::ScriptsPage(ClashController* controller, QWidget* parent)
 
 void ScriptsPage::buildUi()
 {
-    auto* root = new QVBoxLayout(this);
-    root->setContentsMargins(0, 0, 0, 0);
-    root->setSpacing(0);
-    m_stack = new QStackedWidget(this);
-    root->addWidget(m_stack);
-
-    m_listPage = new QWidget(m_stack);
-    auto* listRoot = new QVBoxLayout(m_listPage);
+    auto* listRoot = new QVBoxLayout(this);
     listRoot->setContentsMargins(32, 18, 32, 22);
     listRoot->setSpacing(14);
 
-    m_header = new PageHeader(QStringLiteral("脚本"), {}, m_listPage);
-    m_busyPill = new M3Pill(QStringLiteral("正在检查更新"), m_listPage);
+    m_header = new PageHeader(QStringLiteral("脚本"), {}, this);
+    m_busyPill = new M3Pill(QStringLiteral("正在检查更新"), this);
     m_busyPill->setTone(M3Pill::Tone::Warning);
     m_busyPill->setDot(true);
     m_busyPill->hide();
     m_header->addAction(m_busyPill);
 
-    auto* settingsButton = new M3IconButton(QStringLiteral("tune"), m_listPage);
+    auto* settingsButton = new M3IconButton(QStringLiteral("tune"), this);
     settingsButton->setDiameter(36);
     settingsButton->setGlyphSize(18);
     settingsButton->setToolTip(QStringLiteral("脚本执行设置"));
     m_header->addAction(settingsButton);
 
     auto* previewButton =
-        new M3Button(QStringLiteral("预览最终配置"), M3Button::Variant::Outlined, m_listPage);
+        new M3Button(QStringLiteral("预览最终配置"), M3Button::Variant::Outlined, this);
     previewButton->setIconText(QStringLiteral("preview"));
     m_header->addAction(previewButton);
 
     m_importFileButton =
-        new M3Button(QStringLiteral("导入文件"), M3Button::Variant::Outlined, m_listPage);
+        new M3Button(QStringLiteral("导入文件"), M3Button::Variant::Outlined, this);
     m_importFileButton->setIconText(QStringLiteral("upload_file"));
     m_header->addAction(m_importFileButton);
 
     m_importUrlButton =
-        new M3Button(QStringLiteral("导入 URL"), M3Button::Variant::Outlined, m_listPage);
+        new M3Button(QStringLiteral("导入 URL"), M3Button::Variant::Outlined, this);
     m_importUrlButton->setIconText(QStringLiteral("add_link"));
     m_header->addAction(m_importUrlButton);
 
-    m_newButton = new M3Button(QStringLiteral("新建脚本"), M3Button::Variant::Filled, m_listPage);
+    m_newButton = new M3Button(QStringLiteral("新建脚本"), M3Button::Variant::Filled, this);
     m_newButton->setIconText(QStringLiteral("add"));
     m_header->addAction(m_newButton);
     listRoot->addWidget(m_header);
@@ -81,19 +72,19 @@ void ScriptsPage::buildUi()
     auto* summaryRow = new QHBoxLayout;
     summaryRow->setContentsMargins(2, 0, 2, 0);
     summaryRow->setSpacing(10);
-    m_countLabel = new QLabel(m_listPage);
+    m_countLabel = new QLabel(this);
     m_countLabel->setProperty("role", "caption");
     summaryRow->addWidget(m_countLabel);
-    m_feedback = new QLabel(m_listPage);
+    m_feedback = new QLabel(this);
     m_feedback->setProperty("role", "micro");
     m_feedback->setWordWrap(true);
     summaryRow->addWidget(m_feedback, 1);
-    auto* hint = new QLabel(QStringLiteral("全局脚本先执行，随后执行订阅专属脚本"), m_listPage);
+    auto* hint = new QLabel(QStringLiteral("全局脚本先执行，随后执行订阅专属脚本"), this);
     hint->setProperty("role", "micro");
     summaryRow->addWidget(hint);
     listRoot->addLayout(summaryRow);
 
-    m_scroll = new QScrollArea(m_listPage);
+    m_scroll = new QScrollArea(this);
     m_scroll->setWidgetResizable(true);
     m_scroll->setFrameShape(QFrame::NoFrame);
     m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -106,14 +97,6 @@ void ScriptsPage::buildUi()
     m_listLayout->setContentsMargins(0, 2, 4, 6);
     m_listLayout->setSpacing(12);
     m_listLayout->addStretch();
-    m_stack->addWidget(m_listPage);
-
-    m_editorPage = new QWidget(m_stack);
-    m_editorLayout = new QVBoxLayout(m_editorPage);
-    m_editorLayout->setContentsMargins(0, 0, 0, 0);
-    m_editorLayout->setSpacing(0);
-    m_stack->addWidget(m_editorPage);
-    m_stack->setCurrentWidget(m_listPage);
 
     connect(m_newButton, &QAbstractButton::clicked, this, &ScriptsPage::createScript);
     connect(m_importFileButton, &QAbstractButton::clicked, this, &ScriptsPage::importFile);
@@ -140,7 +123,7 @@ void ScriptsPage::wire()
                 }
                 if (result.ok && !result.notModified && !result.skipped) {
                     setFeedback(QStringLiteral("脚本「%1」已更新").arg(result.scriptName), false);
-                    if (result.manual && !m_editor && !result.oldContent.isEmpty()) {
+                    if (result.manual && isVisible() && !result.oldContent.isEmpty()) {
                         ScriptUpdateDiffDialog dialog(result, window());
                         dialog.exec();
                     }
@@ -274,38 +257,9 @@ void ScriptsPage::rebuild()
     m_scroll->verticalScrollBar()->setValue(scrollValue);
 }
 
-void ScriptsPage::clearEditor()
-{
-    if (m_editor) {
-        m_editorLayout->removeWidget(m_editor);
-        m_editor->deleteLater();
-        m_editor = nullptr;
-    }
-}
-
 void ScriptsPage::openEditor(const QString& id)
 {
-    if (m_editor && m_editor->scriptId() == id) {
-        m_stack->setCurrentWidget(m_editorPage);
-        return;
-    }
-    if (m_editor && !m_editor->confirmClose())
-        return;
-    clearEditor();
-
-    m_editor = new ScriptEditorView(m_controller, id, m_editorPage);
-    m_editorLayout->addWidget(m_editor);
-    connect(m_editor, &ScriptEditorView::closeRequested, this, &ScriptsPage::closeEditor);
-    connect(m_editor, &ScriptEditorView::saved, this, &ScriptsPage::rebuild);
-    m_stack->setCurrentWidget(m_editorPage);
-}
-
-void ScriptsPage::closeEditor()
-{
-    clearEditor();
-    m_stack->setCurrentWidget(m_listPage);
-    rebuild();
-    refresh();
+    emit editScriptRequested(id);
 }
 
 void ScriptsPage::createScript()
@@ -433,8 +387,6 @@ void ScriptsPage::deleteScript(const QString& id)
         setFeedback(error, true);
         return;
     }
-    if (m_editor && m_editor->scriptId() == id)
-        closeEditor();
     rebuild();
 }
 
