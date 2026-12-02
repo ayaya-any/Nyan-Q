@@ -17,10 +17,11 @@ src/lang/
 
 `CodeEditor` 只依赖 `LanguageProvider` 接口：
 
-- 文本变化后防抖调用 `diagnose()`，以波浪线显示错误/警告；
-- 输入或 `Ctrl+Space` 时调用 `completions()`，复用内置补全弹窗；
-- 主题变化时重新调用 `createHighlighter()`；
-- `Ctrl+/` 使用插件提供的行注释前缀；
+- 文本变化后防抖调用 `diagnose()`，以波浪线显示错误/警告，并支持悬停气泡查看诊断详情；
+- 输入（90 ms 防抖，仅聚焦时弹出）或 `Ctrl+Space` 时调用 `completions()`，复用内置补全弹窗，
+  在失焦、点击、滚轮与滚动条移动时自动关闭；
+- 主题变化时重新调用 `createHighlighter()` 并同步刷新调色板、当前行高亮与诊断波浪线；
+- `Ctrl+/` 使用插件提供的行注释前缀（自动跳过空行与行尾空白）；
 - `Shift+Alt+F`（或编辑器工具栏的格式化按钮）调用 `format()` 并作为一个
   撤销步骤替换整个文档；失败时通过编辑器状态栏给出原因。
 
@@ -62,19 +63,23 @@ public:
 
 ## 内置 YAML 插件
 
-- 使用 libyaml 事件解析，报告语法错误、重复映射键、未定义锚点和多文档警告；
+- 使用 libyaml 事件解析，报告语法错误、重复映射键（自动豁免多个 `<<` 合并键）、未定义锚点、
+  `tun.route-exclude-address` 非法 IP/CIDR 和多文档警告；
+- 语法高亮正确识别空白边界 `#` 注释（不误伤 URL 片段或节点名中的 `#`）并屏蔽引号内字符串；
 - 顶层补全 Mihomo 常用字段（端口、mode、proxies、proxy-groups、dns、tun 等）；
 - 根据顶层 section 提供嵌套字段补全；
 - 为 `mode`、`log-level`、`dns.enhanced-mode`、`tun.stack`、代理组/节点类型等提供枚举值；
 - `rules:` 下提供规则类型片段；
 - 代理组 `proxies:` 下从当前文档解析节点名，提供节点补全；
 - `Shift+Alt+F` 格式化：块结构 2 空格缩进、注释对齐、空行折叠，块标量内容
-  随父级平移；格式化前后做语义校验，检测到变化时拒绝应用。
+  随父级平移且正确缩进紧随块标量之后的键；格式化前后做语义校验，检测到变化时拒绝应用。
 
 ## 内置 JavaScript 插件
 
 - 使用 QuickJS 的 compile-only 模式做语法检查，不会执行脚本；
-- 未定义 `main(config, profileName)` 时给出警告；
+- 剥离单/多行注释、字符串与正则字面量后检查 `main` 入口定义，支持函数声明、
+  `const/let/var main = ...`、`globalThis.main = ...` 与无括号单参箭头函数
+  （`main = cfg => ...`、`main = async cfg => ...`），未定义时给出警告；
 - 提供关键字、全局对象、`console.*`、`config.*`、`config.dns.*` 和
   `config["..."]` 补全；
 - 提供 `main` / `async main` 代码片段，并定位光标到函数体；

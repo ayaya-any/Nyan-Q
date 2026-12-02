@@ -343,6 +343,11 @@ Promise job queue 每轮也检查截止时间。若 Promise 仍 pending 且 job 
 - 函数、Symbol、BigInt、NaN、Infinity、循环引用、非普通对象（Date/Map/Class 实例）
   均拒绝，错误信息带字段路径（如 `proxies[2].name`）；
 - 顶层必须是对象；
+- 转换阶段同步执行总节点数上限（`200,000` 个）、总配置体积上限（`maxConfigBytes`，默认 8 MB）
+  以及实时超时/取消中断检查，在预分配前拦截共享 DAG 指数展开和大稀疏数组 OOM；
+- 整数转换严格校验安全边界（`[-2^63, 2^63)`），避免 `2^63` 转 `qint64` 溢出为负数；
+- `console` 序列化（含自定义 `toJSON()`）、Promise 微任务队列与返回值转换全链路均保留
+  超时与取消状态，不吞掉中断异常；
 - 数组中的 `undefined` 转为 null，对象中的 `undefined` 省略（与 JSON 一致）；
 - 拒绝后不修改原配置。
 
@@ -407,8 +412,11 @@ URL (HTTPS，或回环 HTTP 仅测试)
   两者在 UI 和数据结构中分开显示。
 - SHA-256 只证明内容完整性与变化，不证明来源可信；UI 用“来源未确认 / 已确认来源 /
   哈希已固定 / 哈希不匹配”区分。
-- 远程脚本被手动编辑后清除 ETag/Last-Modified，下一次检查重新下载；固定哈希不匹配时
-  `resolveSteps()` 拒绝执行该脚本。
+- 远程脚本被手动编辑或回滚后会清除 `ETag` / `Last-Modified`，避免下一次检查因 `304` 跳过拉取；
+  HTTP 错误响应也不会覆盖已缓存的验证器。
+- `resolveSteps()` 每次执行前对刚从磁盘读取的脚本字节重新计算 SHA-256，与用户固定值 `expectedSha256`、
+  已记录 `clientSha256` 逐一核验，并强制校验远程脚本 `trusted` 状态；启动加载时对远程或固定哈希
+  脚本不再静默覆写 `clientSha256`，磁盘篡改会被立即拦截。
 - 不把“下载成功”当成“执行成功”：语法校验只是第一道；最终配置必须通过
   QuickJS 执行 + 结构校验 + `mihomo -t`。
 - 更新后配置生成失败：`handlePipelineFailure()` 自动回滚到更新前版本，并保留上次
@@ -419,11 +427,16 @@ URL (HTTPS，或回环 HTTP 仅测试)
 ## 8. 并发与原子性
 
 - `ScriptRepository` 所有内容/元数据写入使用 `QSaveFile`；版本文件先写，元数据后写；
-  元数据提交失败时恢复旧当前文件并删除新版本文件。
-- `ScriptManager` 每个 scriptId 同时只允许一个下载；重复请求直接拒绝/提示。
-- `ConfigComposer` 同一时间只运行一个构建；构建中到达的请求合并为最新一个。
-- `ClashController` 热重载在构建期间用 `m_configReloadInFlight` 串行化，并合并
-  重载请求；启动请求有独立 requestId。
+  元数据提交失败时恢复旧当前文件并删除新版本文件；`load()`/`reload()` 先解析到临时目录，
+  失败不清空内存中的有效目录。
+- `ScriptManager` 每个 scriptId 同时只允许一个下载；重复请求直接拒绝/提示（`checkForUpdate()`
+  返回是否实际启动下载）；`removeScript()` 写盘失败时自动恢复内存中的绑定快照。
+- `ScriptDownloader` 按剩余字节上限有界流式读取响应，防止恶意超大响应触发单次内存尖峰。
+- `ConfigComposer` 同一时间只运行一个构建；构建中到达的请求合并为最新一个，透传校验阶段取消标记，
+  并防止 `finished` 回调内重入新请求被过期排队项覆盖。
+- `ScriptPipeline` 每次运行分配独立 `Control` 取消令牌，跟踪全部在途工作线程并由线程结束时自清理。
+- `ClashController` 热重载在构建期间用 `m_configReloadInFlight` 串行化，并合并重载请求（失败时保留排队重载）；
+  启动请求有独立 requestId，生成期切换订阅会自动按最新配置重启。
 - 关闭时先取消下载、脚本线程和校验进程；未提交的候选文件删除。
 - 跨线程只传递值类型（`ScriptPipelineResult`、`ScriptStepResult` 等），
   不共享 QuickJS Runtime/Context。
@@ -433,22 +446,27 @@ URL (HTTPS，或回环 HTTP 仅测试)
 
 ## 9. 测试与验证
 
-自动化测试位于 `tests/`，全部通过 `ctest` 运行：
+自动化测试位于 `tests/`，全部通过 `ctest` 运行（共 18 个测试套件）：
 
 | 测试 | 覆盖 |
 | --- | --- |
-| `test_yaml_document` | YAML 类型、顺序、锚点/合并键、特殊字段、未知 tag、diff、多文档错误 |
-| `test_language_services` | 内置语言插件注册、YAML/JavaScript 语法诊断、重复键、补全与配置字段补全 |
-| `test_code_editor` | 补全弹窗、YAML/JavaScript 补全插入位置、诊断波浪线数据 |
-| `test_message_dialog` | Material 信息/警告弹窗渲染与模态显示 |
-| `test_script_engine` | 单脚本修改、console、语法/运行错误、无限循环超时、取消、内存超限、Promise 成功/失败/永不完成、非法返回值、宿主 API 不存在、只编译校验 |
+| `test_yaml_document` | YAML 类型、顺序、锚点/多 `<<` 合并键、别名炸弹节点限额、特殊字段、未知 tag、diff、多文档错误 |
+| `test_language_services` | 内置语言插件注册、YAML/JavaScript 语法诊断、多 `<<` 豁免、块标量后格式化、去注释 `main` 识别、补全 |
+| `test_code_editor` | 补全弹窗与失焦/点击自动关闭、行尾空白缩进、空行注释保护、只读防护、格式化撤销 |
+| `test_message_dialog` | Material 弹窗渲染、圆角遮罩、隐藏父窗屏内定位、焦点按钮回车防误触 |
+| `test_runtime_config` | 托管字段覆写、TUN 块含第 0 列注释清理、`route-address` / `route-exclude-address` 校验、`dns.ipv6`、末尾 `...` 剥离 |
+| `test_api_parsers` | 代理组/节点/连接解析与代理路径百分号编码 |
+| `test_profile_store` | 订阅导入、自动更新间隔持久化、历史内置配置清理 |
+| `test_update_checker` | 语义版本、SHA256SUMS 解析、冷启动 304 缓存与 ETag 冲突忽略、直连回退、旧安装包清理、对比链接渲染 |
+| `test_service_recovery` | Helper 管道超时/分片/断连重试、令牌轮换与恢复状态核验 |
+| `test_script_engine` | 单脚本修改、console（含 `toJSON` 超时）、语法/运行错误、无限循环超时、取消、内存/体积/DAG/稀疏数组超限、`2^63` 安全转换、Promise、非法返回值、宿主 API 隔离 |
 | `test_script_repository` | 增删改查、历史版本、回滚、保留上限、损坏元数据、路径穿越 |
 | `test_script_binding_manager` | 全局/订阅、排除、顺序、共享、清理 |
 | `test_script_pipeline` | 多脚本顺序、客户端字段覆盖、失败终止、跳过策略、差异/日志、异步线程、结构校验、完整性错误 |
 | `test_script_downloader` | 成功、ETag/Last-Modified 条件请求、304、HTTP 500、超时、超大响应、URL 限制、并发同脚本 |
-| `test_script_manager` | 本地持久化、多订阅绑定、远程导入、304/哈希未变、固定哈希拒绝、下载失败保留旧版、并发更新、默认关闭自动更新、失败自动回滚、关闭时保留旧脚本、语法错误拒绝、未确认来源拒绝 |
-| `test_mihomo_config_validator` | `mihomo -t` 接受有效配置、拒绝无效配置、异步校验、缺失内核 |
-| `test_config_composer` | 校验后提交、脚本失败保留旧文件、Mihomo 拒绝保留旧文件、跳过校验、并发请求合并 |
+| `test_script_manager` | 本地持久化、多订阅绑定、远程导入、304/哈希未变、磁盘篡改与未信任拦截、回滚清空验证器、HTTP 错误不覆写 ETag、失败自动回滚 |
+| `test_mihomo_config_validator` | `mihomo -t` 接受/拒绝配置、异步校验、取消状态不误报崩溃、缺失内核 |
+| `test_config_composer` | 校验后提交、失败保留旧文件、取消透传、并发请求合并与重入竞态 |
 | `test_mihomo_load` | 脚本生成配置后实际启动 Mihomo 并确认加载成功 |
 
 另有端到端手工/CI 冒烟（`--smoke-test`）扩展为：
@@ -462,7 +480,7 @@ URL (HTTPS，或回环 HTTP 仅测试)
 本机测试结果（Release / MSVC 19.44 / Qt 6.12.0 / Windows 11）：
 
 ```text
-100% tests passed, 0 tests failed out of 16
+100% tests passed, 0 tests failed out of 18
 ```
 
 冒烟结果：
@@ -499,10 +517,12 @@ QuickJS。打包脚本无需额外步骤。
 ### 11.1 新建与关联
 
 1. **脚本** → **新建脚本**，输入名称。
-2. 在编辑器写 `function main(config, profileName) { ... return config; }`。
+2. 在全窗口脚本编辑器写 `function main(config, profileName) { ... return config; }`（支持查找替换、
+   诊断波浪线与悬停提示、一键格式化、未保存保护及历史回滚二次确认）。
 3. **保存脚本**。
 4. **关联订阅**：全局或按订阅勾选；取消全局后可按订阅单独启用。
-5. **测试脚本**：选择订阅，查看差异、执行前后 YAML、console 日志和错误堆栈。
+5. **测试脚本 / 预览最终配置**：选择任意订阅（全量预览切换订阅时动态按该订阅解析绑定脚本），
+   查看差异、执行前后 YAML、console 日志和错误堆栈。
 6. 运行中的内核会在保存/启停/排序/关联变化后重新生成并热重载。
 
 ### 11.2 导入

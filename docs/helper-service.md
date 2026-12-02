@@ -41,12 +41,19 @@ GUI 从安装目录读取令牌并连接：
 
 ## 安全边界
 
-- 令牌为 256 位随机数，保存在 `%ProgramData%\Nyan-Q\service.token`，ACL 仅允许
-  当前用户和 SYSTEM 读取。
+- 令牌为 256 位随机数，通过 Windows `CreateFileW` + 受限 DACL 原子创建于
+  `%ProgramData%\Nyan-Q\service.token`（仅允许 `SYSTEM`、`Administrators` 与安装用户读取），
+  消除写入前后的权限窗口。
 - 服务不接收任意可执行文件路径，只启动安装目录中的 `core\mihomo.exe`。
-- Core 从受保护目录启动，GUI 目录中的 `mihomo.exe` 被替换不会直接变成 SYSTEM
-  进程。
-- 服务版本与 GUI 版本不一致时，会重新走一次安装/更新流程。
+- Core 从受保护目录启动，GUI 目录中的 `mihomo.exe` 被替换不会直接变成 SYSTEM 进程。
+- 启动内核前会校验控制器端口（`1–65535`），拒绝 UNC 路径、系统受保护目录/盘符根目录以及
+  符号链接或 NTFS 目录联接（涵盖数据目录、运行配置与 `runtime\core.log` 日志轮转），并要求
+  配置文件的规范路径位于数据目录内且扩展名为 `.yaml`/`.yml`。
+- 命名管道服务端对单帧请求设置了缓冲区大小与读取超时上限；`runtime\core.log` 达到 2 MB 时
+  自动轮转为 `core.log.1`。
+- Helper 协议版本相同时，小版本升级无需重复触发 UAC 重装；仅协议变化或服务缺失时才重新安装，
+  安装/卸载过程会对文件锁和 `ERROR_SERVICE_MARKED_FOR_DELETE` 自动重试，并在停止时向 SCM
+  上报 `SERVICE_STOP_PENDING`。
 
 ## 通信故障与恢复
 
