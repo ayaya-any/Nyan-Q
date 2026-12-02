@@ -417,11 +417,19 @@ bool ScriptManager::removeScript(const QString& id, QString* error)
         return false;
     }
     const QString name = script->name;
+    const QVector<ScriptBinding> previousBindings = m_bindings.bindings();
+    const bool hadPending = m_pendingVerification.contains(id);
+    const QString pendingVersion = hadPending ? m_pendingVerification.value(id) : QString();
     m_bindings.removeScript(id);
     m_pendingVerification.remove(id);
     m_repository.catalog().bindings = m_bindings.bindings();
-    if (!m_repository.removeScript(id, error))
+    if (!m_repository.removeScript(id, error)) {
+        m_bindings.setBindings(previousBindings);
+        m_repository.catalog().bindings = previousBindings;
+        if (hadPending)
+            m_pendingVerification.insert(id, pendingVersion);
         return false;
+    }
     emit changed();
     emit scriptUpdated(id);
     emit operationSucceeded(QStringLiteral("已删除脚本「%1」").arg(name));
@@ -585,8 +593,15 @@ bool ScriptManager::rollback(const QString& id, const QString& versionId, QStrin
     if (!m_repository.restoreVersion(id, versionId, error))
         return false;
     ScriptMeta* script = m_repository.find(id);
-    if (script)
+    if (script) {
         script->lastError.clear();
+        if (script->remote()) {
+            // Clear HTTP validators so a subsequent update check does not get
+            // stuck on 304 Not Modified for the rolled-back revision.
+            script->etag.clear();
+            script->lastModified.clear();
+        }
+    }
     saveCatalog(nullptr);
     m_pendingVerification.remove(id);
     emit scriptUpdated(id);
@@ -709,15 +724,26 @@ QVector<ScriptStep> ScriptManager::resolveSteps(const QString& profileId) const
         step.sourceUrl = item.script.url;
 
         QString readError;
-        step.source = QString::fromUtf8(m_repository.content(item.script.id, &readError));
-        if (!readError.isEmpty())
+        const QByteArray raw = m_repository.content(item.script.id, &readError);
+        step.source = QString::fromUtf8(raw);
+        const QString actualHash = QString::fromLatin1(sha256Hex(raw));
+        step.versionSha256 = actualHash;
+        if (!readError.isEmpty()) {
             step.integrityError = QStringLiteral("无法读取脚本「%1」：%2")
                                       .arg(item.script.name, readError);
-        else if (!item.script.expectedSha256.isEmpty() &&
-                 item.script.expectedSha256.compare(item.script.clientSha256,
-                                                    Qt::CaseInsensitive) != 0) {
+        } else if (!item.script.expectedSha256.isEmpty() &&
+                   item.script.expectedSha256.compare(actualHash, Qt::CaseInsensitive) != 0) {
             step.integrityError =
                 QStringLiteral("脚本「%1」的当前 SHA-256 与用户固定值不匹配，已拒绝执行")
+                    .arg(item.script.name);
+        } else if (item.script.remote() && !item.script.clientSha256.isEmpty() &&
+                   item.script.clientSha256.compare(actualHash, Qt::CaseInsensitive) != 0) {
+            step.integrityError =
+                QStringLiteral("脚本「%1」的磁盘内容哈希与记录不一致，可能已被修改，已拒绝执行")
+                    .arg(item.script.name);
+        } else if (item.script.remote() && !item.script.trusted) {
+            step.integrityError =
+                QStringLiteral("远程脚本「%1」尚未获得信任确认，已拒绝执行")
                     .arg(item.script.name);
         }
         steps.append(step);
@@ -973,10 +999,6 @@ void ScriptManager::handleDownloadFinished(const ScriptDownloadResult& download)
     if (!download.ok) {
         update.error = download.error;
         script->lastCheckedAt = update.checkedAt;
-        if (!download.etag.isEmpty())
-            script->etag = download.etag;
-        if (!download.lastModified.isEmpty())
-            script->lastModified = download.lastModified;
         script->lastError = update.error;
         saveCatalog(nullptr);
         finishUpdate(update);

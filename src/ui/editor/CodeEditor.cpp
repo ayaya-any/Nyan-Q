@@ -5,10 +5,12 @@
 #include "lang/LanguageProvider.h"
 
 #include <QAbstractItemView>
+#include <QFocusEvent>
 #include <QFontMetricsF>
 #include <QHelpEvent>
 #include <QKeyEvent>
 #include <QListWidget>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QScrollBar>
 #include <QSyntaxHighlighter>
@@ -18,6 +20,7 @@
 #include <QTextFormat>
 #include <QTimer>
 #include <QToolTip>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <utility>
@@ -75,11 +78,15 @@ CodeEditor::CodeEditor(QWidget* parent)
     m_completionTimer = new QTimer(this);
     m_completionTimer->setSingleShot(true);
     m_completionTimer->setInterval(90);
-    connect(m_completionTimer, &QTimer::timeout, this, &CodeEditor::requestCompletions);
+    connect(m_completionTimer, &QTimer::timeout, this, [this] { requestCompletions(false); });
 
     connect(this, &QPlainTextEdit::blockCountChanged, this,
             &CodeEditor::updateLineNumberAreaWidth);
     connect(this, &QPlainTextEdit::updateRequest, this, &CodeEditor::updateLineNumberArea);
+    connect(verticalScrollBar(), &QScrollBar::valueChanged, this,
+            [this](int) { hideCompletions(); });
+    connect(horizontalScrollBar(), &QScrollBar::valueChanged, this,
+            [this](int) { hideCompletions(); });
     connect(this, &QPlainTextEdit::cursorPositionChanged, this, [this] {
         highlightCurrentLine();
         emit cursorInfoChanged(currentLine(), currentColumn());
@@ -92,6 +99,7 @@ CodeEditor::CodeEditor(QWidget* parent)
     connect(&Theme::instance(), &Theme::changed, this, [this] {
         rebuildHighlighter();
         updateEditorPalette();
+        highlightCurrentLine();
         m_lineNumberArea->update();
     });
 
@@ -343,9 +351,11 @@ void CodeEditor::setDiagnostics(const QVector<nq::lang::Diagnostic>& diagnostics
     emit diagnosticsChanged(errors, warnings);
 }
 
-void CodeEditor::requestCompletions()
+void CodeEditor::requestCompletions(bool explicitTrigger)
 {
     if (!m_provider || isReadOnly())
+        return;
+    if (!explicitTrigger && !hasFocus())
         return;
     nq::lang::CompletionRequest request;
     request.text = toPlainText();
@@ -416,6 +426,8 @@ void CodeEditor::showCompletions(const QVector<nq::lang::CompletionItem>& comple
 
 void CodeEditor::hideCompletions()
 {
+    if (m_completionTimer)
+        m_completionTimer->stop();
     if (m_completionPopup)
         m_completionPopup->hide();
 }
@@ -561,7 +573,7 @@ void CodeEditor::keyPressEvent(QKeyEvent* event)
         return;
     }
     if (ctrl && event->key() == Qt::Key_Space) {
-        requestCompletions();
+        requestCompletions(true);
         event->accept();
         return;
     }
@@ -616,6 +628,24 @@ void CodeEditor::keyPressEvent(QKeyEvent* event)
             m_completionTimer->stop();
         }
     }
+}
+
+void CodeEditor::focusOutEvent(QFocusEvent* event)
+{
+    hideCompletions();
+    QPlainTextEdit::focusOutEvent(event);
+}
+
+void CodeEditor::mousePressEvent(QMouseEvent* event)
+{
+    hideCompletions();
+    QPlainTextEdit::mousePressEvent(event);
+}
+
+void CodeEditor::wheelEvent(QWheelEvent* event)
+{
+    hideCompletions();
+    QPlainTextEdit::wheelEvent(event);
 }
 
 void CodeEditor::moveCurrentLine(int delta)

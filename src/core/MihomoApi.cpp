@@ -115,7 +115,7 @@ QString MihomoApi::replyError(QNetworkReply* reply, const QByteArray& body)
             return message;
     }
     if (reply->error() == QNetworkReply::OperationCanceledError)
-        return {};
+        return QStringLiteral("请求超时");
     if (status >= 400)
         return QStringLiteral("HTTP %1").arg(status);
     if (reply->error() != QNetworkReply::NoError)
@@ -159,6 +159,7 @@ void MihomoApi::stopPolling()
     m_configTimer.stop();
     stopTrafficStream();
     cancelReload();
+    cancelPollReply(m_probeReply);
     cancelPollReply(m_configReply);
     cancelPollReply(m_proxiesReply);
     cancelPollReply(m_connectionsReply);
@@ -198,8 +199,16 @@ void MihomoApi::setBackgroundMode(bool background)
 
 void MihomoApi::probe()
 {
+    if (m_probeReply)
+        return;
     QNetworkReply* reply = get(QStringLiteral("/version"));
+    m_probeReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        if (m_probeReply != reply) {
+            reply->deleteLater();
+            return;
+        }
+        m_probeReply = nullptr;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {
@@ -509,7 +518,9 @@ void MihomoApi::pumpDelayQueue()
                 const QJsonObject object = QJsonDocument::fromJson(body).object();
                 if (object.contains(QStringLiteral("delay")))
                     delay = object.value(QStringLiteral("delay")).toInt(-1);
-            } else if (body.contains("timeout") || reply->error() == QNetworkReply::TimeoutError) {
+            } else if (status == 504 || reply->error() == QNetworkReply::TimeoutError ||
+                       reply->error() == QNetworkReply::OperationCanceledError ||
+                       body.toLower().contains("timeout")) {
                 delay = 0;
             }
             m_delayActive = qMax(0, m_delayActive - 1);

@@ -54,9 +54,22 @@ bool copyFile(const QString& source, const QString& target, QString* error)
     return false;
 }
 
-bool setTokenAcl(const QString& path, const QString& ownerSid, QString* error)
+bool isValidSidString(const QString& sid)
 {
-    if (!ownerSid.startsWith(QStringLiteral("S-1-"))) {
+    if (!sid.startsWith(QStringLiteral("S-1-")) || sid.size() > 128)
+        return false;
+    for (int i = 4; i < sid.size(); ++i) {
+        const QChar ch = sid.at(i);
+        if (!ch.isDigit() && ch != QLatin1Char('-'))
+            return false;
+    }
+    return sid.back().isDigit();
+}
+
+bool writeProtectedTokenFile(const QString& path, const QByteArray& token, const QString& ownerSid,
+                             QString* error)
+{
+    if (!isValidSidString(ownerSid)) {
         if (error)
             *error = QStringLiteral("用户 SID 无效");
         return false;
@@ -70,12 +83,34 @@ bool setTokenAcl(const QString& path, const QString& ownerSid, QString* error)
             *error = QStringLiteral("无法构建 Helper 令牌权限");
         return false;
     }
-    const BOOL ok = SetFileSecurityW(reinterpret_cast<LPCWSTR>(path.utf16()),
-                                     DACL_SECURITY_INFORMATION, descriptor);
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.lpSecurityDescriptor = descriptor;
+    sa.bInheritHandle = FALSE;
+
+    const std::wstring wpath = QDir::toNativeSeparators(path).toStdWString();
+    DeleteFileW(wpath.c_str());
+
+    // Create the token file atomically with the restricted DACL already applied
+    // so no other local user can open it during an intermediate permission window.
+    HANDLE handle = CreateFileW(wpath.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
     LocalFree(descriptor);
-    if (!ok) {
+    if (handle == INVALID_HANDLE_VALUE) {
         if (error)
-            *error = QStringLiteral("无法保护 Helper 令牌文件");
+            *error = QStringLiteral("无法安全创建 Helper 令牌文件（错误 %1）").arg(GetLastError());
+        return false;
+    }
+
+    DWORD written = 0;
+    const BOOL wrote = WriteFile(handle, token.constData(), static_cast<DWORD>(token.size()),
+                                 &written, nullptr);
+    CloseHandle(handle);
+    if (!wrote || static_cast<qsizetype>(written) != token.size()) {
+        DeleteFileW(wpath.c_str());
+        if (error)
+            *error = QStringLiteral("无法写入 Helper 令牌");
         return false;
     }
     return true;
@@ -171,15 +206,7 @@ bool installService(const QStringList& args, QString* error)
             return false;
     }
 
-    QFile tokenTarget(serviceTokenPath());
-    if (!tokenTarget.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        if (error)
-            *error = QStringLiteral("无法写入 Helper 令牌");
-        return false;
-    }
-    tokenTarget.write(token);
-    tokenTarget.close();
-    if (!setTokenAcl(serviceTokenPath(), ownerSid, error))
+    if (!writeProtectedTokenFile(serviceTokenPath(), token, ownerSid, error))
         return false;
 
     const QString binary = QStringLiteral("\"%1\" --service")

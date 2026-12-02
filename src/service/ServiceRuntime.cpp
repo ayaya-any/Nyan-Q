@@ -13,6 +13,67 @@
 #endif
 
 namespace nq::service {
+namespace {
+
+bool isUncPath(const QString& path)
+{
+    return path.startsWith(QStringLiteral("\\\\")) || path.startsWith(QStringLiteral("//"));
+}
+
+bool isReparsePoint(const QString& path)
+{
+#ifdef Q_OS_WIN
+    const std::wstring wpath = QDir::toNativeSeparators(path).toStdWString();
+    const DWORD attrs = GetFileAttributesW(wpath.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    return QFileInfo(path).isSymLink();
+#endif
+}
+
+bool isForbiddenSystemRoot(const QString& canonicalPath)
+{
+    const QString cleaned = QDir::cleanPath(canonicalPath);
+    if (cleaned.isEmpty() || QDir(cleaned).isRoot())
+        return true;
+#ifdef Q_OS_WIN
+    const QStringList envVars = {QStringLiteral("SystemRoot"), QStringLiteral("WINDIR"),
+                                 QStringLiteral("ProgramFiles"),
+                                 QStringLiteral("ProgramFiles(x86)")};
+    for (const QString& var : envVars) {
+        const QString value = qEnvironmentVariable(var.toUtf8().constData());
+        if (value.isEmpty())
+            continue;
+        const QString root = QFileInfo(value).canonicalFilePath();
+        if (root.isEmpty())
+            continue;
+        if (cleaned.compare(root, Qt::CaseInsensitive) == 0 ||
+            cleaned.startsWith(root + QLatin1Char('/'), Qt::CaseInsensitive)) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
+bool pathContainsReparseUpTo(const QString& targetPath, const QString& stopRoot)
+{
+    QString current = QDir::cleanPath(QFileInfo(targetPath).absoluteFilePath());
+    const QString stop = QDir::cleanPath(QFileInfo(stopRoot).absoluteFilePath());
+    for (int depth = 0; depth < 32 && !current.isEmpty(); ++depth) {
+        if (isReparsePoint(current))
+            return true;
+        if (current.compare(stop, Qt::CaseInsensitive) == 0)
+            break;
+        const QString parent = QFileInfo(current).absolutePath();
+        if (parent == current)
+            break;
+        current = parent;
+    }
+    return false;
+}
+
+}  // namespace
 
 ServiceRuntime::ServiceRuntime(QObject* parent)
     : QObject(parent)
@@ -41,17 +102,63 @@ bool ServiceRuntime::start(const QString& configPath, const QString& dataDir, in
             *error = QStringLiteral("缺少配置或数据目录");
         return false;
     }
-    if (!QFile::exists(configPath)) {
+    if (controllerPort < 1 || controllerPort > 65535) {
+        if (error)
+            *error = QStringLiteral("控制器端口无效：%1").arg(controllerPort);
+        return false;
+    }
+    if (isUncPath(configPath) || isUncPath(dataDir)) {
+        if (error)
+            *error = QStringLiteral("不支持网络路径作为数据目录或运行配置");
+        return false;
+    }
+
+    const QFileInfo dataInfo(dataDir);
+    const QFileInfo configInfo(configPath);
+    if (!dataInfo.exists() || !dataInfo.isDir()) {
+        if (error)
+            *error = QStringLiteral("找不到数据目录：%1").arg(dataDir);
+        return false;
+    }
+    if (!configInfo.exists() || !configInfo.isFile()) {
         if (error)
             *error = QStringLiteral("找不到运行配置：%1").arg(configPath);
         return false;
     }
-    const QString dataRoot = QDir(dataDir).absolutePath();
-    const QString configRoot = QFileInfo(configPath).absolutePath();
+    if (isReparsePoint(dataDir) || pathContainsReparseUpTo(configPath, dataDir)) {
+        if (error)
+            *error = QStringLiteral("拒绝使用符号链接或目录联接路径");
+        return false;
+    }
+
+    const QString dataRoot = dataInfo.canonicalFilePath();
+    const QString canonicalConfig = configInfo.canonicalFilePath();
+    if (dataRoot.isEmpty() || canonicalConfig.isEmpty() || isForbiddenSystemRoot(dataRoot)) {
+        if (error)
+            *error = QStringLiteral("数据目录路径无效或受系统保护");
+        return false;
+    }
+    const QString suffix = configInfo.suffix().toLower();
+    if (suffix != QStringLiteral("yaml") && suffix != QStringLiteral("yml")) {
+        if (error)
+            *error = QStringLiteral("运行配置必须是 YAML 文件");
+        return false;
+    }
+
+    const QString configRoot = QFileInfo(canonicalConfig).canonicalPath();
     if (!configRoot.startsWith(dataRoot + QLatin1Char('/'), Qt::CaseInsensitive) &&
         configRoot.compare(dataRoot, Qt::CaseInsensitive) != 0) {
         if (error)
             *error = QStringLiteral("运行配置必须位于 Nyan-Q 数据目录内");
+        return false;
+    }
+
+    const QString runtimeDir = QDir(dataRoot).filePath(QStringLiteral("runtime"));
+    const QString logPath = QDir(runtimeDir).filePath(QStringLiteral("core.log"));
+    const QString rotatedLogPath = logPath + QStringLiteral(".1");
+    if (isReparsePoint(runtimeDir) || isReparsePoint(logPath) || isReparsePoint(rotatedLogPath)) {
+        if (error)
+            *error = QStringLiteral("运行日志路径包含不安全的符号链接或目录联接");
         return false;
     }
     if (!QFile::exists(corePath())) {
@@ -60,22 +167,33 @@ bool ServiceRuntime::start(const QString& configPath, const QString& dataDir, in
         return false;
     }
 
-    if (m_process.isRunning())
-        m_process.stopAndWait(4000);
+    if (m_process.isRunning() && !m_process.stopAndWait(4000)) {
+        if (error)
+            *error = QStringLiteral("旧的 Mihomo 核心未能及时退出，请稍后重试");
+        return false;
+    }
 
     m_logs.clear();
     m_logBase = 0;
     m_logNext = 0;
     m_error.clear();
     closeLogFile();
-    m_logPath = QDir(dataDir).filePath(QStringLiteral("runtime/core.log"));
-    QDir().mkpath(QFileInfo(m_logPath).absolutePath());
-    QFile::remove(m_logPath);
-    QFile::remove(m_logPath + QStringLiteral(".1"));
+    m_logPath = logPath;
+    QDir().mkpath(runtimeDir);
+    if (!isReparsePoint(runtimeDir) && !isReparsePoint(m_logPath) &&
+        !isReparsePoint(rotatedLogPath)) {
+        QFile::remove(m_logPath);
+        QFile::remove(rotatedLogPath);
+    }
 
     m_process.setProgram(corePath());
-    m_process.setDataDirectory(dataDir);
-    m_process.start(configPath, controllerPort, secret);
+    m_process.setDataDirectory(dataRoot);
+    m_process.start(canonicalConfig, controllerPort, secret);
+    if (!m_error.isEmpty() || !m_process.isRunning()) {
+        if (error)
+            *error = m_error.isEmpty() ? QStringLiteral("无法启动 Mihomo 核心") : m_error;
+        return false;
+    }
     return true;
 }
 
@@ -154,11 +272,17 @@ void ServiceRuntime::appendLogFile(const QString& line)
 {
     if (m_logPath.isEmpty())
         return;
+    const QString rotatedPath = m_logPath + QStringLiteral(".1");
+    const QString runtimeDir = QFileInfo(m_logPath).absolutePath();
+    if (isReparsePoint(runtimeDir) || isReparsePoint(m_logPath) || isReparsePoint(rotatedPath)) {
+        closeLogFile();
+        return;
+    }
     constexpr qint64 kMaxCoreLogBytes = 2 * 1024 * 1024;
     if (m_logFile.isOpen() && m_logFileBytes >= kMaxCoreLogBytes) {
         closeLogFile();
-        QFile::remove(m_logPath + QStringLiteral(".1"));
-        QFile::rename(m_logPath, m_logPath + QStringLiteral(".1"));
+        QFile::remove(rotatedPath);
+        QFile::rename(m_logPath, rotatedPath);
     }
     if (!m_logFile.isOpen()) {
         m_logFile.setFileName(m_logPath);

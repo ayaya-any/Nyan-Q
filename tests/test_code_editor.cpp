@@ -1,6 +1,7 @@
 #include "lang/LanguageRegistry.h"
 #include "ui/editor/CodeEditor.h"
 
+#include <QFocusEvent>
 #include <QListWidget>
 #include <QSignalSpy>
 #include <QTest>
@@ -20,6 +21,7 @@ private slots:
     void readOnlyBlocksEditingShortcutsAndFormatting();
     void autoIndentAndCommentHandleTrailingWhitespace();
     void toggleCommentSkipsEmptyLinesWithoutEatingNextLine();
+    void completionPopupHidesOnFocusOutAndClick();
 };
 
 void CodeEditorTest::yamlCompletionsUseThePopup()
@@ -204,6 +206,37 @@ void CodeEditorTest::toggleCommentSkipsEmptyLinesWithoutEatingNextLine()
     QTest::keyClick(&editor, Qt::Key_Slash, Qt::ControlModifier);
     QCoreApplication::processEvents();
     QCOMPARE(editor.toPlainText(), QStringLiteral("  a: 1\n  \n  b: 2\n"));
+}
+
+void CodeEditorTest::completionPopupHidesOnFocusOutAndClick()
+{
+    CodeEditor editor;
+    editor.resize(900, 600);
+    editor.setLanguageProvider(
+        LanguageRegistry::instance().providerById(QStringLiteral("yaml")));
+    editor.setPlainText(QStringLiteral("mix"));
+    editor.moveCursor(QTextCursor::End);
+    editor.show();
+    editor.setFocus();
+    QTest::qWait(30);
+
+    QTest::keyClick(&editor, Qt::Key_Space, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    auto* popup = editor.findChild<QListWidget*>(QStringLiteral("completionPopup"));
+    QVERIFY(popup && popup->isVisible());
+
+    QTest::mouseClick(editor.viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(10, 10));
+    QCoreApplication::processEvents();
+    QVERIFY(!popup->isVisible());
+
+    QTest::keyClick(&editor, Qt::Key_Space, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QVERIFY(popup->isVisible());
+
+    QFocusEvent focusOut(QEvent::FocusOut);
+    QCoreApplication::sendEvent(&editor, &focusOut);
+    QCoreApplication::processEvents();
+    QVERIFY(!popup->isVisible());
 }
 
 QTEST_MAIN(CodeEditorTest)

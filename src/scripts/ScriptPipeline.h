@@ -8,6 +8,8 @@
 #include <QString>
 #include <QVector>
 
+#include <memory>
+
 class QThread;
 
 namespace nq::scripts {
@@ -53,11 +55,11 @@ signals:
 private:
     void handleResult(quint64 generation, const ScriptPipelineResult& result);
 
-    QThread* m_thread = nullptr;
+    QVector<QThread*> m_threads;
     quint64 m_generation = 0;
     bool m_busy = false;
     QString m_currentRequestId;
-    ScriptEngine::Control m_control;
+    std::shared_ptr<ScriptEngine::Control> m_control;
 };
 
 }  // namespace nq::scripts

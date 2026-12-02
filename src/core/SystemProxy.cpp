@@ -167,6 +167,7 @@ bool SystemProxy::disable(QString* error)
 #endif
     const bool wasApplied = m_applied;
     m_applied = false;
+    m_captured = false;
     m_port = 0;
     if (wasApplied)
         emit stateChanged(false);

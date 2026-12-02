@@ -43,6 +43,9 @@ private slots:
     void rejectsModuleLoading();
     void validatesSyntaxOnly();
     void rejectsMissingMain();
+    void rejectsSharedDagAndSparseArrayExplosion();
+    void enforcesMaxConfigBytesAndSafeInt64Bounds();
+    void preservesTimeoutInsideConsoleToJson();
 
 private:
     ScriptExecutionRequest makeRequest(const QString& source, int timeoutMs = 1000,
@@ -362,6 +365,62 @@ void ScriptEngineTest::rejectsMissingMain()
         ScriptEngine::execute(makeRequest(QStringLiteral("const value = 1;\n")));
     QVERIFY(!result.ok);
     QVERIFY(result.errorMessage.contains(QStringLiteral("main")));
+}
+
+void ScriptEngineTest::rejectsSharedDagAndSparseArrayExplosion()
+{
+    const QString dagScript = QStringLiteral(R"JS(function main(config) {
+    let node = { a: 1, b: 2 };
+    for (let i = 0; i < 25; ++i)
+        node = { l: node, r: node };
+    config.dag = node;
+    return config;
+})JS");
+    const ScriptExecutionResult dagResult =
+        ScriptEngine::execute(makeRequest(dagScript, 2000));
+    QVERIFY(!dagResult.ok);
+    QCOMPARE(dagResult.status, ScriptRunStatus::MemoryExceeded);
+
+    const QString sparseScript = QStringLiteral(R"JS(function main(config) {
+    const a = [];
+    a.length = 1000000;
+    config.sparse = a;
+    return config;
+})JS");
+    const ScriptExecutionResult sparseResult =
+        ScriptEngine::execute(makeRequest(sparseScript, 2000));
+    QVERIFY(!sparseResult.ok);
+    QCOMPARE(sparseResult.status, ScriptRunStatus::MemoryExceeded);
+}
+
+void ScriptEngineTest::enforcesMaxConfigBytesAndSafeInt64Bounds()
+{
+    ScriptExecutionRequest byteReq =
+        makeRequest(QStringLiteral("function main(config) { config.big = 'a'.repeat(8192); return config; }\n"),
+                    2000);
+    byteReq.limits.maxConfigBytes = 4096;
+    const ScriptExecutionResult byteResult = ScriptEngine::execute(byteReq);
+    QVERIFY(!byteResult.ok);
+    QCOMPARE(byteResult.status, ScriptRunStatus::MemoryExceeded);
+
+    const ScriptExecutionResult int64Result = ScriptEngine::execute(makeRequest(
+        QStringLiteral("function main(config) { config.huge = 9223372036854775808; return config; }\n")));
+    QVERIFY2(int64Result.ok, qPrintable(int64Result.errorMessage));
+    const nq::yaml::Node* huge = int64Result.config.find(QStringLiteral("huge"));
+    QVERIFY(huge);
+    QCOMPARE(huge->scalarType, nq::yaml::ScalarType::Double);
+    QVERIFY2(!huge->value.startsWith(QLatin1Char('-')), qPrintable(huge->value));
+}
+
+void ScriptEngineTest::preservesTimeoutInsideConsoleToJson()
+{
+    const QString script = QStringLiteral(R"JS(function main(config) {
+    console.log({ toJSON() { for (;;) {} } });
+    return config;
+})JS");
+    const ScriptExecutionResult result = ScriptEngine::execute(makeRequest(script, 150));
+    QVERIFY(!result.ok);
+    QCOMPARE(result.status, ScriptRunStatus::TimedOut);
 }
 
 QTEST_GUILESS_MAIN(ScriptEngineTest)

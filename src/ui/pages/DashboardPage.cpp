@@ -214,7 +214,8 @@ void DashboardPage::buildUi()
     auto* memoryValues = new QHBoxLayout;
     memoryValues->setContentsMargins(0, 4, 0, 0);
     memoryValues->setSpacing(22);
-    auto addMemoryValue = [&](const QString& name, const QColor& color, QLabel** value) {
+    auto addMemoryValue = [&](const QString& name, const QColor& color, QLabel** dotOut,
+                              QLabel** value) {
         auto* column = new QVBoxLayout;
         column->setContentsMargins(0, 0, 0, 0);
         column->setSpacing(0);
@@ -223,6 +224,7 @@ void DashboardPage::buildUi()
         captionRow->setSpacing(4);
         auto* dot = new QLabel(QStringLiteral("●"), memoryCard);
         dot->setStyleSheet(QStringLiteral("color: %1; font-size: 7px;").arg(color.name()));
+        *dotOut = dot;
         captionRow->addWidget(dot);
         auto* caption = new QLabel(name, memoryCard);
         caption->setProperty("role", "micro");
@@ -235,8 +237,8 @@ void DashboardPage::buildUi()
         column->addWidget(*value);
         memoryValues->addLayout(column);
     };
-    addMemoryValue(QStringLiteral("应用"), pal().chartDownload, &m_appMemory);
-    addMemoryValue(QStringLiteral("内核"), pal().chartUpload, &m_kernelMemory);
+    addMemoryValue(QStringLiteral("应用"), pal().chartDownload, &m_appMemoryDot, &m_appMemory);
+    addMemoryValue(QStringLiteral("内核"), pal().chartUpload, &m_kernelMemoryDot, &m_kernelMemory);
     memoryValues->addStretch();
     memoryLayout->addLayout(memoryValues);
 
@@ -637,6 +639,21 @@ void DashboardPage::wire()
             &DashboardPage::updateSiteLatencies);
     connect(m_controller, &ClashController::memoryUsageChanged, this,
             [this](const cq::MemoryUsage&) { updateMemoryUsage(); });
+    connect(&Theme::instance(), &Theme::changed, this,
+            &DashboardPage::updateMemoryLegendColors);
+}
+
+void DashboardPage::updateMemoryLegendColors()
+{
+    const Palette& p = pal();
+    if (m_appMemoryDot) {
+        m_appMemoryDot->setStyleSheet(
+            QStringLiteral("color: %1; font-size: 7px;").arg(p.chartDownload.name()));
+    }
+    if (m_kernelMemoryDot) {
+        m_kernelMemoryDot->setStyleSheet(
+            QStringLiteral("color: %1; font-size: 7px;").arg(p.chartUpload.name()));
+    }
 }
 
 void DashboardPage::showEvent(QShowEvent* event)

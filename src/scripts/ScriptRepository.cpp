@@ -271,11 +271,9 @@ qint64 ScriptRepository::maxScriptBytes()
 
 bool ScriptRepository::load(QString* error)
 {
-    m_catalog = Catalog{};
-    m_loaded = false;
-
     QFile file(metadataPath());
     if (!file.exists()) {
+        m_catalog = Catalog{};
         m_loaded = true;
         return true;
     }
@@ -301,9 +299,10 @@ bool ScriptRepository::load(QString* error)
         return false;
     }
 
+    Catalog loaded;
     ScriptSettings defaults;
-    m_catalog.settings = settingsFromJson(root.value(QStringLiteral("settings")).toObject(),
-                                          defaults);
+    loaded.settings = settingsFromJson(root.value(QStringLiteral("settings")).toObject(),
+                                       defaults);
 
     bool dirty = false;
     const QJsonArray scripts = root.value(QStringLiteral("scripts")).toArray();
@@ -314,7 +313,7 @@ bool ScriptRepository::load(QString* error)
         if (!validId(script.id))
             continue;
         bool duplicate = false;
-        for (const ScriptMeta& existing : std::as_const(m_catalog.scripts)) {
+        for (const ScriptMeta& existing : std::as_const(loaded.scripts)) {
             if (existing.id == script.id) {
                 duplicate = true;
                 break;
@@ -336,12 +335,16 @@ bool ScriptRepository::load(QString* error)
         if (contentFile.exists() && contentFile.open(QIODevice::ReadOnly)) {
             const QByteArray data = contentFile.readAll();
             const QString actualHash = QString::fromLatin1(sha256Hex(data));
-            if (!script.clientSha256.isEmpty() && script.clientSha256 != actualHash) {
+            if (script.clientSha256.isEmpty()) {
                 script.clientSha256 = actualHash;
                 dirty = true;
-            } else if (script.clientSha256.isEmpty()) {
-                script.clientSha256 = actualHash;
-                dirty = true;
+            } else if (script.clientSha256 != actualHash) {
+                // Keep recorded hash for remote or pinned scripts so execution
+                // detects on-disk tampering instead of silently accepting it.
+                if (!script.remote() && script.expectedSha256.isEmpty()) {
+                    script.clientSha256 = actualHash;
+                    dirty = true;
+                }
             }
             if (script.lastError == QStringLiteral("脚本文件缺失"))
                 script.lastError.clear();
@@ -390,8 +393,16 @@ bool ScriptRepository::load(QString* error)
             dirty = true;
         }
 
-        m_catalog.scripts.append(std::move(script));
+        loaded.scripts.append(std::move(script));
     }
+
+    auto hasLoadedScript = [&loaded](const QString& scriptId) {
+        for (const ScriptMeta& script : std::as_const(loaded.scripts)) {
+            if (script.id == scriptId)
+                return true;
+        }
+        return false;
+    };
 
     const QJsonArray bindings = root.value(QStringLiteral("bindings")).toArray();
     for (const QJsonValue& value : bindings) {
@@ -405,10 +416,10 @@ bool ScriptRepository::load(QString* error)
         if (binding.scriptId.isEmpty() || binding.profileId.isEmpty() ||
             binding.profileId.size() > 128)
             continue;
-        if (!find(binding.scriptId))
+        if (!hasLoadedScript(binding.scriptId))
             continue;
         bool replaced = false;
-        for (ScriptBinding& existing : m_catalog.bindings) {
+        for (ScriptBinding& existing : loaded.bindings) {
             if (existing.scriptId == binding.scriptId &&
                 existing.profileId == binding.profileId) {
                 existing = binding;
@@ -417,9 +428,10 @@ bool ScriptRepository::load(QString* error)
             }
         }
         if (!replaced)
-            m_catalog.bindings.append(binding);
+            loaded.bindings.append(binding);
     }
 
+    m_catalog = std::move(loaded);
     m_loaded = true;
     if (dirty) {
         QString saveError;

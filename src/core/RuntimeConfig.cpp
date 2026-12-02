@@ -626,6 +626,24 @@ QString build(const QString& source, const cq::AppSettings& settings,
 
     while (!lines.isEmpty() && lines.last().trimmed().isEmpty())
         lines.removeLast();
+    for (int i = lines.size() - 1; i >= 0; --i) {
+        const QString& line = lines.at(i);
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('#')))
+            continue;
+        // Strip a trailing YAML document-end marker ("...") so managed keys
+        // remain part of the same single YAML document.
+        if (!line.startsWith(QLatin1Char(' ')) && !line.startsWith(QLatin1Char('\t')) &&
+            (trimmed == QStringLiteral("...") || trimmed.startsWith(QStringLiteral("... ")) ||
+             trimmed.startsWith(QStringLiteral("...\t")) ||
+             trimmed.startsWith(QStringLiteral("...#")))) {
+            lines.removeAt(i);
+            continue;
+        }
+        break;
+    }
+    while (!lines.isEmpty() && lines.last().trimmed().isEmpty())
+        lines.removeLast();
 
     QStringList generated;
     generated << QString();

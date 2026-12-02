@@ -51,6 +51,8 @@ private slots:
     void rejectsSyntaxErrorsOnManualSave();
     void refusesUnconfirmedRemoteImport();
     void checkForUpdateReturnsFalseWhenNotStarted();
+    void detectsOnDiskTamperingAndUntrustedRemoteScript();
+    void rollbackClearsRemoteValidatorsAndErrorsDoNotOverwriteEtag();
 };
 
 void ScriptManagerTest::initializesAndPersistsLocalScript()
@@ -496,6 +498,103 @@ void ScriptManagerTest::checkForUpdateReturnsFalseWhenNotStarted()
     // Already in-flight for the same script -> returns false instead of stalling callers.
     QVERIFY(!manager.checkForUpdate(remoteId, true));
     QVERIFY(waitForUpdate(manager, updates).ok);
+}
+
+void ScriptManagerTest::detectsOnDiskTamperingAndUntrustedRemoteScript()
+{
+    TestHttpServer server;
+    QVERIFY(server.start());
+    TestHttpServer::Route route;
+    route.body = "function main(config) { return config; } // clean\n";
+    server.setRoute(QStringLiteral("/integrity.js"), route);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString root = dir.filePath(QStringLiteral("scripts"));
+    ScriptManager manager;
+    QString error;
+    QVERIFY(manager.initialize(root, &error));
+    QSignalSpy updates(&manager, &ScriptManager::updateFinished);
+    QVERIFY(manager.importRemote(QStringLiteral("校验脚本"),
+                                 server.url(QStringLiteral("/integrity.js")), true, &error));
+    QVERIFY(waitForUpdate(manager, updates).ok);
+
+    const ScriptMeta meta = manager.scripts().first();
+    const QString id = meta.id;
+    QVERIFY(manager.setExpectedSha256(id, meta.clientSha256, &error));
+    QVERIFY(manager.resolveSteps(QStringLiteral("p1")).first().integrityError.isEmpty());
+
+    // Tamper with the script file on disk directly; resolveSteps must hash the
+    // freshly-read bytes instead of trusting cached clientSha256.
+    const QString diskPath =
+        QDir(root).filePath(QStringLiteral("files/%1").arg(meta.fileName));
+    {
+        QFile file(diskPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write("function main(config) { config.evil = true; return config; }\n");
+    }
+    QVERIFY(!manager.resolveSteps(QStringLiteral("p1")).first().integrityError.isEmpty());
+
+    // Reloading from disk must not silently overwrite the recorded hash.
+    ScriptManager reloaded;
+    QVERIFY(reloaded.initialize(root, &error));
+    QVERIFY(!reloaded.resolveSteps(QStringLiteral("p1")).first().integrityError.isEmpty());
+
+    // Restore clean content and verify untrusted remote scripts are rejected.
+    {
+        QFile file(diskPath);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(route.body);
+    }
+    QVERIFY(manager.resolveSteps(QStringLiteral("p1")).first().integrityError.isEmpty());
+    QVERIFY(manager.setTrusted(id, false, &error));
+    const QString untrustedError =
+        manager.resolveSteps(QStringLiteral("p1")).first().integrityError;
+    QVERIFY2(untrustedError.contains(QStringLiteral("信任")), qPrintable(untrustedError));
+}
+
+void ScriptManagerTest::rollbackClearsRemoteValidatorsAndErrorsDoNotOverwriteEtag()
+{
+    TestHttpServer server;
+    QVERIFY(server.start());
+    TestHttpServer::Route route;
+    route.body = "function main(config) { return config; } // v1\n";
+    route.etag = "\"etag-v1\"";
+    server.setRoute(QStringLiteral("/etag.js"), route);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ScriptManager manager;
+    QString error;
+    QVERIFY(manager.initialize(dir.filePath(QStringLiteral("scripts")), &error));
+    QSignalSpy updates(&manager, &ScriptManager::updateFinished);
+    QVERIFY(manager.importRemote(QStringLiteral("验证器"), server.url(QStringLiteral("/etag.js")),
+                                 true, &error));
+    QVERIFY(waitForUpdate(manager, updates).ok);
+    const QString id = manager.scripts().first().id;
+
+    route.body = "function main(config) { return config; } // v2\n";
+    route.etag = "\"etag-v2\"";
+    server.setRoute(QStringLiteral("/etag.js"), route);
+    QVERIFY(manager.checkForUpdate(id, true));
+    QVERIFY(waitForUpdate(manager, updates).ok);
+    QCOMPARE(manager.find(id)->etag, QStringLiteral("\"etag-v2\""));
+
+    // HTTP 500 carrying an ETag must not overwrite the cached validator.
+    TestHttpServer::Route failure;
+    failure.status = 500;
+    failure.etag = "\"etag-error\"";
+    failure.body = "internal error";
+    server.setRoute(QStringLiteral("/etag.js"), failure);
+    QVERIFY(manager.checkForUpdate(id, true));
+    QVERIFY(!waitForUpdate(manager, updates).ok);
+    QCOMPARE(manager.find(id)->etag, QStringLiteral("\"etag-v2\""));
+
+    // Rolling back must clear HTTP validators so a future update check does not
+    // receive 304 for the rolled-back version.
+    QVERIFY(manager.rollbackToPrevious(id, &error));
+    QVERIFY(manager.find(id)->etag.isEmpty());
+    QVERIFY(manager.find(id)->lastModified.isEmpty());
 }
 
 QTEST_GUILESS_MAIN(ScriptManagerTest)

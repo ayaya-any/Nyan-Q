@@ -153,6 +153,7 @@ private:
     ClashController* m_controller = nullptr;
     QString m_scriptName;
     QVector<nq::scripts::ScriptStep> m_steps;
+    bool m_resolveFromProfile = false;
     QComboBox* m_profiles = nullptr;
     M3Button* m_run = nullptr;
     QLabel* m_status = nullptr;

@@ -179,38 +179,50 @@ void appendLog(RuntimeState* state, ScriptLogLevel level, QString message)
     state->logs.append({level, std::move(message)});
 }
 
-QString formatConsoleValue(JSContext* ctx, JSValueConst value)
+bool formatConsoleValue(JSContext* ctx, JSValueConst value, QString* out)
 {
     if (JS_IsString(value)) {
         QString text = jsString(ctx, value);
         if (text.size() > 8192)
             text = text.left(8192) + QStringLiteral("…");
-        return text;
+        *out = std::move(text);
+        return true;
     }
-    if (JS_IsUndefined(value))
-        return QStringLiteral("undefined");
-    if (JS_IsNull(value))
-        return QStringLiteral("null");
+    if (JS_IsUndefined(value)) {
+        *out = QStringLiteral("undefined");
+        return true;
+    }
+    if (JS_IsNull(value)) {
+        *out = QStringLiteral("null");
+        return true;
+    }
     if (JS_IsBool(value) || JS_IsNumber(value) || JS_IsBigInt(value)) {
         const QString text = jsString(ctx, value);
-        return text.isEmpty() ? QStringLiteral("[值]") : text;
+        *out = text.isEmpty() ? QStringLiteral("[值]") : text;
+        return true;
     }
     JSValue json = JS_JSONStringify(ctx, value, JS_UNDEFINED, JS_UNDEFINED);
     if (JS_IsException(json)) {
         JS_FreeValue(ctx, json);
+        RuntimeState* state = stateOf(ctx);
+        if (state && (state->canceled || state->timedOut))
+            return false;  // Keep the pending interrupt exception intact.
         JSValue exception = JS_GetException(ctx);
         JS_FreeValue(ctx, exception);
-        return QStringLiteral("[无法序列化的值]");
+        *out = QStringLiteral("[无法序列化的值]");
+        return true;
     }
     if (JS_IsUndefined(json)) {
         JS_FreeValue(ctx, json);
-        return QStringLiteral("undefined");
+        *out = QStringLiteral("undefined");
+        return true;
     }
     QString text = jsString(ctx, json);
     JS_FreeValue(ctx, json);
     if (text.size() > 8192)
         text = text.left(8192) + QStringLiteral("…");
-    return text;
+    *out = std::move(text);
+    return true;
 }
 
 JSValue consoleWrite(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int magic)
@@ -236,8 +248,12 @@ JSValue consoleWrite(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv,
 
     QStringList parts;
     parts.reserve(argc);
-    for (int i = 0; i < argc; ++i)
-        parts.append(formatConsoleValue(ctx, argv[i]));
+    for (int i = 0; i < argc; ++i) {
+        QString formatted;
+        if (!formatConsoleValue(ctx, argv[i], &formatted))
+            return JS_EXCEPTION;
+        parts.append(std::move(formatted));
+    }
     appendLog(state, level, parts.join(QLatin1Char(' ')));
     return JS_UNDEFINED;
 }
@@ -274,6 +290,22 @@ bool installConsole(JSContext* ctx)
     return true;
 }
 
+bool newJsString(JSContext* ctx, const QString& text, JSValue* output, QString* error)
+{
+    const QByteArray utf8 = text.toUtf8();
+    JSValue value = JS_NewStringLen(ctx, utf8.constData(), static_cast<size_t>(utf8.size()));
+    if (JS_IsException(value)) {
+        const ErrorInfo info = takeException(ctx);
+        if (error) {
+            *error = info.message.isEmpty() ? QStringLiteral("无法在 JavaScript 中分配字符串")
+                                            : info.message;
+        }
+        return false;
+    }
+    *output = value;
+    return true;
+}
+
 bool toJsValue(JSContext* ctx, const nq::yaml::Node& node, JSValue* output, int depth,
                QString* error)
 {
@@ -298,36 +330,29 @@ bool toJsValue(JSContext* ctx, const nq::yaml::Node& node, JSValue* output, int 
             const qint64 value = node.value.toLongLong(&ok);
             if (ok) {
                 *output = JS_NewInt64(ctx, value);
-            } else {
-                const QByteArray utf8 = node.value.toUtf8();
-                *output = JS_NewStringLen(ctx, utf8.constData(),
-                                           static_cast<size_t>(utf8.size()));
+                return true;
             }
-            return true;
+            return newJsString(ctx, node.value, output, error);
         }
         case nq::yaml::ScalarType::Double: {
             bool ok = false;
             const double value = node.value.toDouble(&ok);
             if (ok) {
                 *output = JS_NewFloat64(ctx, value);
-            } else {
-                const QByteArray utf8 = node.value.toUtf8();
-                *output = JS_NewStringLen(ctx, utf8.constData(),
-                                           static_cast<size_t>(utf8.size()));
+                return true;
             }
-            return true;
+            return newJsString(ctx, node.value, output, error);
         }
         case nq::yaml::ScalarType::String:
-        default: {
-            const QByteArray utf8 = node.value.toUtf8();
-            *output = JS_NewStringLen(ctx, utf8.constData(), static_cast<size_t>(utf8.size()));
-            return true;
-        }
+        default:
+            return newJsString(ctx, node.value, output, error);
         }
     case nq::yaml::Type::Sequence: {
         JSValue array = JS_NewArray(ctx);
         if (JS_IsException(array)) {
-            *error = QStringLiteral("无法在 JavaScript 中创建数组");
+            const ErrorInfo info = takeException(ctx);
+            *error = info.message.isEmpty() ? QStringLiteral("无法在 JavaScript 中创建数组")
+                                            : info.message;
             return false;
         }
         for (int i = 0; i < node.sequence.size(); ++i) {
@@ -337,8 +362,10 @@ bool toJsValue(JSContext* ctx, const nq::yaml::Node& node, JSValue* output, int 
                 return false;
             }
             if (JS_SetPropertyUint32(ctx, array, static_cast<uint32_t>(i), child) < 0) {
+                const ErrorInfo info = takeException(ctx);
                 JS_FreeValue(ctx, array);
-                *error = QStringLiteral("无法在 JavaScript 中写入数组元素");
+                *error = info.message.isEmpty() ? QStringLiteral("无法在 JavaScript 中写入数组元素")
+                                                : info.message;
                 return false;
             }
         }
@@ -348,7 +375,9 @@ bool toJsValue(JSContext* ctx, const nq::yaml::Node& node, JSValue* output, int 
     case nq::yaml::Type::Mapping: {
         JSValue object = JS_NewObject(ctx);
         if (JS_IsException(object)) {
-            *error = QStringLiteral("无法在 JavaScript 中创建对象");
+            const ErrorInfo info = takeException(ctx);
+            *error = info.message.isEmpty() ? QStringLiteral("无法在 JavaScript 中创建对象")
+                                            : info.message;
             return false;
         }
         for (const auto& entry : node.mapping) {
@@ -359,8 +388,11 @@ bool toJsValue(JSContext* ctx, const nq::yaml::Node& node, JSValue* output, int 
             }
             const QByteArray key = entry.first.toUtf8();
             if (JS_SetPropertyStr(ctx, object, key.constData(), child) < 0) {
+                const ErrorInfo info = takeException(ctx);
                 JS_FreeValue(ctx, object);
-                *error = QStringLiteral("无法在 JavaScript 中写入字段 %1").arg(entry.first);
+                *error = info.message.isEmpty()
+                             ? QStringLiteral("无法在 JavaScript 中写入字段 %1").arg(entry.first)
+                             : info.message;
                 return false;
             }
         }
@@ -372,13 +404,56 @@ bool toJsValue(JSContext* ctx, const nq::yaml::Node& node, JSValue* output, int 
     return false;
 }
 
+constexpr int kMaxConvertedNodes = 200000;
+constexpr qint64 kDefaultMaxConfigBytes = 8LL * 1024 * 1024;
+constexpr qint64 kNodeOverheadBytes = 16;
+
 struct ConvertState {
     JSContext* ctx = nullptr;
+    RuntimeState* runtime = nullptr;
     JSValue objectPrototype{};
     QSet<const void*> stack;
     int depth = 0;
+    int nodes = 0;
+    int maxNodes = kMaxConvertedNodes;
+    qint64 bytes = 0;
+    qint64 maxBytes = kDefaultMaxConfigBytes;
+    bool limitExceeded = false;
     QString error;
 };
+
+bool checkConvertBudget(ConvertState& state, int addNodes, qint64 addBytes)
+{
+    if (state.runtime) {
+        if (state.runtime->canceled ||
+            (state.runtime->control &&
+             state.runtime->control->cancelRequested.load(std::memory_order_relaxed))) {
+            state.runtime->canceled = true;
+            state.error = QStringLiteral("脚本执行已取消");
+            return false;
+        }
+        if (state.runtime->timedOut || deadlineReached(state.runtime)) {
+            state.runtime->timedOut = true;
+            state.error = QStringLiteral("脚本执行超时");
+            return false;
+        }
+    }
+    if (addNodes > state.maxNodes - state.nodes) {
+        state.limitExceeded = true;
+        state.error =
+            QStringLiteral("main() 返回的配置节点数量超过上限（%1 个）").arg(state.maxNodes);
+        return false;
+    }
+    if (addBytes > state.maxBytes - state.bytes) {
+        state.limitExceeded = true;
+        state.error =
+            QStringLiteral("main() 返回的配置体积超过上限（%1 字节）").arg(state.maxBytes);
+        return false;
+    }
+    state.nodes += addNodes;
+    state.bytes += addBytes;
+    return true;
+}
 
 QString childPath(const QString& base, const QString& key)
 {
@@ -429,6 +504,14 @@ bool fromJsObject(ConvertState& state, JSValueConst value, nq::yaml::Node* outpu
                                info.message);
         return false;
     }
+    if (static_cast<qint64>(count) > static_cast<qint64>(state.maxNodes - state.nodes)) {
+        JS_FreePropertyEnum(ctx, table, count);
+        state.stack.remove(pointer);
+        state.limitExceeded = true;
+        state.error =
+            QStringLiteral("main() 返回的配置节点数量超过上限（%1 个）").arg(state.maxNodes);
+        return false;
+    }
 
     *output = nq::yaml::Node::object();
     for (uint32_t i = 0; i < count; ++i) {
@@ -441,7 +524,13 @@ bool fromJsObject(ConvertState& state, JSValueConst value, nq::yaml::Node* outpu
             return false;
         }
         const QString key = QString::fromUtf8(keyText);
+        const qint64 keyBytes = static_cast<qint64>(std::char_traits<char>::length(keyText));
         JS_FreeCString(ctx, keyText);
+        if (!checkConvertBudget(state, 0, keyBytes)) {
+            JS_FreePropertyEnum(ctx, table, count);
+            state.stack.remove(pointer);
+            return false;
+        }
 
         JSValue child = JS_GetProperty(ctx, value, atom);
         if (JS_IsException(child)) {
@@ -490,14 +579,27 @@ bool fromJsArray(ConvertState& state, JSValueConst value, nq::yaml::Node* output
         return false;
     }
     JS_FreeValue(ctx, lengthValue);
-    if (!std::isfinite(lengthNumber) || lengthNumber < 0 || lengthNumber > 1000000) {
+    if (!std::isfinite(lengthNumber) || lengthNumber < 0 || lengthNumber > state.maxNodes) {
         state.stack.remove(pointer);
-        state.error = QStringLiteral("%1 的数组长度无效").arg(path);
+        state.limitExceeded = lengthNumber > state.maxNodes;
+        state.error = lengthNumber > state.maxNodes
+                          ? QStringLiteral("%1 的数组长度超过配置节点上限（%2）")
+                                .arg(path)
+                                .arg(state.maxNodes)
+                          : QStringLiteral("%1 的数组长度无效").arg(path);
+        return false;
+    }
+
+    const int length = static_cast<int>(lengthNumber);
+    if (length > state.maxNodes - state.nodes ||
+        static_cast<qint64>(length) * kNodeOverheadBytes > state.maxBytes - state.bytes) {
+        state.stack.remove(pointer);
+        state.limitExceeded = true;
+        state.error = QStringLiteral("%1 超出配置节点或体积上限").arg(path);
         return false;
     }
 
     *output = nq::yaml::Node::array();
-    const int length = static_cast<int>(lengthNumber);
     output->sequence.reserve(length);
     for (int i = 0; i < length; ++i) {
         JSValue child = JS_GetPropertyUint32(ctx, value, static_cast<uint32_t>(i));
@@ -526,9 +628,17 @@ bool fromJsValue(ConvertState& state, JSValueConst value, nq::yaml::Node* output
 {
     JSContext* ctx = state.ctx;
     if (++state.depth > kMaxReturnDepth) {
+        --state.depth;
         state.error = QStringLiteral("main() 返回的配置嵌套层级过深");
         return false;
     }
+    struct DepthGuard {
+        int& depth;
+        ~DepthGuard() { --depth; }
+    } depthGuard{state.depth};
+
+    if (!checkConvertBudget(state, 1, kNodeOverheadBytes))
+        return false;
 
     const QString where = path.isEmpty() ? QStringLiteral("main() 返回值") : path;
     if (JS_IsNull(value)) {
@@ -547,16 +657,31 @@ bool fromJsValue(ConvertState& state, JSValueConst value, nq::yaml::Node* output
             state.error = QStringLiteral("%1 包含 NaN 或 Infinity，配置中不允许").arg(where);
             return false;
         }
-        if (std::floor(number) == number &&
-            number >= static_cast<double>(std::numeric_limits<qint64>::min()) &&
-            number <= static_cast<double>(std::numeric_limits<qint64>::max())) {
+        // In IEEE-754 double, 2^63 (9223372036854775808.0) is exact while
+        // INT64_MAX rounds up to 2^63, so require strict '< 2^63' to avoid UB.
+        constexpr double kInt64MinDouble = -9223372036854775808.0;
+        constexpr double kInt64MaxExclusiveDouble = 9223372036854775808.0;
+        if (std::floor(number) == number && number >= kInt64MinDouble &&
+            number < kInt64MaxExclusiveDouble) {
             const qint64 integer = static_cast<qint64>(number);
             *output = nq::yaml::Node::integer(integer);
         } else {
             *output = nq::yaml::Node::number(number);
         }
     } else if (JS_IsString(value)) {
-        *output = nq::yaml::Node::string(jsString(ctx, value));
+        size_t length = 0;
+        const char* raw = JS_ToCStringLen(ctx, &length, value);
+        if (!raw) {
+            state.error = QStringLiteral("读取 %1 的字符串失败").arg(where);
+            return false;
+        }
+        const bool okBudget = checkConvertBudget(state, 0, static_cast<qint64>(length));
+        if (!okBudget) {
+            JS_FreeCString(ctx, raw);
+            return false;
+        }
+        *output = nq::yaml::Node::string(QString::fromUtf8(raw, static_cast<int>(length)));
+        JS_FreeCString(ctx, raw);
     } else if (JS_IsFunction(ctx, value)) {
         state.error = QStringLiteral("%1 是函数，配置中只允许 JSON 数据类型").arg(where);
         return false;
@@ -577,7 +702,6 @@ bool fromJsValue(ConvertState& state, JSValueConst value, nq::yaml::Node* output
         return false;
     }
 
-    --state.depth;
     return true;
 }
 
@@ -786,13 +910,23 @@ ScriptExecutionResult ScriptEngine::execute(const ScriptExecutionRequest& reques
         JS_FreeValue(ctx, entry);
         JS_FreeValue(ctx, global);
         JS_FreeValue(ctx, objectPrototype);
-        finalize(ScriptRunStatus::Failed, QStringLiteral("TypeError"), conversionError);
+        finalize(isMemoryError(conversionError) ? ScriptRunStatus::MemoryExceeded
+                                                : ScriptRunStatus::Failed,
+                 QStringLiteral("TypeError"), conversionError);
         return result;
     }
 
-    const QByteArray profileName = request.profileName.toUtf8();
-    JSValue profileValue =
-        JS_NewStringLen(ctx, profileName.constData(), static_cast<size_t>(profileName.size()));
+    JSValue profileValue;
+    if (!newJsString(ctx, request.profileName, &profileValue, &conversionError)) {
+        JS_FreeValue(ctx, configValue);
+        JS_FreeValue(ctx, entry);
+        JS_FreeValue(ctx, global);
+        JS_FreeValue(ctx, objectPrototype);
+        finalize(isMemoryError(conversionError) ? ScriptRunStatus::MemoryExceeded
+                                                : ScriptRunStatus::Failed,
+                 QStringLiteral("TypeError"), conversionError);
+        return result;
+    }
     JSValue args[2] = {configValue, profileValue};
     JSValue callResult = JS_Call(ctx, entry, JS_UNDEFINED, 2, args);
     JS_FreeValue(ctx, profileValue);
@@ -835,6 +969,8 @@ ScriptExecutionResult ScriptEngine::execute(const ScriptExecutionRequest& reques
             const int jobResult = JS_ExecutePendingJob(guard.runtime, &jobContext);
             if (jobResult < 0) {
                 const ErrorInfo info = takeException(ctx);
+                if (state.canceled || state.timedOut)
+                    break;
                 if (JS_PromiseState(ctx, callResult) != JS_PROMISE_REJECTED) {
                     JS_FreeValue(ctx, callResult);
                     JS_FreeValue(ctx, global);
@@ -901,6 +1037,24 @@ ScriptExecutionResult ScriptEngine::execute(const ScriptExecutionRequest& reques
         callResult = fulfilled;
     }
 
+    if (state.canceled) {
+        JS_FreeValue(ctx, callResult);
+        JS_FreeValue(ctx, global);
+        JS_FreeValue(ctx, objectPrototype);
+        finalize(ScriptRunStatus::Canceled, QStringLiteral("Canceled"),
+                 QStringLiteral("脚本执行已取消"));
+        return result;
+    }
+    if (state.timedOut) {
+        JS_FreeValue(ctx, callResult);
+        JS_FreeValue(ctx, global);
+        JS_FreeValue(ctx, objectPrototype);
+        finalize(ScriptRunStatus::TimedOut, QStringLiteral("Timeout"),
+                 QStringLiteral("脚本执行超过 %1 ms，已被强制中断")
+                     .arg(request.limits.timeoutMs));
+        return result;
+    }
+
     // 5. Validate and convert the returned value. A successful script must
     // return a configuration object; undefined/null are rejected explicitly.
     if (JS_IsUndefined(callResult) || JS_IsNull(callResult)) {
@@ -925,15 +1079,33 @@ ScriptExecutionResult ScriptEngine::execute(const ScriptExecutionRequest& reques
 
     ConvertState convert;
     convert.ctx = ctx;
+    convert.runtime = &state;
     convert.objectPrototype = objectPrototype;
+    convert.maxBytes =
+        request.limits.maxConfigBytes > 0 ? request.limits.maxConfigBytes : kDefaultMaxConfigBytes;
     nq::yaml::Node output;
     const bool converted = fromJsValue(convert, callResult, &output, QString());
     JS_FreeValue(ctx, callResult);
     JS_FreeValue(ctx, global);
     JS_FreeValue(ctx, objectPrototype);
 
+    if (state.canceled) {
+        finalize(ScriptRunStatus::Canceled, QStringLiteral("Canceled"),
+                 QStringLiteral("脚本执行已取消"));
+        return result;
+    }
+    if (state.timedOut) {
+        finalize(ScriptRunStatus::TimedOut, QStringLiteral("Timeout"),
+                 QStringLiteral("脚本执行超过 %1 ms，已被强制中断")
+                     .arg(request.limits.timeoutMs));
+        return result;
+    }
     if (!converted) {
-        finalize(ScriptRunStatus::Failed, QStringLiteral("TypeError"), convert.error);
+        finalize(convert.limitExceeded ? ScriptRunStatus::MemoryExceeded
+                                       : ScriptRunStatus::Failed,
+                 convert.limitExceeded ? QStringLiteral("RangeError")
+                                       : QStringLiteral("TypeError"),
+                 convert.error);
         return result;
     }
     if (!output.isMapping()) {

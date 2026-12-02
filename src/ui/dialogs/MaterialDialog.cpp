@@ -4,12 +4,16 @@
 #include "app/Theme.h"
 #include "ui/widgets/MaterialWidgets.h"
 
+#include <QAbstractButton>
+#include <QCursor>
 #include <QGraphicsDropShadowEffect>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QPainter>
 #include <QPainterPath>
+#include <QScreen>
 #include <QShowEvent>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -196,10 +200,30 @@ void MaterialDialog::positionOverParent()
 {
     QWidget* parentWindow = hostWindow();
     m_backdropRadius = computeBackdropCornerRadius();
-    if (!parentWindow)
-        return;
-    const QPoint globalTopLeft = parentWindow->mapToGlobal(QPoint(0, 0));
-    setGeometry(QRect(globalTopLeft, parentWindow->size()));
+    if (parentWindow && parentWindow->isVisible() && !parentWindow->isMinimized()) {
+        const QPoint globalTopLeft = parentWindow->mapToGlobal(QPoint(0, 0));
+        const QRect parentRect(globalTopLeft, parentWindow->size());
+        bool onScreen = false;
+        for (QScreen* screen : QGuiApplication::screens()) {
+            if (screen && screen->availableGeometry().intersects(parentRect)) {
+                onScreen = true;
+                break;
+            }
+        }
+        if (onScreen) {
+            setGeometry(parentRect);
+            return;
+        }
+    }
+    QScreen* screen = QGuiApplication::screenAt(QCursor::pos());
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
+    if (screen) {
+        const QRect available = screen->availableGeometry();
+        const QSize target = sizeHint().expandedTo(QSize(m_width + 56, 220)).boundedTo(available.size());
+        setGeometry(QRect(available.center() - QPoint(target.width() / 2, target.height() / 2),
+                          target));
+    }
 }
 
 void MaterialDialog::keyPressEvent(QKeyEvent* event)
@@ -208,9 +232,17 @@ void MaterialDialog::keyPressEvent(QKeyEvent* event)
         requestClose();
         return;
     }
-    if ((event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) && m_primary) {
-        m_primary->click();
-        return;
+    if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
+        if (auto* focusedButton = qobject_cast<QAbstractButton*>(focusWidget())) {
+            if (focusedButton->isEnabled()) {
+                focusedButton->click();
+                return;
+            }
+        }
+        if (m_primary && m_primary->isEnabled()) {
+            m_primary->click();
+            return;
+        }
     }
     QDialog::keyPressEvent(event);
 }

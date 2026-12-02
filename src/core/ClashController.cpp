@@ -124,7 +124,7 @@ void ClashController::wire()
 {
     connect(&m_api, &MihomoApi::probeSucceeded, this, [this](const QString& version, bool meta) {
         Q_UNUSED(meta)
-        if (m_state == cq::CoreState::Starting)
+        if (m_state == cq::CoreState::Starting && !m_scriptStartPending)
             handleCoreReady(version);
     });
     connect(&m_api, &MihomoApi::probeFailed, this, [this](const QString& message) {
@@ -806,11 +806,7 @@ void ClashController::start()
 
 bool ClashController::startWithScripts(const cq::ProfileMeta& profile, const QString& sourcePath)
 {
-    if (m_composer.isBusy()) {
-        failStartup(QStringLiteral("JavaScript 脚本配置正在生成，请稍后重试"));
-        return false;
-    }
-
+    Q_UNUSED(sourcePath)
     QString readError;
     const QByteArray raw = m_profiles.configContent(profile.id, &readError);
     if (!readError.isEmpty() || raw.isEmpty()) {
@@ -1345,8 +1341,10 @@ bool ClashController::updateSettings(const cq::AppSettings& settings, bool resta
     m_settingsStore.save(m_settings);
     if (!m_settings.appLogToFile)
         closeLogFile();
-    m_api.setEndpoint(m_settings.controllerPort);
-    m_api.setSecret(m_settings.secret);
+    if (m_state != cq::CoreState::Running && m_state != cq::CoreState::Starting) {
+        m_api.setEndpoint(m_settings.controllerPort);
+        m_api.setSecret(m_settings.secret);
+    }
     m_api.setDelayTestUrl(m_settings.delayTestUrl);
     if (!m_demo && !m_ephemeral) {
         if (m_settings.autoCheckUpdate && !m_updateTimer.isActive())
@@ -1808,7 +1806,16 @@ void ClashController::handleComposerFinished(const nq::scripts::ConfigComposer::
         }
         const auto profile = m_profiles.find(result.profileId);
         if (!profile || m_profiles.activeId() != result.profileId) {
-            failStartup(QStringLiteral("配置在脚本生成期间已切换，请重新连接"));
+            if (m_profiles.activeProfile().has_value()) {
+                log(cq::LogLevel::Info,
+                    QStringLiteral("配置在脚本生成期间已切换，正在按最新配置重新启动…"));
+                m_scriptStartProfileId.clear();
+                m_scriptStartProfileName.clear();
+                m_state = cq::CoreState::Stopped;
+                QTimer::singleShot(0, this, &ClashController::start);
+            } else {
+                failStartup(QStringLiteral("配置在脚本生成期间已切换，请重新连接"));
+            }
             return;
         }
         m_scripts.recordPipelineResult(result.pipeline, result.profileName);
@@ -1883,12 +1890,15 @@ void ClashController::handleConfigReloadFinished(bool success, const QString& er
     }
 
     if (!success) {
-        m_configReloadQueued = false;
         const QString message = QStringLiteral("配置热重载失败：%1")
                                     .arg(error.isEmpty() ? QStringLiteral("未知错误") : error);
         m_lastError = message;
         log(cq::LogLevel::Error, message);
         emit notification(message, true);
+        if (m_configReloadQueued) {
+            m_configReloadQueued = false;
+            m_configReloadTimer.start(80);
+        }
         return;
     }
 

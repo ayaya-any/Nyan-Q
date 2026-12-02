@@ -96,8 +96,8 @@ void MihomoConfigValidator::validate(const QString& corePath, const QString& con
     m_process.setProgram(corePath);
     m_process.setArguments({QStringLiteral("-t"), QStringLiteral("-d"), dataDirectory,
                             QStringLiteral("-f"), configPath});
-    m_process.start();
     m_timeoutTimer.start(qBound(3000, timeoutMs, 120000));
+    m_process.start();
 }
 
 void MihomoConfigValidator::handleTimeout()

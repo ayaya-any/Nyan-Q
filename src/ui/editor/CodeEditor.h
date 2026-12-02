@@ -48,6 +48,9 @@ protected:
     bool viewportEvent(QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    void focusOutEvent(QFocusEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void wheelEvent(QWheelEvent* event) override;
 
 private:
     void updateLineNumberAreaWidth(int newBlockCount = 0);
@@ -56,7 +59,7 @@ private:
     void updateEditorPalette();
     void rebuildHighlighter();
     void runDiagnostics();
-    void requestCompletions();
+    void requestCompletions(bool explicitTrigger = false);
     void showCompletions(const QVector<nq::lang::CompletionItem>& completions);
     void hideCompletions();
     void acceptCompletion();

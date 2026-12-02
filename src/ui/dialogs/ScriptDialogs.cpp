@@ -536,6 +536,7 @@ ScriptTestDialog::ScriptTestDialog(ClashController* controller,
     , m_controller(controller)
     , m_scriptName(title)
     , m_steps(steps)
+    , m_resolveFromProfile(true)
 {
     setup(m_steps, title);
 }
@@ -568,6 +569,18 @@ void ScriptTestDialog::setup(const QVector<ScriptStep>& steps, const QString& ti
             m_profiles->setCurrentIndex(i);
             break;
         }
+    }
+    if (m_resolveFromProfile) {
+        connect(m_profiles, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+                [this](int) {
+                    const QString profileId = m_profiles->currentData().toString();
+                    if (profileId.isEmpty() || !m_controller || !m_controller->scriptManager())
+                        return;
+                    m_steps = m_controller->scriptManager()->resolveSteps(profileId);
+                    setSubtitle(QStringLiteral("预览 · %1 · 共 %2 个脚本")
+                                    .arg(m_profiles->currentText())
+                                    .arg(m_steps.size()));
+                });
     }
     top->addWidget(m_profiles, 1);
     m_run = new M3Button(QStringLiteral("执行测试"), M3Button::Variant::Filled, this);
@@ -634,6 +647,13 @@ void ScriptTestDialog::run()
     if (!error.isEmpty() || raw.isEmpty()) {
         showError(error.isEmpty() ? QStringLiteral("订阅配置为空") : error);
         return;
+    }
+
+    if (m_resolveFromProfile && m_controller && m_controller->scriptManager()) {
+        m_steps = m_controller->scriptManager()->resolveSteps(profileId);
+        setSubtitle(QStringLiteral("预览 · %1 · 共 %2 个脚本")
+                        .arg(m_profiles->currentText())
+                        .arg(m_steps.size()));
     }
 
     ScriptPipeline::Request request;

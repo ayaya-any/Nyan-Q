@@ -423,6 +423,10 @@ void MainWindow::closeScriptEditor()
 
 bool MainWindow::ensureEditorClosable()
 {
+    const bool hasDirty = (m_editorView && m_editorView->isModified()) ||
+                          (m_scriptEditorView && m_scriptEditorView->isModified());
+    if (hasDirty && (!isVisible() || isMinimized()))
+        showFromTray();
     if (m_editorView && !m_editorView->confirmClose())
         return false;
     if (m_scriptEditorView && !m_scriptEditorView->confirmClose())
@@ -732,11 +736,6 @@ bool MainWindow::requestTunElevationInternal(bool fromStartup)
 {
     if (m_elevationPending)
         return true;
-    if (!ensureEditorClosable()) {
-        if (fromStartup && m_controller)
-            m_controller->setTunEnabled(false);
-        return true;
-    }
 
     m_elevationPending = true;
     if (QFile::exists(nq::service::tokenPath()) &&

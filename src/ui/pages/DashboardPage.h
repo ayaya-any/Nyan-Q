@@ -47,6 +47,7 @@ private:
     void updateNetworkExit();
     void updateSiteLatencies();
     void updateMemoryUsage();
+    void updateMemoryLegendColors();
     void updateActivity();
     void updateConfigCard();
     void updateChartFromStats();
@@ -70,6 +71,8 @@ private:
     QLabel* m_uploadSpeed = nullptr;
     QLabel* m_sessionTotals = nullptr;
     QLabel* m_sessionTime = nullptr;
+    QLabel* m_appMemoryDot = nullptr;
+    QLabel* m_kernelMemoryDot = nullptr;
     QLabel* m_appMemory = nullptr;
     QLabel* m_kernelMemory = nullptr;
     TrafficChart* m_memoryChart = nullptr;

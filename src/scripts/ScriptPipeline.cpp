@@ -105,14 +105,15 @@ bool ScriptPipeline::run(const Request& request)
 
     m_busy = true;
     m_currentRequestId = request.requestId;
-    m_control.cancelRequested.store(false, std::memory_order_relaxed);
+    m_control = std::make_shared<ScriptEngine::Control>();
+    const auto control = m_control;
     const quint64 generation = ++m_generation;
     emit busyChanged(true);
     emit started(request.requestId);
 
     Request copy = request;
-    QThread* thread = QThread::create([this, copy = std::move(copy), generation] {
-        ScriptPipelineResult result = process(copy, &m_control);
+    QThread* thread = QThread::create([this, copy = std::move(copy), generation, control] {
+        ScriptPipelineResult result = process(copy, control.get());
         QMetaObject::invokeMethod(
             this, [this, generation, result = std::move(result)] {
                 handleResult(generation, result);
@@ -120,11 +121,12 @@ bool ScriptPipeline::run(const Request& request)
             Qt::QueuedConnection);
     });
     thread->setStackSize(8 * 1024 * 1024);
-    m_thread = thread;
+    m_threads.append(thread);
+    // Attach deleteLater directly to the thread so it is always reclaimed even
+    // if a subsequent run() starts before the previous thread exits.
+    connect(thread, &QThread::finished, thread, &QObject::deleteLater);
     connect(thread, &QThread::finished, this, [this, thread] {
-        if (m_thread == thread)
-            m_thread = nullptr;
-        thread->deleteLater();
+        m_threads.removeOne(thread);
     });
     thread->start();
     return true;
@@ -141,16 +143,21 @@ void ScriptPipeline::handleResult(quint64 generation, const ScriptPipelineResult
 
 void ScriptPipeline::cancel()
 {
-    m_control.cancelRequested.store(true, std::memory_order_relaxed);
+    if (m_control)
+        m_control->cancelRequested.store(true, std::memory_order_relaxed);
 }
 
 void ScriptPipeline::shutdown()
 {
-    m_control.cancelRequested.store(true, std::memory_order_relaxed);
-    QThread* thread = m_thread;
-    m_thread = nullptr;
-    if (thread) {
+    if (m_control)
+        m_control->cancelRequested.store(true, std::memory_order_relaxed);
+    const QVector<QThread*> threads = m_threads;
+    m_threads.clear();
+    for (QThread* thread : threads) {
+        if (!thread)
+            continue;
         disconnect(thread, nullptr, this, nullptr);
+        disconnect(thread, &QThread::finished, thread, &QObject::deleteLater);
         if (thread->isRunning()) {
             thread->wait(5000);
             if (thread->isRunning()) {

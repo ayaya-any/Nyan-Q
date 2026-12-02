@@ -177,8 +177,10 @@ void ProfilesPage::rebuild()
     const int scrollValue = m_scroll->verticalScrollBar()->value();
     while (m_listLayout->count() > 0) {
         QLayoutItem* item = m_listLayout->takeAt(0);
-        if (QWidget* widget = item->widget())
+        if (QWidget* widget = item->widget()) {
+            widget->hide();
             widget->deleteLater();
+        }
         delete item;
     }
 

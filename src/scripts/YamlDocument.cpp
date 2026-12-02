@@ -334,10 +334,12 @@ bool buildNode(ParseContext& context, yaml_event_t& event, Node* node, int depth
 {
     if (depth > kMaxDepth) {
         context.error.message = QStringLiteral("YAML 嵌套层级超过 %1 层").arg(kMaxDepth);
+        yaml_event_delete(&event);
         return false;
     }
     if (++context.nodes > kMaxNodes) {
         context.error.message = QStringLiteral("YAML 节点数量超过 %1 个").arg(kMaxNodes);
+        yaml_event_delete(&event);
         return false;
     }
 
@@ -459,6 +461,7 @@ bool buildNode(ParseContext& context, yaml_event_t& event, Node* node, int depth
     }
     default:
         context.error.message = QStringLiteral("YAML 中出现了意外的结构");
+        yaml_event_delete(&event);
         return false;
     }
 }

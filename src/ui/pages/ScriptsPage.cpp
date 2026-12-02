@@ -109,6 +109,9 @@ void ScriptsPage::wire()
 {
     ScriptManager* manager = m_controller->scriptManager();
     connect(manager, &ScriptManager::changed, this, &ScriptsPage::rebuild);
+    connect(m_controller->profileStore(), &ProfileStore::changed, this, &ScriptsPage::rebuild);
+    connect(m_controller->profileStore(), &ProfileStore::profileRenamed, this,
+            &ScriptsPage::rebuild);
     connect(manager, &ScriptManager::busyChanged, this, [this](bool) { updateBusyState(); });
     connect(manager, &ScriptManager::operationSucceeded, this,
             [this](const QString& message) { setFeedback(message, false); });
@@ -160,8 +163,10 @@ void ScriptsPage::rebuild()
     const int scrollValue = m_scroll->verticalScrollBar()->value();
     while (m_listLayout->count() > 0) {
         QLayoutItem* item = m_listLayout->takeAt(0);
-        if (QWidget* widget = item->widget())
+        if (QWidget* widget = item->widget()) {
+            widget->hide();
             widget->deleteLater();
+        }
         delete item;
     }
 

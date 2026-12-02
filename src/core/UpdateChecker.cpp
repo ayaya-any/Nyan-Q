@@ -58,8 +58,10 @@ UpdateChecker::UpdateChecker(QObject* parent)
     , m_verifyGuard(std::make_shared<VerifyGuard>())
 {
     m_verifyGuard->owner = this;
-    m_directNetwork.setProxy(QNetworkProxy::DefaultProxy);
-    m_proxyNetwork.setProxy(QNetworkProxy::DefaultProxy);
+    // Bypass any Windows system proxy on direct fallback so a stalled local
+    // Mihomo proxy cannot trap fallback requests in the same broken port.
+    m_directNetwork.setProxy(QNetworkProxy::NoProxy);
+    m_proxyNetwork.setProxy(QNetworkProxy::NoProxy);
 }
 
 UpdateChecker::~UpdateChecker()
@@ -105,7 +107,7 @@ void UpdateChecker::setProxyPort(int port)
                                               QStringLiteral("127.0.0.1"),
                                               static_cast<quint16>(m_proxyPort)));
     } else {
-        m_proxyNetwork.setProxy(QNetworkProxy::DefaultProxy);
+        m_proxyNetwork.setProxy(QNetworkProxy::NoProxy);
     }
 }
 
@@ -663,10 +665,10 @@ bool UpdateChecker::shouldFallbackToDirect(const QNetworkReply* reply, bool used
 {
     if (!usedProxy || !reply)
         return false;
-    if (reply->error() == QNetworkReply::NoError ||
-        reply->error() == QNetworkReply::OperationCanceledError) {
+    if (reply->error() == QNetworkReply::NoError)
         return false;
-    }
+    // Intentional cancellations clear m_*Reply before abort() and return early
+    // at callback entry, so OperationCanceledError here is Qt 6's transfer timeout.
     const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     return httpStatus == 0;
 }

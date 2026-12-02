@@ -28,6 +28,7 @@ bool ConfigComposer::build(const Request& request)
         m_pending = request;
         return true;
     }
+    m_pending.reset();
     startRequest(request);
     return true;
 }
@@ -38,6 +39,7 @@ void ConfigComposer::startRequest(const Request& request)
     m_candidatePath = request.candidatePath;
     m_active = true;
     m_busy = true;
+    m_cancelRequested = false;
     ++m_generation;
     emit busyChanged(true);
     emit started(request.requestId);
@@ -77,7 +79,7 @@ void ConfigComposer::handlePipelineFinished(const ScriptPipelineResult& result)
     composed.usedScripts = result.usedScripts;
     composed.pipeline = result;
 
-    if (result.canceled) {
+    if (result.canceled || m_cancelRequested) {
         composed.canceled = true;
         composed.error = QStringLiteral("配置生成已取消");
         finish(composed);
@@ -145,6 +147,13 @@ void ConfigComposer::handleValidationFinished(bool valid, const QString& message
     composed.usedScripts = m_lastPipeline.usedScripts;
     composed.pipeline = m_lastPipeline;
 
+    if (m_cancelRequested) {
+        removeCandidate();
+        composed.canceled = true;
+        composed.error = QStringLiteral("配置检测已取消");
+        finish(composed);
+        return;
+    }
     if (!valid) {
         removeCandidate();
         composed.error = message.isEmpty() ? QStringLiteral("Mihomo 拒绝了最终配置") : message;
@@ -180,20 +189,18 @@ void ConfigComposer::finish(const Result& result)
 {
     m_active = false;
     m_busy = false;
+    m_cancelRequested = false;
     m_lastResult = result;
     removeCandidate();
 
-    std::optional<Request> next = std::move(m_pending);
-    m_pending.reset();
-
+    const quint64 finishedGeneration = m_generation;
     emit busyChanged(false);
     emit finished(result);
 
-    if (next && !m_shuttingDown) {
-        if (m_busy)
-            m_pending = next;
-        else
-            startRequest(*next);
+    if (!m_shuttingDown && !m_busy && m_generation == finishedGeneration && m_pending) {
+        Request next = std::move(*m_pending);
+        m_pending.reset();
+        startRequest(next);
     }
 }
 
@@ -206,9 +213,10 @@ void ConfigComposer::removeCandidate()
 
 void ConfigComposer::cancel()
 {
+    m_pending.reset();
     if (!m_busy)
         return;
-    m_pending.reset();
+    m_cancelRequested = true;
     m_pipeline.cancel();
     m_validator.cancel();
 }
@@ -218,6 +226,7 @@ void ConfigComposer::shutdown()
     m_shuttingDown = true;
     m_pending.reset();
     m_active = false;
+    m_cancelRequested = false;
     m_pipeline.shutdown();
     if (m_validator.isBusy())
         m_validator.cancel();

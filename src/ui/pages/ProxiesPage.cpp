@@ -176,8 +176,10 @@ void ProxiesPage::rebuildChips()
         m_chipGroup = nullptr;
     }
     while (QLayoutItem* item = m_chipLayout->takeAt(0)) {
-        if (QWidget* widget = item->widget())
+        if (QWidget* widget = item->widget()) {
+            widget->hide();
             widget->deleteLater();
+        }
         delete item;
     }
     m_chipNames.clear();
@@ -273,8 +275,10 @@ void ProxiesPage::syncGroups()
 void ProxiesPage::rebuildNodes()
 {
     while (QLayoutItem* item = m_nodeFlow->takeAt(0)) {
-        if (QWidget* widget = item->widget())
+        if (QWidget* widget = item->widget()) {
+            widget->hide();
             widget->deleteLater();
+        }
         delete item;
     }
     m_cards.clear();

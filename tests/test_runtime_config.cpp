@@ -34,6 +34,7 @@ private slots:
     void warnsAboutFakeDnsWithRouteExcludes();
     void removesTunBlockWithColumnZeroComments();
     void doesNotWarnOnCatchAllRouteAddressAndHonorsIpv6Dns();
+    void stripsTrailingYamlDocumentEndMarker();
 };
 
 namespace {
@@ -638,6 +639,18 @@ void RuntimeConfigTest::doesNotWarnOnCatchAllRouteAddressAndHonorsIpv6Dns()
     QVERIFY(ipv4Root.isMapping());
     QCOMPARE(ipv4Root.find(QStringLiteral("dns"))->find(QStringLiteral("ipv6"))->value,
              QStringLiteral("false"));
+}
+
+void RuntimeConfigTest::stripsTrailingYamlDocumentEndMarker()
+{
+    const QString yaml = sampleYaml() + QStringLiteral("\n...\n# trailing comment\n");
+    const QString result = RuntimeConfig::build(yaml, baseSettings());
+    QVERIFY(!result.isEmpty());
+    const nq::yaml::Node root = parseRuntime(result);
+    QVERIFY2(root.isMapping(), qPrintable(result));
+    QVERIFY(root.find(QStringLiteral("mixed-port")));
+    QCOMPARE(root.find(QStringLiteral("mixed-port"))->value, QStringLiteral("17890"));
+    QVERIFY(root.find(QStringLiteral("proxies")));
 }
 
 QTEST_GUILESS_MAIN(RuntimeConfigTest)

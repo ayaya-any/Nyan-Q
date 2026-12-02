@@ -95,6 +95,7 @@ private:
     QTimer m_configTimer;
     QNetworkReply* m_trafficReply = nullptr;
     QNetworkReply* m_reloadReply = nullptr;
+    QNetworkReply* m_probeReply = nullptr;
     QNetworkReply* m_configReply = nullptr;
     QNetworkReply* m_proxiesReply = nullptr;
     QNetworkReply* m_connectionsReply = nullptr;

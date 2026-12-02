@@ -84,6 +84,7 @@ private:
     QString m_candidatePath;
     bool m_busy = false;
     bool m_active = false;
+    bool m_cancelRequested = false;
     bool m_shuttingDown = false;
     quint64 m_generation = 0;
 };

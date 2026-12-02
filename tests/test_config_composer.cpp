@@ -70,6 +70,8 @@ private slots:
     void keepsOldOutputWhenMihomoRejects();
     void canSkipValidationForTests();
     void coalescesConcurrentRequests();
+    void cancelDuringValidationReportsCanceled();
+    void reentrantBuildInFinishedSlotWinsOverStalePending();
 };
 
 void ConfigComposerTest::commitsValidatedConfig()
@@ -203,6 +205,75 @@ void ConfigComposerTest::coalescesConcurrentRequests()
     QFile file(second.outputPath);
     QVERIFY(file.open(QIODevice::ReadOnly));
     QVERIFY(file.readAll().contains("second: true"));
+}
+
+void ConfigComposerTest::cancelDuringValidationReportsCanceled()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QDir().mkpath(dir.filePath(QStringLiteral("runtime")));
+    ConfigComposer::Request req =
+        requestFor(dir, QStringLiteral("function main(config) { for (;;) {} }\n"));
+    req.scriptSettings.timeoutMs = 5000;
+    req.validate = false;
+    req.corePath.clear();
+
+    ConfigComposer composer;
+    QSignalSpy spy(&composer, &ConfigComposer::finished);
+    QVERIFY(composer.build(req));
+    QTest::qWait(50);
+    composer.cancel();
+    const ConfigComposer::Result result = waitFor(composer, spy);
+    QVERIFY(!result.ok);
+    QVERIFY(result.canceled);
+}
+
+void ConfigComposerTest::reentrantBuildInFinishedSlotWinsOverStalePending()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QDir().mkpath(dir.filePath(QStringLiteral("runtime")));
+
+    ConfigComposer::Request first = requestFor(
+        dir, QStringLiteral("function main(config) { config.tag = 'first'; return config; }\n"));
+    first.requestId = QStringLiteral("build-1");
+    first.validate = false;
+    first.corePath.clear();
+
+    ConfigComposer::Request stalePending = first;
+    stalePending.requestId = QStringLiteral("build-stale");
+    stalePending.steps.first().source =
+        QStringLiteral("function main(config) { config.tag = 'stale'; return config; }\n");
+
+    ConfigComposer::Request fresh = first;
+    fresh.requestId = QStringLiteral("build-fresh");
+    fresh.steps.first().source =
+        QStringLiteral("function main(config) { config.tag = 'fresh'; return config; }\n");
+
+    ConfigComposer composer;
+    QSignalSpy spy(&composer, &ConfigComposer::finished);
+    bool triggeredFresh = false;
+    connect(&composer, &ConfigComposer::finished, &composer,
+            [&](const ConfigComposer::Result& result) {
+                if (!triggeredFresh && result.requestId == QStringLiteral("build-1")) {
+                    triggeredFresh = true;
+                    composer.build(fresh);
+                }
+            });
+
+    QVERIFY(composer.build(first));
+    QVERIFY(composer.build(stalePending));
+    QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 2, 10000);
+    QTest::qWait(150);
+    QCOMPARE(spy.count(), 2);
+    const auto secondResult = qvariant_cast<ConfigComposer::Result>(spy.at(1).first());
+    QVERIFY(secondResult.ok);
+    QCOMPARE(secondResult.requestId, QStringLiteral("build-fresh"));
+    QFile file(fresh.outputPath);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray written = file.readAll();
+    QVERIFY(written.contains("tag: fresh"));
+    QVERIFY(!written.contains("tag: stale"));
 }
 
 QTEST_GUILESS_MAIN(ConfigComposerTest)
