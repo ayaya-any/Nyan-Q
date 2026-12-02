@@ -335,13 +335,20 @@ void Sidebar::updateProfileCard()
 
 bool Sidebar::eventFilter(QObject* watched, QEvent* event)
 {
-    if (watched == m_profileCard && event->type() == QEvent::MouseButtonRelease) {
-        emit pageSelected(2);
-        return true;
-    }
-    if (watched == m_versionLabel && event->type() == QEvent::MouseButtonRelease) {
-        emit repositoryRequested();
-        return true;
+    if (event->type() == QEvent::MouseButtonRelease) {
+        auto* mouseEvent = static_cast<QMouseEvent*>(event);
+        auto* widget = qobject_cast<QWidget*>(watched);
+        if (mouseEvent->button() == Qt::LeftButton && widget &&
+            widget->rect().contains(mouseEvent->position().toPoint())) {
+            if (watched == m_profileCard) {
+                emit pageSelected(2);
+                return true;
+            }
+            if (watched == m_versionLabel) {
+                emit repositoryRequested();
+                return true;
+            }
+        }
     }
     return QWidget::eventFilter(watched, event);
 }

@@ -48,11 +48,28 @@ MihomoConfigValidator::MihomoConfigValidator(QObject* parent)
     connect(&m_process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
         if (!m_running)
             return;
+        if (m_canceled) {
+            finish(false, QStringLiteral("配置检测已取消"));
+            return;
+        }
+        if (m_timedOut)
+            return;
         if (error == QProcess::FailedToStart)
             finish(false, QStringLiteral("无法启动 Mihomo 配置检测：%1").arg(m_process.errorString()));
         else if (error == QProcess::Crashed)
             finish(false, QStringLiteral("Mihomo 配置检测进程崩溃"));
     });
+}
+
+MihomoConfigValidator::~MihomoConfigValidator()
+{
+    m_running = false;
+    m_timeoutTimer.stop();
+    m_process.disconnect(this);
+    if (m_process.state() != QProcess::NotRunning) {
+        m_process.kill();
+        m_process.waitForFinished(1500);
+    }
 }
 
 void MihomoConfigValidator::validate(const QString& corePath, const QString& configPath,
@@ -73,6 +90,7 @@ void MihomoConfigValidator::validate(const QString& corePath, const QString& con
 
     m_running = true;
     m_canceled = false;
+    m_timedOut = false;
     m_output.clear();
     m_configPath = configPath;
     m_process.setProgram(corePath);
@@ -86,8 +104,8 @@ void MihomoConfigValidator::handleTimeout()
 {
     if (!m_running)
         return;
+    m_timedOut = true;
     m_output += m_process.readAll();
-    m_process.kill();
     finish(false, QStringLiteral("Mihomo 配置检测超时（%1 秒）")
                       .arg(qMax(3, m_timeoutTimer.interval() / 1000)));
 }
@@ -97,7 +115,7 @@ void MihomoConfigValidator::cancel()
     if (!m_running)
         return;
     m_canceled = true;
-    m_process.kill();
+    finish(false, QStringLiteral("配置检测已取消"));
 }
 
 void MihomoConfigValidator::finish(bool valid, const QString& message)

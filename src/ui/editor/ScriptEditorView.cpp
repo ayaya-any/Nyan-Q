@@ -219,9 +219,9 @@ void ScriptEditorView::buildUi()
     m_revertButton = new M3Button(QStringLiteral("还原修改"), M3Button::Variant::Text, sideContent);
     m_revertButton->setIconText(QStringLiteral("undo"));
     sideLayout->addWidget(m_revertButton);
-    auto* test = new M3Button(QStringLiteral("测试脚本"), M3Button::Variant::Tonal, sideContent);
-    test->setIconText(QStringLiteral("play_arrow"));
-    sideLayout->addWidget(test);
+    m_testButton = new M3Button(QStringLiteral("测试脚本"), M3Button::Variant::Tonal, sideContent);
+    m_testButton->setIconText(QStringLiteral("play_arrow"));
+    sideLayout->addWidget(m_testButton);
     auto* bindings = new M3Button(QStringLiteral("关联订阅"), M3Button::Variant::Text, sideContent);
     bindings->setIconText(QStringLiteral("link"));
     sideLayout->addWidget(bindings);
@@ -364,7 +364,7 @@ void ScriptEditorView::buildUi()
     connect(quickFormat, &QAbstractButton::clicked, this,
             [this] { m_editor->formatDocument(); });
     connect(quickFind, &QAbstractButton::clicked, this, [this] { showFindBar(false); });
-    connect(test, &QAbstractButton::clicked, this, &ScriptEditorView::testScript);
+    connect(m_testButton, &QAbstractButton::clicked, this, &ScriptEditorView::testScript);
     connect(bindings, &QAbstractButton::clicked, this, &ScriptEditorView::openBindings);
     connect(history, &QAbstractButton::clicked, this, &ScriptEditorView::openHistory);
     connect(logs, &QAbstractButton::clicked, this, &ScriptEditorView::openLogs);
@@ -673,6 +673,8 @@ void ScriptEditorView::applyExpectedHash()
 
 void ScriptEditorView::testScript()
 {
+    if (m_readError || !m_editor)
+        return;
     QByteArray content = m_editor->toPlainText().toUtf8();
     if (!content.endsWith('\n'))
         content.append('\n');
@@ -691,8 +693,19 @@ void ScriptEditorView::openHistory()
 {
     ScriptHistoryDialog dialog(m_controller->scriptManager(), m_scriptId, window());
     dialog.exec();
-    if (dialog.rolledBack())
-        loadContent();
+    if (!dialog.rolledBack())
+        return;
+    if (isModified() &&
+        !ConfirmDialog::ask(this, QStringLiteral("加载回滚版本"),
+                            QStringLiteral("脚本已回滚到历史版本，但编辑器中仍有未保存的修改。"
+                                           "是否用回滚后的版本覆盖当前编辑内容？"),
+                            QStringLiteral("覆盖加载"), true)) {
+        setFeedback(QStringLiteral("脚本已在磁盘回滚；保留了当前未保存编辑，保存将覆盖回滚版本"),
+                    true);
+        refreshMeta();
+        return;
+    }
+    loadContent();
 }
 
 void ScriptEditorView::openLogs()
@@ -703,9 +716,12 @@ void ScriptEditorView::openLogs()
 
 void ScriptEditorView::checkUpdate()
 {
+    if (!m_controller->scriptManager()->checkForUpdate(m_scriptId, true)) {
+        setFeedback(QStringLiteral("无法检查更新（脚本正在更新或地址无效）"), true);
+        return;
+    }
     m_updateButton->setEnabled(false);
     setFeedback(QStringLiteral("正在检查远程脚本…"));
-    m_controller->scriptManager()->checkForUpdate(m_scriptId, true);
 }
 
 void ScriptEditorView::updateModifiedState()
@@ -717,6 +733,8 @@ void ScriptEditorView::updateModifiedState()
     m_saveButton->setEnabled(modified && !m_readError);
     if (m_revertButton)
         m_revertButton->setEnabled(modified && !m_readError);
+    if (m_testButton)
+        m_testButton->setEnabled(!m_readError);
     if (m_quickSaveButton)
         m_quickSaveButton->setEnabled(modified && !m_readError);
 }

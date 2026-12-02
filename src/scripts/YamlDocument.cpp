@@ -262,6 +262,30 @@ bool nextEvent(ParseContext& context, yaml_event_t* event)
 
 bool buildNode(ParseContext& context, yaml_event_t& event, Node* node, int depth);
 
+int countSubtreeNodes(const Node& node, int limit)
+{
+    if (limit <= 0)
+        return 1;
+    int total = 1;
+    if (node.isSequence()) {
+        for (const Node& item : node.sequence) {
+            total += countSubtreeNodes(item, limit - total);
+            if (total >= limit)
+                return total;
+        }
+    } else if (node.isMapping()) {
+        for (const auto& entry : node.mapping) {
+            total += 1;  // key node
+            if (total >= limit)
+                return total;
+            total += countSubtreeNodes(entry.second, limit - total);
+            if (total >= limit)
+                return total;
+        }
+    }
+    return total;
+}
+
 void expandMergeKeys(Node* node, ParseContext& context)
 {
     QVector<QPair<QString, Node>> output;
@@ -397,7 +421,10 @@ bool buildNode(ParseContext& context, yaml_event_t& event, Node* node, int depth
             Node valueNode;
             if (!buildNode(context, valueEvent, &valueNode, depth + 1))
                 return false;
-            node->set(key, std::move(valueNode));
+            if (key == QStringLiteral("<<"))
+                node->mapping.append({key, std::move(valueNode)});
+            else
+                node->set(key, std::move(valueNode));
         }
 
         expandMergeKeys(node, context);
@@ -414,8 +441,18 @@ bool buildNode(ParseContext& context, yaml_event_t& event, Node* node, int depth
         const auto found = context.anchors.constFind(anchor);
         if (found == context.anchors.cend()) {
             context.error.message = QStringLiteral("YAML 别名引用了未定义的锚点 &%1").arg(anchor);
+            yaml_event_delete(&event);
             return false;
         }
+        const int remaining = kMaxNodes - context.nodes + 1;
+        const int subtreeNodes = countSubtreeNodes(found.value(), remaining + 1);
+        const int extraNodes = qMax(0, subtreeNodes - 1);
+        if (context.nodes + extraNodes > kMaxNodes) {
+            context.error.message = QStringLiteral("YAML 节点数量超过 %1 个").arg(kMaxNodes);
+            yaml_event_delete(&event);
+            return false;
+        }
+        context.nodes += extraNodes;
         *node = found.value();
         yaml_event_delete(&event);
         return true;

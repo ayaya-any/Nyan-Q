@@ -80,6 +80,7 @@ private:
     void startTrafficStream();
     void stopTrafficStream();
     void cancelReload();
+    void cancelPollReply(QNetworkReply*& slot);
     void consumeTraffic();
     void pumpDelayQueue();
     void finishDelay(const QString& name, int delay);
@@ -94,6 +95,10 @@ private:
     QTimer m_configTimer;
     QNetworkReply* m_trafficReply = nullptr;
     QNetworkReply* m_reloadReply = nullptr;
+    QNetworkReply* m_configReply = nullptr;
+    QNetworkReply* m_proxiesReply = nullptr;
+    QNetworkReply* m_connectionsReply = nullptr;
+    QNetworkReply* m_rulesReply = nullptr;
     QByteArray m_trafficBuffer;
     QQueue<QString> m_delayQueue;
     QSet<QString> m_delayQueued;
@@ -103,8 +108,4 @@ private:
     QString m_secretString;
     bool m_polling = false;
     bool m_backgroundMode = false;
-    bool m_configInFlight = false;
-    bool m_proxiesInFlight = false;
-    bool m_connectionsInFlight = false;
-    bool m_rulesInFlight = false;
 };

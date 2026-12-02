@@ -30,6 +30,8 @@ private slots:
     void cleansUpOldInstallersAndPartFiles();
     void formatsGitHubReleaseNotesLinks();
     void persistsReleaseCacheForColdStart304();
+    void doesNotPersistEtagOnPrereleaseOrMalformedJson();
+    void ignoresCachedReleaseWhenEtagMismatches();
 };
 
 namespace {
@@ -483,6 +485,106 @@ void UpdateCheckerTest::persistsReleaseCacheForColdStart304()
                  .value("if-none-match"),
              QByteArray("\"etag-cold-start\""));
     QCOMPARE(second.availableUpdate().version, QStringLiteral("0.2.8"));
+}
+
+void UpdateCheckerTest::doesNotPersistEtagOnPrereleaseOrMalformedJson()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString cacheFile = QDir(dir.path()).filePath(QStringLiteral("latest-release.json"));
+
+    TestHttpServer server;
+    QVERIFY(server.start());
+
+    TestHttpServer::Route preRoute;
+    preRoute.contentType = "application/json";
+    preRoute.etag = "\"etag-prerelease\"";
+    preRoute.body = makeReleaseJson(
+        QStringLiteral("v0.3.0-beta.1"), server.url(QStringLiteral("/setup.exe")).toString(), {},
+        server.url(QStringLiteral("/SHA256SUMS.txt")).toString(), 1024, true, false);
+    server.setRoute(QStringLiteral("/releases/latest"), preRoute);
+
+    UpdateChecker checker;
+    checker.setApiUrl(server.url(QStringLiteral("/releases/latest")));
+    checker.setCurrentVersion(QStringLiteral("0.2.7"));
+    checker.setReleaseCachePath(cacheFile);
+
+    QSignalSpy upToDateSpy(&checker, &UpdateChecker::upToDate);
+    QSignalSpy failedSpy(&checker, &UpdateChecker::checkFailed);
+    QSignalSpy etagSpy(&checker, &UpdateChecker::etagUpdated);
+
+    checker.check(true);
+    QTRY_COMPARE_WITH_TIMEOUT(upToDateSpy.count(), 1, 5000);
+    QCOMPARE(etagSpy.count(), 0);
+    QVERIFY(checker.etag().isEmpty());
+    QVERIFY(!QFile::exists(cacheFile));
+
+    TestHttpServer::Route badJson;
+    badJson.contentType = "application/json";
+    badJson.etag = "\"etag-corrupt\"";
+    badJson.body = "{not-valid-json";
+    server.setRoute(QStringLiteral("/releases/latest"), badJson);
+
+    checker.check(true);
+    QTRY_COMPARE_WITH_TIMEOUT(failedSpy.count(), 1, 5000);
+    QCOMPARE(etagSpy.count(), 0);
+    QVERIFY(checker.etag().isEmpty());
+    QVERIFY(!QFile::exists(cacheFile));
+}
+
+void UpdateCheckerTest::ignoresCachedReleaseWhenEtagMismatches()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString cacheFile = QDir(dir.path()).filePath(QStringLiteral("latest-release.json"));
+
+    TestHttpServer server;
+    QVERIFY(server.start());
+
+    TestHttpServer::Route latestRoute;
+    latestRoute.contentType = "application/json";
+    latestRoute.etag = "\"etag-old\"";
+    latestRoute.body = makeReleaseJson(
+        QStringLiteral("v0.2.8"), server.url(QStringLiteral("/setup.exe")).toString(),
+        server.url(QStringLiteral("/portable.zip")).toString(),
+        server.url(QStringLiteral("/SHA256SUMS.txt")).toString());
+    server.setRoute(QStringLiteral("/releases/latest"), latestRoute);
+
+    {
+        UpdateChecker first;
+        first.setApiUrl(server.url(QStringLiteral("/releases/latest")));
+        first.setCurrentVersion(QStringLiteral("0.2.7"));
+        first.setReleaseCachePath(cacheFile);
+        QSignalSpy spy(&first, &UpdateChecker::updateAvailable);
+        first.check(true);
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 5000);
+        QVERIFY(QFile::exists(cacheFile));
+    }
+
+    // With a newer ETag set before loading the stale cache, UpdateChecker must
+    // reject the mismatched cache, omit If-None-Match, and fetch the fresh 200
+    // release instead of serving stale cached data.
+    TestHttpServer::Route newerRoute;
+    newerRoute.contentType = "application/json";
+    newerRoute.etag = "\"etag-newer\"";
+    newerRoute.body = makeReleaseJson(
+        QStringLiteral("v0.2.9"), server.url(QStringLiteral("/setup.exe")).toString(),
+        server.url(QStringLiteral("/portable.zip")).toString(),
+        server.url(QStringLiteral("/SHA256SUMS.txt")).toString());
+    server.setRoute(QStringLiteral("/releases/latest"), newerRoute);
+
+    UpdateChecker second;
+    second.setApiUrl(server.url(QStringLiteral("/releases/latest")));
+    second.setCurrentVersion(QStringLiteral("0.2.7"));
+    second.setEtag(QStringLiteral("\"etag-newer\""));
+    second.setReleaseCachePath(cacheFile);
+
+    QSignalSpy availableSpy(&second, &UpdateChecker::updateAvailable);
+    second.check(true);
+    QTRY_COMPARE_WITH_TIMEOUT(availableSpy.count(), 1, 5000);
+    QVERIFY(!server.lastRequestHeaders(QStringLiteral("/releases/latest"))
+                 .contains("if-none-match"));
+    QCOMPARE(second.availableUpdate().version, QStringLiteral("0.2.9"));
 }
 
 QTEST_MAIN(UpdateCheckerTest)

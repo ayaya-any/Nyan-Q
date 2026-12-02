@@ -18,6 +18,8 @@ private slots:
     void formatDocumentShortcutFormatsYaml();
     void insertLineAbovePlacesCursorOnNewLine();
     void readOnlyBlocksEditingShortcutsAndFormatting();
+    void autoIndentAndCommentHandleTrailingWhitespace();
+    void toggleCommentSkipsEmptyLinesWithoutEatingNextLine();
 };
 
 void CodeEditorTest::yamlCompletionsUseThePopup()
@@ -143,6 +145,65 @@ void CodeEditorTest::readOnlyBlocksEditingShortcutsAndFormatting()
     QCoreApplication::processEvents();
 
     QCOMPARE(editor.toPlainText(), original);
+}
+
+void CodeEditorTest::autoIndentAndCommentHandleTrailingWhitespace()
+{
+    CodeEditor editor;
+    editor.resize(900, 600);
+    editor.setLanguageProvider(
+        LanguageRegistry::instance().providerById(QStringLiteral("yaml")));
+    editor.setPlainText(QStringLiteral("  key: 1   "));
+    editor.moveCursor(QTextCursor::End);
+    editor.show();
+    editor.setFocus();
+    QTest::qWait(30);
+
+    QTest::keyClick(&editor, Qt::Key_Return);
+    QCoreApplication::processEvents();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("  key: 1   \n  "));
+
+    editor.setPlainText(QStringLiteral("  key: 1   "));
+    editor.moveCursor(QTextCursor::Start);
+    QTest::keyClick(&editor, Qt::Key_Slash, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("  # key: 1   "));
+
+    QTest::keyClick(&editor, Qt::Key_Slash, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("  key: 1   "));
+}
+
+void CodeEditorTest::toggleCommentSkipsEmptyLinesWithoutEatingNextLine()
+{
+    CodeEditor editor;
+    editor.resize(900, 600);
+    editor.setLanguageProvider(
+        LanguageRegistry::instance().providerById(QStringLiteral("yaml")));
+    editor.setPlainText(QStringLiteral("  a: 1\n  \n  b: 2\n"));
+    editor.show();
+    editor.setFocus();
+    QTest::qWait(30);
+
+    // Select line 1 and whitespace-only line 2; line 3 must remain untouched.
+    QTextCursor cursor = editor.textCursor();
+    cursor.setPosition(0);
+    cursor.setPosition(QStringLiteral("  a: 1\n  ").size(), QTextCursor::KeepAnchor);
+    editor.setTextCursor(cursor);
+
+    QTest::keyClick(&editor, Qt::Key_Slash, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("  # a: 1\n  \n  b: 2\n"));
+
+    // Uncommenting across an empty/whitespace-only line must not eat the following line.
+    editor.setPlainText(QStringLiteral("  # a: 1\n  \n  # b: 2\n"));
+    cursor = editor.textCursor();
+    cursor.select(QTextCursor::Document);
+    editor.setTextCursor(cursor);
+
+    QTest::keyClick(&editor, Qt::Key_Slash, Qt::ControlModifier);
+    QCoreApplication::processEvents();
+    QCOMPARE(editor.toPlainText(), QStringLiteral("  a: 1\n  \n  b: 2\n"));
 }
 
 QTEST_MAIN(CodeEditorTest)

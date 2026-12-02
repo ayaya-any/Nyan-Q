@@ -32,6 +32,8 @@ private slots:
     void rejectsInvalidTunScalarTypes();
     void warnsAboutDisabledIpv6AndCatchAllExclusions();
     void warnsAboutFakeDnsWithRouteExcludes();
+    void removesTunBlockWithColumnZeroComments();
+    void doesNotWarnOnCatchAllRouteAddressAndHonorsIpv6Dns();
 };
 
 namespace {
@@ -576,6 +578,66 @@ void RuntimeConfigTest::warnsAboutFakeDnsWithRouteExcludes()
     const QString text = warnings.join(QLatin1Char('\n'));
     QVERIFY2(text.contains(QStringLiteral("fake-ip")), qPrintable(text));
     QVERIFY2(text.contains(QStringLiteral("直接连接 IP")), qPrintable(text));
+}
+
+void RuntimeConfigTest::removesTunBlockWithColumnZeroComments()
+{
+    const QString yaml = QStringLiteral(
+        "tun:\n"
+        "  enable: true\n"
+        "# col-0 comment inside tun\n"
+        "  stack: gvisor\n"
+        "  mtu: 1400\n"
+        "proxies: []\n");
+
+    const QString noTunResult = RuntimeConfig::build(yaml, baseSettings());
+    QVERIFY(!noTunResult.isEmpty());
+    const nq::yaml::Node noTunRoot = parseRuntime(noTunResult);
+    QVERIFY2(noTunRoot.isMapping(), qPrintable(noTunResult));
+    QVERIFY(!tunOf(noTunRoot));
+    QVERIFY(noTunRoot.find(QStringLiteral("proxies")));
+    QVERIFY(!noTunRoot.find(QStringLiteral("stack")));
+    QVERIFY(!noTunRoot.find(QStringLiteral("mtu")));
+
+    const QString tunResult = RuntimeConfig::build(yaml, tunSettings());
+    QVERIFY(!tunResult.isEmpty());
+    const nq::yaml::Node tunRoot = parseRuntime(tunResult);
+    QVERIFY2(tunRoot.isMapping(), qPrintable(tunResult));
+    const nq::yaml::Node* tun = tunOf(tunRoot);
+    QVERIFY(tun);
+    QCOMPARE(tun->find(QStringLiteral("stack"))->value, QStringLiteral("gvisor"));
+    QCOMPARE(tun->find(QStringLiteral("mtu"))->value, QStringLiteral("1400"));
+    QVERIFY(tunRoot.find(QStringLiteral("proxies")));
+}
+
+void RuntimeConfigTest::doesNotWarnOnCatchAllRouteAddressAndHonorsIpv6Dns()
+{
+    const QString yaml = QStringLiteral(
+        "tun:\n"
+        "  route-address:\n"
+        "    - 0.0.0.0/0\n"
+        "    - '::/0'\n");
+
+    cq::AppSettings ipv6Tun = tunSettings();
+    ipv6Tun.ipv6 = true;
+    QStringList warnings;
+    const QString result = RuntimeConfig::build(yaml, ipv6Tun, nullptr, &warnings);
+    QVERIFY(!result.isEmpty());
+    QVERIFY2(!warnings.join(QLatin1Char('\n')).contains(QStringLiteral("无法接管")),
+             qPrintable(warnings.join(QLatin1Char('\n'))));
+
+    const nq::yaml::Node root = parseRuntime(result);
+    QVERIFY(root.isMapping());
+    const nq::yaml::Node* dns = root.find(QStringLiteral("dns"));
+    QVERIFY(dns);
+    QVERIFY(dns->find(QStringLiteral("ipv6")));
+    QCOMPARE(dns->find(QStringLiteral("ipv6"))->value, QStringLiteral("true"));
+
+    const QString ipv4Result = RuntimeConfig::build(yaml, tunSettings());
+    const nq::yaml::Node ipv4Root = parseRuntime(ipv4Result);
+    QVERIFY(ipv4Root.isMapping());
+    QCOMPARE(ipv4Root.find(QStringLiteral("dns"))->find(QStringLiteral("ipv6"))->value,
+             QStringLiteral("false"));
 }
 
 QTEST_GUILESS_MAIN(RuntimeConfigTest)

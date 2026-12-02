@@ -98,4 +98,5 @@ private:
     QHash<QString, SiteLatencyTile*> m_siteTiles;
     qint64 m_lastSampleSecond = -1;
     bool m_initialScrollReset = false;
+    bool m_activityDirty = false;
 };

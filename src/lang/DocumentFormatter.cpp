@@ -167,7 +167,9 @@ bool analyzeYaml(const QByteArray& data, const QStringList& sourceLines, YamlAna
             if (!frames.isEmpty() && frames.last().mapping)
                 frames.last().expectKey = !frames.last().expectKey;
             if (event.type == YAML_SCALAR_EVENT) {
-                const int endLine = static_cast<int>(event.end_mark.line);
+                int endLine = static_cast<int>(event.end_mark.line);
+                if (event.end_mark.column == 0 && endLine > line)
+                    --endLine;
                 for (int protect = line + 1;
                      protect <= endLine && protect < analysis->protectedLine.size();
                      ++protect) {

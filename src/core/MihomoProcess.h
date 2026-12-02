@@ -2,11 +2,15 @@
 
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QMutex>
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QProcess>
 #include <QString>
 #include <QTimer>
+
+#include <atomic>
+#include <memory>
 
 class QNetworkReply;
 
@@ -74,8 +78,14 @@ private:
     QNetworkAccessManager m_serviceNetwork;
     QNetworkReply* m_serviceProbe = nullptr;
     void* m_serviceProcessHandle = nullptr;
+    struct PollGuard {
+        QMutex mutex;
+        MihomoProcess* owner = nullptr;
+        std::atomic<quint64> generation{0};
+    };
+
     QElapsedTimer m_serviceWarningTimer;
     QElapsedTimer m_serviceVerificationLogTimer;
     bool m_servicePollInFlight = false;
-    quint64 m_servicePollGeneration = 0;
+    std::shared_ptr<PollGuard> m_pollGuard;
 };

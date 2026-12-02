@@ -421,7 +421,7 @@ protected:
         static const QRegularExpression keyPattern(
             QStringLiteral("^(\\s*(?:-\\s+)?)([A-Za-z0-9_.-]+)(\\s*:)"));
         static const QRegularExpression stringPattern(
-            QStringLiteral("\"(?:[^\"\\\\]|\\\\.)*\"|'(?:[^'\\\\]|\\\\.)*'"));
+            QStringLiteral("\"(?:[^\"\\\\]|\\\\.)*\"|'(?:''|[^'])*'"));
         static const QRegularExpression numberPattern(
             QStringLiteral("\\b-?\\d+(?:\\.\\d+)?\\b"));
         static const QRegularExpression keywordPattern(
@@ -431,22 +431,32 @@ protected:
             QStringLiteral("^\\s*-\\s|[\\[\\]{},]"));
 
         const int comment = commentStart(text);
+        const QString active = comment >= 0 ? text.left(comment) : text;
+
+        const auto key = keyPattern.match(active);
+        if (key.hasMatch())
+            setFormat(key.capturedStart(2), key.capturedLength(2), m_key);
+
+        QString masked = active;
+        auto stringIt = stringPattern.globalMatch(active);
+        while (stringIt.hasNext()) {
+            const auto match = stringIt.next();
+            const qsizetype start = match.capturedStart();
+            const qsizetype length = match.capturedLength();
+            setFormat(start, length, m_string);
+            for (qsizetype i = start; i < start + length; ++i)
+                masked[i] = QLatin1Char(' ');
+        }
+
         const auto addMatches = [&](const QRegularExpression& pattern,
                                     const QTextCharFormat& format) {
-            auto it = pattern.globalMatch(text);
+            auto it = pattern.globalMatch(masked);
             while (it.hasNext()) {
                 const auto match = it.next();
-                if (comment >= 0 && match.capturedStart() >= comment)
-                    continue;
                 setFormat(match.capturedStart(), match.capturedLength(), format);
             }
         };
 
-        const auto key = keyPattern.match(text);
-        if (key.hasMatch() && (comment < 0 || key.capturedStart(2) < comment))
-            setFormat(key.capturedStart(2), key.capturedLength(2), m_key);
-
-        addMatches(stringPattern, m_string);
         addMatches(numberPattern, m_number);
         addMatches(keywordPattern, m_keyword);
         addMatches(punctuationPattern, m_punctuation);
@@ -461,16 +471,23 @@ private:
         bool doubleQuote = false;
         for (int i = 0; i < text.size(); ++i) {
             const QChar ch = text.at(i);
-            if (ch == QLatin1Char('\\') && i + 1 < text.size()) {
+            if (doubleQuote && ch == QLatin1Char('\\') && i + 1 < text.size()) {
                 ++i;
                 continue;
             }
-            if (ch == QLatin1Char('\'') && !doubleQuote)
+            if (single && ch == QLatin1Char('\'') && i + 1 < text.size() &&
+                text.at(i + 1) == QLatin1Char('\'')) {
+                ++i;
+                continue;
+            }
+            if (ch == QLatin1Char('\'') && !doubleQuote) {
                 single = !single;
-            else if (ch == QLatin1Char('"') && !single)
+            } else if (ch == QLatin1Char('"') && !single) {
                 doubleQuote = !doubleQuote;
-            else if (ch == QLatin1Char('#') && !single && !doubleQuote)
+            } else if (ch == QLatin1Char('#') && !single && !doubleQuote &&
+                       (i == 0 || text.at(i - 1).isSpace())) {
                 return i;
+            }
         }
         return -1;
     }
@@ -545,6 +562,7 @@ QVector<Diagnostic> YamlLanguageProvider::diagnose(const QString& text,
     struct Frame {
         QSet<QString> keys;
         QString pendingKey;
+        bool expectKey = true;
     };
     QVector<Frame> frames;
     QVector<bool> containers;  // true = mapping, false = sequence
@@ -592,9 +610,16 @@ QVector<Diagnostic> YamlLanguageProvider::diagnose(const QString& text,
             break;
         case YAML_MAPPING_START_EVENT: {
             QString ownerKey;
-            if (!frames.isEmpty()) {
-                ownerKey = frames.last().pendingKey;
-                frames.last().pendingKey.clear();
+            if (!containers.isEmpty() && containers.last() && !frames.isEmpty()) {
+                Frame& parent = frames.last();
+                if (!parent.expectKey) {
+                    ownerKey = parent.pendingKey;
+                    parent.pendingKey.clear();
+                    parent.expectKey = true;
+                } else {
+                    parent.pendingKey.clear();
+                    parent.expectKey = false;
+                }
             }
             const QString anchor = event.data.mapping_start.anchor
                                        ? QString::fromUtf8(
@@ -618,9 +643,16 @@ QVector<Diagnostic> YamlLanguageProvider::diagnose(const QString& text,
             break;
         case YAML_SEQUENCE_START_EVENT: {
             QString ownerKey;
-            if (!frames.isEmpty()) {
-                ownerKey = frames.last().pendingKey;
-                frames.last().pendingKey.clear();
+            if (!containers.isEmpty() && containers.last() && !frames.isEmpty()) {
+                Frame& parent = frames.last();
+                if (!parent.expectKey) {
+                    ownerKey = parent.pendingKey;
+                    parent.pendingKey.clear();
+                    parent.expectKey = true;
+                } else {
+                    parent.pendingKey.clear();
+                    parent.expectKey = false;
+                }
             }
             const QString anchor = event.data.sequence_start.anchor
                                        ? QString::fromUtf8(
@@ -652,20 +684,24 @@ QVector<Diagnostic> YamlLanguageProvider::diagnose(const QString& text,
                 anchors.insert(anchor);
             if (!containers.isEmpty() && containers.last() && !frames.isEmpty()) {
                 Frame& frame = frames.last();
-                if (frame.pendingKey.isEmpty()) {
-                    if (frame.keys.contains(value)) {
-                        add(DiagnosticSeverity::Warning,
-                            static_cast<int>(event.start_mark.line),
-                            static_cast<int>(event.start_mark.column),
-                            qMax(1, value.size()),
-                            QStringLiteral("映射键“%1”重复出现").arg(value));
-                    } else {
-                        frame.keys.insert(value);
+                if (frame.expectKey) {
+                    if (value != QStringLiteral("<<")) {
+                        if (frame.keys.contains(value)) {
+                            add(DiagnosticSeverity::Warning,
+                                static_cast<int>(event.start_mark.line),
+                                static_cast<int>(event.start_mark.column),
+                                qMax(1, value.size()),
+                                QStringLiteral("映射键“%1”重复出现").arg(value));
+                        } else {
+                            frame.keys.insert(value);
+                        }
                     }
                     frame.pendingKey = value;
+                    frame.expectKey = false;
                 } else {
                     const QString valueKey = frame.pendingKey;
                     frame.pendingKey.clear();
+                    frame.expectKey = true;
                     if (containers.size() == 2 && containerKeys.size() == 2 &&
                         containers.last() &&
                         containerKeys.last() == QStringLiteral("tun") &&
@@ -706,8 +742,11 @@ QVector<Diagnostic> YamlLanguageProvider::diagnose(const QString& text,
                     static_cast<int>(event.start_mark.column), qMax(1, anchor.size()),
                     QStringLiteral("YAML 别名引用了未定义的锚点 &%1").arg(anchor));
             }
-            if (!containers.isEmpty() && containers.last() && !frames.isEmpty())
-                frames.last().pendingKey.clear();
+            if (!containers.isEmpty() && containers.last() && !frames.isEmpty()) {
+                Frame& frame = frames.last();
+                frame.pendingKey.clear();
+                frame.expectKey = !frame.expectKey;
+            }
             break;
         }
         default:

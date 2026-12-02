@@ -103,6 +103,8 @@ void NetworkProbe::setRunning(bool running)
 
     m_siteTimer.stop();
     m_exitTimer.stop();
+    m_pendingRefresh = false;
+    m_lastProbeAt.invalidate();
     ++m_exitGeneration;
     ++m_siteGeneration;
     cancelExitRequest();
@@ -124,6 +126,12 @@ void NetworkProbe::refreshAll()
 {
     if (!m_running || m_demo)
         return;
+    if (m_backgroundMode) {
+        m_pendingRefresh = true;
+        return;
+    }
+    m_pendingRefresh = false;
+    m_lastProbeAt.restart();
     applyProxy();
     refreshExitInfo();
     refreshSiteLatencies();
@@ -321,7 +329,8 @@ void NetworkProbe::setBackgroundMode(bool background)
     } else {
         m_siteTimer.start();
         m_exitTimer.start();
-        refreshAll();
+        if (m_pendingRefresh || !m_lastProbeAt.isValid() || m_lastProbeAt.elapsed() >= 45000)
+            refreshAll();
     }
 }
 

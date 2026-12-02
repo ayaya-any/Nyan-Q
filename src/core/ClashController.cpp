@@ -1178,6 +1178,20 @@ void ClashController::setWindowVisible(bool visible)
 {
     m_api.setBackgroundMode(!visible);
     m_networkProbe.setBackgroundMode(!visible);
+    if (m_shuttingDown)
+        return;
+    if (visible) {
+        if (m_initialized && !m_memoryTimer.isActive())
+            m_memoryTimer.start();
+        if (m_initialized)
+            updateMemoryUsage();
+        if (m_demo && m_state == cq::CoreState::Running && !m_demoTimer.isActive())
+            m_demoTimer.start();
+    } else {
+        m_memoryTimer.stop();
+        if (m_demo)
+            m_demoTimer.stop();
+    }
 }
 
 void ClashController::setMode(const QString& mode)
@@ -1301,6 +1315,12 @@ bool ClashController::updateSettings(const cq::AppSettings& settings, bool resta
         next.tunEnabled = false;
         elevationRequested = true;
     }
+    if (next.corePath != previous.corePath && !next.corePath.trimmed().isEmpty() &&
+        !QFileInfo::exists(next.corePath)) {
+        emit notification(QStringLiteral("指定的 Mihomo 路径不存在"), true);
+        return false;
+    }
+
     const bool launchChanged = next.autoLaunch != previous.autoLaunch;
     if (launchChanged && !m_demo) {
         QString launchError;
@@ -1319,12 +1339,6 @@ bool ClashController::updateSettings(const cq::AppSettings& settings, bool resta
         next.mixedPort != previous.mixedPort || next.allowLan != previous.allowLan ||
         next.logLevel != previous.logLevel || next.ipv6 != previous.ipv6 ||
         next.tunEnabled != previous.tunEnabled;
-
-    if (next.corePath != previous.corePath && !next.corePath.trimmed().isEmpty() &&
-        !QFileInfo::exists(next.corePath)) {
-        emit notification(QStringLiteral("指定的 Mihomo 路径不存在"), true);
-        return false;
-    }
 
     m_settings = next;
     m_mode = next.mode;
@@ -1841,8 +1855,15 @@ void ClashController::handleComposerFinished(const nq::scripts::ConfigComposer::
             return;
         }
 
+        if (m_configReloadQueued) {
+            m_configReloadQueued = false;
+            log(cq::LogLevel::Debug,
+                QStringLiteral("脚本生成期间配置或脚本已有新变更，正在重新生成最新配置…"));
+            performConfigReload();
+            return;
+        }
+
         m_configReloadInFlight = true;
-        m_configReloadQueued = false;
         log(cq::LogLevel::Info,
             QStringLiteral("脚本配置校验通过，正在热重载（不重启内核）…"));
         m_api.reloadConfig(QDir::toNativeSeparators(result.outputPath), true);

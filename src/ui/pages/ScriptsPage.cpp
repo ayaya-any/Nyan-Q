@@ -396,7 +396,8 @@ void ScriptsPage::deleteScript(const QString& id)
 
 void ScriptsPage::checkUpdate(const QString& id)
 {
-    m_controller->scriptManager()->checkForUpdate(id, true);
+    if (!m_controller->scriptManager()->checkForUpdate(id, true))
+        return;
     setFeedback(QStringLiteral("正在检查脚本更新…"), false);
     updateBusyState();
 }

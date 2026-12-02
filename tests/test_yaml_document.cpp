@@ -20,6 +20,8 @@ private slots:
     void handlesQuotedNumericStrings();
     void keepsUnknownTags();
     void preservesFloatingPointType();
+    void rejectsAliasBombSafely();
+    void expandsMultipleMergeKeysInOrder();
 };
 
 void YamlDocumentTest::parsesMihomoConfigAndPreservesFields()
@@ -238,6 +240,47 @@ void YamlDocumentTest::preservesFloatingPointType()
     QCOMPARE(reparsed.root.find(QStringLiteral("ratio"))->scalarType, ScalarType::Double);
     QCOMPARE(reparsed.root.find(QStringLiteral("factor"))->scalarType, ScalarType::Double);
     QCOMPARE(reparsed.root.find(QStringLiteral("port"))->scalarType, ScalarType::Int);
+}
+
+void YamlDocumentTest::rejectsAliasBombSafely()
+{
+    const QString yaml = QStringLiteral(
+        "a: &a [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\n"
+        "b: &b [*a, *a, *a, *a, *a]\n"
+        "c: &c [*b, *b, *b, *b, *b]\n"
+        "d: &d [*c, *c, *c, *c, *c]\n"
+        "e: &e [*d, *d, *d, *d, *d]\n"
+        "f: &f [*e, *e, *e, *e, *e]\n"
+        "g: &g [*f, *f, *f, *f, *f]\n"
+        "h: [*g, *g, *g, *g, *g]\n");
+    Document document;
+    QVERIFY(!document.parse(yaml.toUtf8()));
+    QVERIFY2(document.error.message.contains(QStringLiteral("节点数")),
+             qPrintable(document.error.message));
+}
+
+void YamlDocumentTest::expandsMultipleMergeKeysInOrder()
+{
+    const QString yaml = QStringLiteral(
+        "base1: &base1\n"
+        "  a: 1\n"
+        "  shared: from1\n"
+        "base2: &base2\n"
+        "  b: 2\n"
+        "  shared: from2\n"
+        "target:\n"
+        "  <<: *base1\n"
+        "  <<: *base2\n"
+        "  c: 3\n");
+    Document document;
+    QVERIFY2(document.parse(yaml.toUtf8()), qPrintable(document.error.toString()));
+    const Node* target = document.root.find(QStringLiteral("target"));
+    QVERIFY(target);
+    QVERIFY(!target->find(QStringLiteral("<<")));
+    QCOMPARE(target->find(QStringLiteral("a"))->value, QStringLiteral("1"));
+    QCOMPARE(target->find(QStringLiteral("b"))->value, QStringLiteral("2"));
+    QCOMPARE(target->find(QStringLiteral("c"))->value, QStringLiteral("3"));
+    QCOMPARE(target->find(QStringLiteral("shared"))->value, QStringLiteral("from1"));
 }
 
 QTEST_GUILESS_MAIN(YamlDocumentTest)

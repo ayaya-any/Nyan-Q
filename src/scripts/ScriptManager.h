@@ -67,7 +67,7 @@ public:
     QVector<ScriptStep> resolveSteps(const QString& profileId) const;
     bool isScriptUsedByProfile(const QString& id, const QString& profileId) const;
 
-    void checkForUpdate(const QString& id, bool manual);
+    bool checkForUpdate(const QString& id, bool manual);
     void checkAll(bool manual);
     void checkUpdatesForProfile(const QString& profileId, bool manual);
     void setActiveProfileId(const QString& profileId);

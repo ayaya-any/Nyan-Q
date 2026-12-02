@@ -499,52 +499,64 @@ void SettingsPage::refreshFromSettings(bool forceAll)
         m_appLogToFile->setChecked(settings.appLogToFile);
 
     m_dataRow->setSubtitle(QDir::toNativeSeparators(AppPaths::dataDir()));
+    if (!forceAll && !m_editedWidgets.isEmpty()) {
+        for (auto it = m_editedWidgets.begin(); it != m_editedWidgets.end();) {
+            if (!isFieldChanged(*it, settings))
+                it = m_editedWidgets.erase(it);
+            else
+                ++it;
+        }
+        m_dirty = !m_editedWidgets.isEmpty();
+    }
     m_syncing = false;
     updateDirtyUi();
+}
+
+bool SettingsPage::isFieldChanged(QWidget* widget, const cq::AppSettings& settings) const
+{
+    static const QStringList levels = {QStringLiteral("info"), QStringLiteral("warning"),
+                                       QStringLiteral("error"), QStringLiteral("debug")};
+    static const QStringList appLevels = {QStringLiteral("error"), QStringLiteral("warning"),
+                                          QStringLiteral("info"), QStringLiteral("debug")};
+
+    if (widget == m_mixedPort)
+        return m_mixedPort->text().trimmed() != QString::number(settings.mixedPort);
+    if (widget == m_controllerPort)
+        return m_controllerPort->text().trimmed() != QString::number(settings.controllerPort);
+    if (widget == m_allowLan)
+        return m_allowLan->isChecked() != settings.allowLan;
+    if (widget == m_ipv6)
+        return m_ipv6->isChecked() != settings.ipv6;
+    if (widget == m_tun)
+        return m_tun->isChecked() != settings.tunEnabled;
+    if (widget == m_autoLaunch)
+        return m_autoLaunch->isChecked() != settings.autoLaunch;
+    if (widget == m_startMinimized)
+        return m_startMinimized->isChecked() != settings.startMinimized;
+    if (widget == m_closeToTray)
+        return m_closeToTray->isChecked() != settings.closeToTray;
+    if (widget == m_autoCheckUpdate)
+        return m_autoCheckUpdate->isChecked() != settings.autoCheckUpdate;
+    if (widget == m_delayUrl)
+        return m_delayUrl->text().trimmed() != settings.delayTestUrl;
+    if (widget == m_corePath)
+        return m_corePath->text().trimmed() != settings.corePath;
+    if (widget == m_logLevel)
+        return levels.value(m_logLevel->currentIndex(), QStringLiteral("info")) !=
+               settings.logLevel;
+    if (widget == m_appLogLevel)
+        return appLevels.value(m_appLogLevel->currentIndex(), QStringLiteral("info")) !=
+               settings.appLogLevel;
+    if (widget == m_appLogToFile)
+        return m_appLogToFile->isChecked() != settings.appLogToFile;
+    return false;
 }
 
 void SettingsPage::markFieldEdited(QWidget* widget)
 {
     if (m_syncing || !m_controller || !widget)
         return;
-    const cq::AppSettings& settings = m_controller->settings();
-    static const QStringList levels = {QStringLiteral("info"), QStringLiteral("warning"),
-                                       QStringLiteral("error"), QStringLiteral("debug")};
-    static const QStringList appLevels = {QStringLiteral("error"), QStringLiteral("warning"),
-                                          QStringLiteral("info"), QStringLiteral("debug")};
-
-    bool changed = false;
-    if (widget == m_mixedPort)
-        changed = m_mixedPort->text().trimmed() != QString::number(settings.mixedPort);
-    else if (widget == m_controllerPort)
-        changed = m_controllerPort->text().trimmed() != QString::number(settings.controllerPort);
-    else if (widget == m_allowLan)
-        changed = m_allowLan->isChecked() != settings.allowLan;
-    else if (widget == m_ipv6)
-        changed = m_ipv6->isChecked() != settings.ipv6;
-    else if (widget == m_tun)
-        changed = m_tun->isChecked() != settings.tunEnabled;
-    else if (widget == m_autoLaunch)
-        changed = m_autoLaunch->isChecked() != settings.autoLaunch;
-    else if (widget == m_startMinimized)
-        changed = m_startMinimized->isChecked() != settings.startMinimized;
-    else if (widget == m_closeToTray)
-        changed = m_closeToTray->isChecked() != settings.closeToTray;
-    else if (widget == m_autoCheckUpdate)
-        changed = m_autoCheckUpdate->isChecked() != settings.autoCheckUpdate;
-    else if (widget == m_delayUrl)
-        changed = m_delayUrl->text().trimmed() != settings.delayTestUrl;
-    else if (widget == m_corePath)
-        changed = m_corePath->text().trimmed() != settings.corePath;
-    else if (widget == m_logLevel)
-        changed = levels.value(m_logLevel->currentIndex(), QStringLiteral("info")) !=
-                  settings.logLevel;
-    else if (widget == m_appLogLevel)
-        changed = appLevels.value(m_appLogLevel->currentIndex(), QStringLiteral("info")) !=
-                  settings.appLogLevel;
-    else if (widget == m_appLogToFile)
-        changed = m_appLogToFile->isChecked() != settings.appLogToFile;
-
+    const bool changed = isFieldChanged(widget, m_controller->settings());
     if (changed)
         m_editedWidgets.insert(widget);
     else

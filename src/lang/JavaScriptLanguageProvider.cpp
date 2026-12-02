@@ -277,6 +277,138 @@ private:
     QTextCharFormat m_function;
 };
 
+bool isRegexPrefixKeyword(QStringView word)
+{
+    return word == u"return" || word == u"case" || word == u"throw" || word == u"in" ||
+           word == u"of" || word == u"typeof" || word == u"void" || word == u"delete" ||
+           word == u"new" || word == u"else" || word == u"do" || word == u"yield" ||
+           word == u"await" || word == u"instanceof";
+}
+
+bool isJsIdentStart(QChar ch)
+{
+    return ch.isLetter() || ch == QLatin1Char('_') || ch == QLatin1Char('$');
+}
+
+bool isJsIdentPart(QChar ch)
+{
+    return ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('$');
+}
+
+QString stripJsCommentsAndLiterals(const QString& text)
+{
+    QString out;
+    out.reserve(text.size());
+    const int len = text.size();
+    bool regexAllowed = true;
+    int i = 0;
+    while (i < len) {
+        const QChar ch = text.at(i);
+        if (ch.isSpace()) {
+            out.append(ch);
+            ++i;
+            continue;
+        }
+        if (ch == QLatin1Char('/') && i + 1 < len && text.at(i + 1) == QLatin1Char('/')) {
+            out.append(QLatin1Char(' '));
+            i += 2;
+            while (i < len && text.at(i) != QLatin1Char('\n'))
+                ++i;
+            continue;
+        }
+        if (ch == QLatin1Char('/') && i + 1 < len && text.at(i + 1) == QLatin1Char('*')) {
+            out.append(QLatin1Char(' '));
+            i += 2;
+            while (i + 1 < len &&
+                   !(text.at(i) == QLatin1Char('*') && text.at(i + 1) == QLatin1Char('/'))) {
+                if (text.at(i) == QLatin1Char('\n'))
+                    out.append(QLatin1Char('\n'));
+                ++i;
+            }
+            i = qMin(len, i + 2);
+            continue;
+        }
+        if (ch == QLatin1Char('\'') || ch == QLatin1Char('"') || ch == QLatin1Char('`')) {
+            const QChar quote = ch;
+            out.append(QLatin1Char(' '));
+            ++i;
+            while (i < len) {
+                const QChar cur = text.at(i);
+                if (cur == QLatin1Char('\\')) {
+                    i += 2;
+                    continue;
+                }
+                if (cur == QLatin1Char('\n'))
+                    out.append(QLatin1Char('\n'));
+                ++i;
+                if (cur == quote)
+                    break;
+            }
+            regexAllowed = false;
+            continue;
+        }
+        if (ch == QLatin1Char('/') && regexAllowed) {
+            out.append(QLatin1Char(' '));
+            ++i;
+            bool inCharClass = false;
+            while (i < len) {
+                const QChar cur = text.at(i);
+                if (cur == QLatin1Char('\\')) {
+                    i += 2;
+                    continue;
+                }
+                if (cur == QLatin1Char('\n'))
+                    break;
+                if (cur == QLatin1Char('['))
+                    inCharClass = true;
+                else if (cur == QLatin1Char(']'))
+                    inCharClass = false;
+                else if (cur == QLatin1Char('/') && !inCharClass) {
+                    ++i;
+                    while (i < len && text.at(i).isLetter())
+                        ++i;
+                    break;
+                }
+                ++i;
+            }
+            regexAllowed = false;
+            continue;
+        }
+        if (isJsIdentStart(ch)) {
+            const int start = i;
+            ++i;
+            while (i < len && isJsIdentPart(text.at(i)))
+                ++i;
+            const QStringView word = QStringView(text).mid(start, i - start);
+            out.append(word);
+            regexAllowed = isRegexPrefixKeyword(word);
+            continue;
+        }
+        if (ch.isDigit()) {
+            const int start = i;
+            ++i;
+            while (i < len && (text.at(i).isLetterOrNumber() || text.at(i) == QLatin1Char('.') ||
+                               text.at(i) == QLatin1Char('_'))) {
+                ++i;
+            }
+            out.append(QStringView(text).mid(start, i - start));
+            regexAllowed = false;
+            continue;
+        }
+        out.append(ch);
+        if ((ch == QLatin1Char('+') || ch == QLatin1Char('-')) && i + 1 < len &&
+            text.at(i + 1) == ch) {
+            out.append(text.at(i + 1));
+            i += 2;
+            regexAllowed = false;
+            continue;
+        }
+        regexAllowed = (ch != QLatin1Char(')') && ch != QLatin1Char(']'));
+        ++i;
+    }
+    return out;
+}
+
 }  // namespace
 
 QVector<Diagnostic> JavaScriptLanguageProvider::diagnose(const QString& text,
@@ -325,18 +457,23 @@ QVector<Diagnostic> JavaScriptLanguageProvider::diagnose(const QString& text,
     JS_FreeContext(context);
     JS_FreeRuntime(runtime);
 
-    static const QRegularExpression mainPattern(
-        QStringLiteral("(?:function\\s+main\\b|(?:const|let|var)\\s+main\\s*=|"
-                       "main\\s*=\\s*(?:async\\s*)?(?:function|\\())"));
-    if (diagnostics.isEmpty() && !mainPattern.match(text).hasMatch()) {
-        Diagnostic diagnostic;
-        diagnostic.severity = DiagnosticSeverity::Warning;
-        diagnostic.line = 0;
-        diagnostic.column = 0;
-        diagnostic.message =
-            QStringLiteral("脚本没有定义 main(config, profileName)，运行时会被拒绝");
-        diagnostic.source = QStringLiteral("JavaScript");
-        diagnostics.append(diagnostic);
+    static const QRegularExpression mainPattern(QStringLiteral(
+        "(?:\\bfunction\\s+main\\b|\\b(?:const|let|var)\\s+main\\s*=|"
+        "\\bglobalThis\\s*\\.\\s*main\\s*=|"
+        "(?:^|[^.\\w$])main\\s*=\\s*(?:(?:async\\s+)?(?:function\\b|[A-Za-z_$][\\w$]*\\s*=>)|"
+        "(?:async\\s*)?\\())"));
+    if (diagnostics.isEmpty()) {
+        const QString codeOnly = stripJsCommentsAndLiterals(text);
+        if (!mainPattern.match(codeOnly).hasMatch()) {
+            Diagnostic diagnostic;
+            diagnostic.severity = DiagnosticSeverity::Warning;
+            diagnostic.line = 0;
+            diagnostic.column = 0;
+            diagnostic.message =
+                QStringLiteral("脚本没有定义 main(config, profileName)，运行时会被拒绝");
+            diagnostic.source = QStringLiteral("JavaScript");
+            diagnostics.append(diagnostic);
+        }
     }
     return diagnostics;
 }

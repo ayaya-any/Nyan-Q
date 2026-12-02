@@ -8,10 +8,10 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaObject>
+#include <QMutexLocker>
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
-#include <QPointer>
 #include <QRegularExpression>
 #include <QRunnable>
 #include <QStringList>
@@ -33,7 +33,9 @@ QString stripAnsi(QString text)
 
 MihomoProcess::MihomoProcess(QObject* parent)
     : QObject(parent)
+    , m_pollGuard(std::make_shared<PollGuard>())
 {
+    m_pollGuard->owner = this;
 #ifdef Q_OS_WIN
     m_jobHandle = CreateJobObjectW(nullptr, nullptr);
     if (m_jobHandle) {
@@ -114,6 +116,11 @@ MihomoProcess::MihomoProcess(QObject* parent)
 
 MihomoProcess::~MihomoProcess()
 {
+    if (m_pollGuard) {
+        QMutexLocker locker(&m_pollGuard->mutex);
+        m_pollGuard->owner = nullptr;
+        m_pollGuard->generation.fetch_add(1, std::memory_order_relaxed);
+    }
     cancelServiceProbe();
     closeServiceProcessHandle();
 #ifdef Q_OS_WIN
@@ -144,7 +151,7 @@ void MihomoProcess::setServiceMode(bool enabled)
         return;
     cancelServiceProbe();
     closeServiceProcessHandle();
-    ++m_servicePollGeneration;
+    m_pollGuard->generation.fetch_add(1, std::memory_order_relaxed);
     m_servicePollInFlight = false;
     m_serviceMode = enabled;
     m_serviceRunning = false;
@@ -185,7 +192,7 @@ void MihomoProcess::start(const QString& configPath, int controllerPort, const Q
     if (m_serviceMode) {
         cancelServiceProbe();
         closeServiceProcessHandle();
-        ++m_servicePollGeneration;
+        m_pollGuard->generation.fetch_add(1, std::memory_order_relaxed);
         m_servicePollInFlight = false;
         m_serviceLogSeq = 0;
         m_servicePid = 0;
@@ -236,7 +243,7 @@ void MihomoProcess::stop()
     if (m_serviceMode) {
         m_serviceTimer.stop();
         cancelServiceProbe();
-        ++m_servicePollGeneration;
+        m_pollGuard->generation.fetch_add(1, std::memory_order_relaxed);
         m_servicePollInFlight = false;
         QString error;
         if (!nq::service::ServiceClient::stop(&error)) {
@@ -300,7 +307,7 @@ bool MihomoProcess::stopAndWait(int timeoutMs)
     if (m_serviceMode) {
         m_serviceTimer.stop();
         cancelServiceProbe();
-        ++m_servicePollGeneration;
+        m_pollGuard->generation.fetch_add(1, std::memory_order_relaxed);
         m_servicePollInFlight = false;
         QString error;
         const bool stopped = nq::service::ServiceClient::stop(&error);
@@ -346,14 +353,13 @@ void MihomoProcess::pollServiceStatus()
         return;
 
     m_servicePollInFlight = true;
-    const quint64 generation = m_servicePollGeneration;
+    const quint64 generation = m_pollGuard->generation.load(std::memory_order_relaxed);
     const quint64 seq = m_serviceLogSeq;
-    QPointer<MihomoProcess> self(this);
 
     class StatusPollTask final : public QRunnable {
     public:
-        StatusPollTask(QPointer<MihomoProcess> owner, quint64 gen, quint64 since)
-            : m_owner(owner)
+        StatusPollTask(std::shared_ptr<PollGuard> guard, quint64 gen, quint64 since)
+            : m_guard(std::move(guard))
             , m_generation(gen)
             , m_since(since)
         {
@@ -362,13 +368,23 @@ void MihomoProcess::pollServiceStatus()
 
         void run() override
         {
+            if (m_guard->generation.load(std::memory_order_relaxed) != m_generation)
+                return;
             QString error;
             const QJsonObject status = nq::service::ServiceClient::status(m_since, &error);
-            if (!m_owner)
+            QMutexLocker locker(&m_guard->mutex);
+            if (!m_guard->owner ||
+                m_guard->generation.load(std::memory_order_relaxed) != m_generation) {
                 return;
+            }
             QMetaObject::invokeMethod(
-                m_owner,
-                [owner = m_owner, gen = m_generation, status, error] {
+                m_guard->owner,
+                [guard = m_guard, gen = m_generation, status, error] {
+                    MihomoProcess* owner = nullptr;
+                    {
+                        QMutexLocker inner(&guard->mutex);
+                        owner = guard->owner;
+                    }
                     if (owner)
                         owner->handleServiceStatusResult(gen, status, error);
                 },
@@ -376,18 +392,18 @@ void MihomoProcess::pollServiceStatus()
         }
 
     private:
-        QPointer<MihomoProcess> m_owner;
+        std::shared_ptr<PollGuard> m_guard;
         quint64 m_generation = 0;
         quint64 m_since = 0;
     };
 
-    QThreadPool::globalInstance()->start(new StatusPollTask(self, generation, seq));
+    QThreadPool::globalInstance()->start(new StatusPollTask(m_pollGuard, generation, seq));
 }
 
 void MihomoProcess::handleServiceStatusResult(quint64 generation, QJsonObject status,
                                               QString error)
 {
-    if (generation != m_servicePollGeneration)
+    if (generation != m_pollGuard->generation.load(std::memory_order_relaxed))
         return;
     m_servicePollInFlight = false;
     if (!m_serviceMode || !m_serviceRunning || m_stopping)

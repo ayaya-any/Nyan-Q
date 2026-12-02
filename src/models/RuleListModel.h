@@ -3,6 +3,7 @@
 #include "core/Types.h"
 
 #include <QAbstractListModel>
+#include <QFont>
 #include <QSortFilterProxyModel>
 #include <QStyledItemDelegate>
 
@@ -24,6 +25,7 @@ public:
 
     void setRules(const QVector<cq::RuleInfo>& rules);
     const QVector<cq::RuleInfo>& rules() const { return m_rules; }
+    const cq::RuleInfo* ruleAt(int row) const;
 
 private:
     QVector<cq::RuleInfo> m_rules;
@@ -55,4 +57,8 @@ public:
                const QModelIndex& index) const override;
     QSize sizeHint(const QStyleOptionViewItem& option,
                    const QModelIndex& index) const override;
+
+private:
+    QFont m_badgeFont;
+    QFont m_payloadFont;
 };

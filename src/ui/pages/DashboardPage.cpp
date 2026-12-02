@@ -611,7 +611,10 @@ void DashboardPage::wire()
             });
     connect(m_controller, &ClashController::connectionsChanged, this, [this] {
         updateStats();
-        updateActivity();
+        if (isVisible())
+            updateActivity();
+        else
+            m_activityDirty = true;
     });
     connect(m_controller, &ClashController::settingsChanged, this, &DashboardPage::updateSettings);
     connect(m_controller, &ClashController::activeProfileChanged, this,
@@ -640,6 +643,8 @@ void DashboardPage::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
     updateLocalIp();
+    if (m_activityDirty)
+        updateActivity();
     if (m_initialScrollReset)
         return;
     m_initialScrollReset = true;
@@ -838,6 +843,7 @@ void DashboardPage::updateStats()
 
 void DashboardPage::updateActivity()
 {
+    m_activityDirty = false;
     const auto& connections = m_controller->connections();
     m_connectionModel->setConnections(connections);
     const int count = static_cast<int>(connections.size());

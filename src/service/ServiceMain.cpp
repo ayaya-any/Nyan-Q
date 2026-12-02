@@ -8,6 +8,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QMetaObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QStringList>
 #include <QThread>
 
@@ -22,6 +24,7 @@ namespace {
 
 constexpr wchar_t kServiceName[] = L"NyanQHelperService";
 SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
+QMutex g_loopMutex;
 QEventLoop* g_loop = nullptr;
 
 QString serviceTokenPath()
@@ -39,14 +42,16 @@ bool copyFile(const QString& source, const QString& target, QString* error)
     QDir().mkpath(QFileInfo(target).absolutePath());
     if (QFileInfo(source).absoluteFilePath() == QFileInfo(target).absoluteFilePath())
         return true;
-    if (QFile::exists(target))
-        QFile::remove(target);
-    if (!QFile::copy(source, target)) {
-        if (error)
-            *error = QStringLiteral("无法复制 %1 到 %2").arg(source, target);
-        return false;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (QFile::exists(target))
+            QFile::remove(target);
+        if (QFile::copy(source, target))
+            return true;
+        Sleep(100);
     }
-    return true;
+    if (error)
+        *error = QStringLiteral("无法复制 %1 到 %2").arg(source, target);
+    return false;
 }
 
 bool setTokenAcl(const QString& path, const QString& ownerSid, QString* error)
@@ -185,16 +190,25 @@ bool installService(const QStringList& args, QString* error)
             *error = QStringLiteral("无法打开服务管理器（错误 %1）").arg(GetLastError());
         return false;
     }
-    SC_HANDLE service = CreateServiceW(
-        scm, kServiceName, L"Nyan-Q Helper", SERVICE_ALL_ACCESS,
-        SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
-        reinterpret_cast<LPCWSTR>(binary.utf16()), nullptr, nullptr, nullptr, nullptr,
-        nullptr);
+    SC_HANDLE service = nullptr;
+    DWORD lastCode = 0;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        service = CreateServiceW(
+            scm, kServiceName, L"Nyan-Q Helper", SERVICE_ALL_ACCESS,
+            SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
+            reinterpret_cast<LPCWSTR>(binary.utf16()), nullptr, nullptr, nullptr, nullptr,
+            nullptr);
+        if (service)
+            break;
+        lastCode = GetLastError();
+        if (lastCode != ERROR_SERVICE_MARKED_FOR_DELETE)
+            break;
+        Sleep(100);
+    }
     if (!service) {
-        const DWORD code = GetLastError();
         CloseServiceHandle(scm);
         if (error)
-            *error = QStringLiteral("无法创建 Helper 服务（错误 %1）").arg(code);
+            *error = QStringLiteral("无法创建 Helper 服务（错误 %1）").arg(lastCode);
         return false;
     }
     SERVICE_DESCRIPTIONW description = {};
@@ -225,7 +239,7 @@ bool uninstallService(QString* error)
     return true;
 }
 
-void setStatus(DWORD state, DWORD exitCode = 0)
+void setStatus(DWORD state, DWORD exitCode = 0, DWORD waitHint = 0)
 {
     if (!g_statusHandle)
         return;
@@ -235,15 +249,20 @@ void setStatus(DWORD state, DWORD exitCode = 0)
     status.dwControlsAccepted =
         state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
     status.dwWin32ExitCode = exitCode;
+    status.dwWaitHint = waitHint;
     SetServiceStatus(g_statusHandle, &status);
 }
 
 DWORD WINAPI controlHandler(DWORD control, DWORD, LPVOID, LPVOID)
 {
     if (control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN) {
-        if (g_loop)
-            QMetaObject::invokeMethod(g_loop, [loop = g_loop] { loop->quit(); },
+        setStatus(SERVICE_STOP_PENDING, NO_ERROR, 10000);
+        QMutexLocker locker(&g_loopMutex);
+        if (g_loop) {
+            QEventLoop* loop = g_loop;
+            QMetaObject::invokeMethod(loop, [loop] { loop->quit(); },
                                       Qt::QueuedConnection);
+        }
         return NO_ERROR;
     }
     if (control == SERVICE_CONTROL_INTERROGATE)
@@ -256,7 +275,7 @@ void WINAPI serviceMain(DWORD, LPWSTR*)
     g_statusHandle = RegisterServiceCtrlHandlerExW(kServiceName, controlHandler, nullptr);
     if (!g_statusHandle)
         return;
-    setStatus(SERVICE_START_PENDING);
+    setStatus(SERVICE_START_PENDING, NO_ERROR, 5000);
 
     QFile tokenFile(serviceTokenPath());
     if (!tokenFile.open(QIODevice::ReadOnly)) {
@@ -274,10 +293,17 @@ void WINAPI serviceMain(DWORD, LPWSTR*)
     }
 
     QEventLoop loop;
-    g_loop = &loop;
+    {
+        QMutexLocker locker(&g_loopMutex);
+        g_loop = &loop;
+    }
     setStatus(SERVICE_RUNNING);
     loop.exec();
-    g_loop = nullptr;
+    {
+        QMutexLocker locker(&g_loopMutex);
+        g_loop = nullptr;
+    }
+    setStatus(SERVICE_STOP_PENDING, NO_ERROR, 10000);
     server.stop();
     runtime.stop();
     setStatus(SERVICE_STOPPED);

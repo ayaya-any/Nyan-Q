@@ -24,6 +24,7 @@ private slots:
     void rejectsInvalidConfig();
     void reportsMissingCore();
     void validatesAsynchronously();
+    void cancelReportsCanceledInsteadOfCrash();
 };
 
 void MihomoConfigValidatorTest::acceptsValidConfig()
@@ -103,6 +104,32 @@ void MihomoConfigValidatorTest::validatesAsynchronously()
     QVERIFY(spy.wait(25000));
     QVERIFY(spy.first().at(0).toBool());
     QVERIFY(!validator.isBusy());
+}
+
+void MihomoConfigValidatorTest::cancelReportsCanceledInsteadOfCrash()
+{
+    if (corePath().isEmpty())
+        QSKIP("Mihomo core not available");
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString configPath = dir.filePath(QStringLiteral("cancel.yaml"));
+    QFile file(configPath);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    file.write("proxies: []\nproxy-groups: []\nrules: []\n");
+    file.close();
+
+    MihomoConfigValidator validator;
+    QSignalSpy spy(&validator, &MihomoConfigValidator::finished);
+    validator.validate(corePath(), configPath, dir.path(), 20000);
+    validator.cancel();
+    QCOMPARE(spy.count(), 1);
+    QVERIFY(!spy.first().at(0).toBool());
+    const QString message = spy.first().at(1).toString();
+    QVERIFY2(message.contains(QStringLiteral("取消")), qPrintable(message));
+    QVERIFY2(!message.contains(QStringLiteral("崩溃")), qPrintable(message));
+    QVERIFY(!validator.isBusy());
+    QTest::qWait(100);
+    QCOMPARE(spy.count(), 1);
 }
 
 QTEST_GUILESS_MAIN(MihomoConfigValidatorTest)

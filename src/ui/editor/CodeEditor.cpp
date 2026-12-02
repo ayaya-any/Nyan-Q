@@ -22,6 +22,18 @@
 #include <algorithm>
 #include <utility>
 
+namespace {
+int leadingIndentLength(const QString& text)
+{
+    int count = 0;
+    while (count < text.size() &&
+           (text.at(count) == QLatin1Char(' ') || text.at(count) == QLatin1Char('\t'))) {
+        ++count;
+    }
+    return count;
+}
+}  // namespace
+
 class LineNumberArea final : public QWidget {
 public:
     explicit LineNumberArea(CodeEditor* editor)
@@ -691,8 +703,8 @@ void CodeEditor::insertLine(bool below)
     QTextBlock block = textCursor().block();
     if (!block.isValid())
         return;
-    const QString indent =
-        block.text().left(block.text().size() - block.text().trimmed().size());
+    const QString text = block.text();
+    const QString indent = text.left(leadingIndentLength(text));
     QTextCursor cursor(block);
     if (below) {
         cursor.movePosition(QTextCursor::EndOfBlock);
@@ -726,12 +738,12 @@ void CodeEditor::toggleComment()
     bool anyContent = false;
     for (QTextBlock block = first; block.isValid(); block = block.next()) {
         const QString text = block.text();
-        if (text.trimmed().isEmpty())
-            continue;
-        anyContent = true;
-        const int indent = text.size() - text.trimmed().size();
-        if (!text.mid(indent).startsWith(marker))
-            allCommented = false;
+        if (!text.trimmed().isEmpty()) {
+            anyContent = true;
+            const int indent = leadingIndentLength(text);
+            if (!text.mid(indent).startsWith(marker))
+                allCommented = false;
+        }
         if (block == last)
             break;
     }
@@ -742,16 +754,18 @@ void CodeEditor::toggleComment()
     edit.beginEditBlock();
     for (QTextBlock block = first; block.isValid(); block = block.next()) {
         const QString text = block.text();
-        const int indent = text.size() - text.trimmed().size();
-        QTextCursor lineCursor(block);
-        lineCursor.setPosition(block.position() + indent);
-        if (allCommented) {
-            lineCursor.movePosition(QTextCursor::Right, QTextCursor::KeepAnchor, markerLength);
-            lineCursor.removeSelectedText();
-            if (lineCursor.block().text().mid(indent).startsWith(QLatin1Char(' ')))
-                lineCursor.deleteChar();
-        } else {
-            lineCursor.insertText(prefix);
+        if (!text.trimmed().isEmpty()) {
+            const int indent = leadingIndentLength(text);
+            QTextCursor lineCursor(block);
+            lineCursor.setPosition(block.position() + indent);
+            if (allCommented) {
+                lineCursor.movePosition(QTextCursor::Right, QTextCursor::KeepAnchor, markerLength);
+                lineCursor.removeSelectedText();
+                if (lineCursor.block().text().mid(indent).startsWith(QLatin1Char(' ')))
+                    lineCursor.deleteChar();
+            } else {
+                lineCursor.insertText(prefix);
+            }
         }
         if (block == last)
             break;
@@ -807,7 +821,7 @@ void CodeEditor::autoIndentNewline()
     if (cursor.hasSelection())
         cursor.removeSelectedText();
     const QString line = cursor.block().text();
-    QString indent = line.left(line.size() - line.trimmed().size());
+    QString indent = line.left(leadingIndentLength(line));
     const QString trimmed = line.trimmed();
     if (trimmed.endsWith(QLatin1Char(':')) || trimmed.endsWith(QLatin1Char('{')) ||
         trimmed.endsWith(QLatin1Char('(')) || trimmed.endsWith(QLatin1Char('['))) {

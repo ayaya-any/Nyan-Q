@@ -161,11 +161,25 @@ void removeKeys(QStringList& lines, const QStringList& keys)
     output.reserve(lines.size());
     bool skipping = false;
 
-    for (const QString& line : lines) {
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString& line = lines.at(i);
         if (skipping) {
             if (line.isEmpty() || line.startsWith(QLatin1Char(' ')) ||
                 line.startsWith(QLatin1Char('\t'))) {
                 continue;
+            }
+            if (line.startsWith(QLatin1Char('#'))) {
+                bool followedByIndented = false;
+                for (int j = i + 1; j < lines.size(); ++j) {
+                    const QString& next = lines.at(j);
+                    if (next.isEmpty() || next.startsWith(QLatin1Char('#')))
+                        continue;
+                    followedByIndented = next.startsWith(QLatin1Char(' ')) ||
+                                         next.startsWith(QLatin1Char('\t'));
+                    break;
+                }
+                if (followedByIndented)
+                    continue;
             }
             skipping = false;
         }
@@ -184,12 +198,13 @@ void removeKeys(QStringList& lines, const QStringList& keys)
     lines = output;
 }
 
-QStringList dnsBlock()
+QStringList dnsBlock(bool ipv6Enabled)
 {
     return {
         QStringLiteral("dns:"),
         QStringLiteral("  enable: true"),
-        QStringLiteral("  ipv6: false"),
+        QStringLiteral("  ipv6: %1").arg(ipv6Enabled ? QStringLiteral("true")
+                                                     : QStringLiteral("false")),
         QStringLiteral("  listen: 127.0.0.1:1053"),
         QStringLiteral("  enhanced-mode: fake-ip"),
         QStringLiteral("  fake-ip-range: 198.18.0.1/16"),
@@ -301,7 +316,7 @@ QStringList collectPrefixes(const nq::yaml::Node& tun, const QStringList& keys,
         warnings->append(QStringLiteral("已将旧写法的 inet4/inet6 路由键合并到 tun.%1")
                              .arg(canonicalKey));
     }
-    if (sawAll) {
+    if (sawAll && canonicalKey == QStringLiteral("route-exclude-address")) {
         warnings->append(QStringLiteral("tun.%1 包含 0.0.0.0/0 或 ::/0，TUN 将无法接管流量")
                              .arg(canonicalKey));
     }
@@ -630,7 +645,7 @@ QString build(const QString& source, const cq::AppSettings& settings,
 
     if (settings.tunEnabled) {
         if (injectDns)
-            generated.append(dnsBlock());
+            generated.append(dnsBlock(settings.ipv6));
         QStringList tunLines = tunText.split(QLatin1Char('\n'));
         while (!tunLines.isEmpty() && tunLines.last().isEmpty())
             tunLines.removeLast();

@@ -807,29 +807,29 @@ void ScriptManager::checkUpdatesForProfile(const QString& profileId, bool manual
     }
 }
 
-void ScriptManager::checkForUpdate(const QString& id, bool manual)
+bool ScriptManager::checkForUpdate(const QString& id, bool manual)
 {
     if (!m_initialized || m_shuttingDown)
-        return;
+        return false;
     ScriptMeta* script = m_repository.find(id);
     if (!script) {
         if (manual)
             emit operationFailed(QStringLiteral("找不到脚本"));
-        return;
+        return false;
     }
     if (!script->remote() || script->url.isEmpty()) {
         if (manual)
             emit operationFailed(QStringLiteral("本地脚本无法从网络更新"));
-        return;
+        return false;
     }
     if (!manual) {
         if (!m_repository.settings().autoUpdateEnabled || !script->autoUpdate)
-            return;
+            return false;
     }
     if (m_updateInFlight.contains(id)) {
         if (manual)
             emit operationFailed(QStringLiteral("脚本「%1」正在更新").arg(script->name));
-        return;
+        return false;
     }
 
     QString urlError;
@@ -838,7 +838,7 @@ void ScriptManager::checkForUpdate(const QString& id, bool manual)
         markError(id, urlError);
         if (manual)
             emit operationFailed(urlError);
-        return;
+        return false;
     }
 
     DownloadContext context;
@@ -863,6 +863,7 @@ void ScriptManager::checkForUpdate(const QString& id, bool manual)
     request.timeoutMs = 30000;
     request.maxBytes = kMaxScriptBytes + 1;
     m_downloader.download(request);
+    return true;
 }
 
 void ScriptManager::finishUpdate(const ScriptUpdateResult& update)

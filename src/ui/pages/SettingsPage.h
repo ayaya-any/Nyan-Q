@@ -3,6 +3,10 @@
 #include <QSet>
 #include <QWidget>
 
+namespace cq {
+struct AppSettings;
+}
+
 class ClashController;
 class M3Button;
 class M3IconButton;
@@ -32,6 +36,7 @@ private:
     void buildUi();
     void wire();
     void refreshFromSettings(bool forceAll = true);
+    bool isFieldChanged(QWidget* widget, const cq::AppSettings& settings) const;
     void markFieldEdited(QWidget* widget);
     void updateDirtyUi();
     void updateCoreInfo();

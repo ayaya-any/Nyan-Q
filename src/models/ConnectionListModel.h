@@ -3,6 +3,7 @@
 #include "core/Types.h"
 
 #include <QAbstractListModel>
+#include <QFont>
 #include <QListView>
 #include <QSortFilterProxyModel>
 #include <QStyledItemDelegate>
@@ -34,6 +35,7 @@ public:
 
     void setConnections(const QVector<cq::ConnectionInfo>& connections);
     const QVector<cq::ConnectionInfo>& connections() const { return m_connections; }
+    const cq::ConnectionInfo* connectionAt(int row) const;
 
 private:
     QVector<cq::ConnectionInfo> m_connections;
@@ -68,6 +70,12 @@ public:
 
 private:
     bool m_compact = false;
+    QFont m_valueFont;
+    QFont m_hostFont;
+    QFont m_typeFont;
+    QFont m_routeFont;
+    QFont m_arrowIconFont;
+    QFont m_closeIconFont;
 };
 
 class ConnectionListView final : public QListView {

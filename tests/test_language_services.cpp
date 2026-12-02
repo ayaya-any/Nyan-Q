@@ -43,6 +43,9 @@ private slots:
     void yamlFormatterRejectsInvalidSyntax();
     void javascriptFormatsIndentation();
     void javascriptFormatterPreservesTemplatesAndComments();
+    void yamlDiagnoseAllowsMultipleMergeKeys();
+    void yamlFormatterIndentsKeyFollowingBlockScalar();
+    void javascriptMainDetectionIgnoresCommentsAndAllowsBareArrow();
 };
 
 void LanguageServicesTest::registryResolvesByExtensionAndId()
@@ -423,6 +426,70 @@ void LanguageServicesTest::javascriptFormatterPreservesTemplatesAndComments()
     FormatResult result = javascript->format(input, QStringLiteral("a.js"));
     QVERIFY2(result.ok, qPrintable(result.error));
     QCOMPARE(result.text, expected);
+}
+
+void LanguageServicesTest::yamlDiagnoseAllowsMultipleMergeKeys()
+{
+    LanguageProvider* yaml = LanguageRegistry::instance().providerById(QStringLiteral("yaml"));
+    QVERIFY(yaml);
+    const QString input = QStringLiteral(
+        "base1: &b1\n"
+        "  a: 1\n"
+        "base2: &b2\n"
+        "  b: 2\n"
+        "target:\n"
+        "  <<: *b1\n"
+        "  <<: *b2\n"
+        "  c: 3\n");
+    QVERIFY(yaml->diagnose(input, QStringLiteral("a.yaml")).isEmpty());
+}
+
+void LanguageServicesTest::yamlFormatterIndentsKeyFollowingBlockScalar()
+{
+    LanguageProvider* yaml = LanguageRegistry::instance().providerById(QStringLiteral("yaml"));
+    QVERIFY(yaml);
+    const QString input = QStringLiteral(
+        "outer:\n"
+        "    desc: |\n"
+        "        hello\n"
+        "    next: value\n");
+    const QString expected = QStringLiteral(
+        "outer:\n"
+        "  desc: |\n"
+        "      hello\n"
+        "  next: value\n");
+    FormatResult result = yaml->format(input, QStringLiteral("a.yaml"));
+    QVERIFY2(result.ok, qPrintable(result.error));
+    QCOMPARE(result.text, expected);
+}
+
+void LanguageServicesTest::javascriptMainDetectionIgnoresCommentsAndAllowsBareArrow()
+{
+    LanguageProvider* javascript =
+        LanguageRegistry::instance().providerById(QStringLiteral("javascript"));
+    QVERIFY(javascript);
+
+    const QVector<Diagnostic> lineComment = javascript->diagnose(
+        QStringLiteral("// function main(config) { return config; }\nconst x = 1;\n"),
+        QStringLiteral("a.js"));
+    QCOMPARE(lineComment.size(), 1);
+    QCOMPARE(lineComment.first().severity, DiagnosticSeverity::Warning);
+
+    const QVector<Diagnostic> blockCommentAndString = javascript->diagnose(
+        QStringLiteral("/* main = cfg => cfg */\nconst s = \"function main() {}\";\n"),
+        QStringLiteral("a.js"));
+    QCOMPARE(blockCommentAndString.size(), 1);
+    QCOMPARE(blockCommentAndString.first().severity, DiagnosticSeverity::Warning);
+
+    QVERIFY(javascript->diagnose(QStringLiteral("main = cfg => cfg;\n"), QStringLiteral("a.js"))
+                .isEmpty());
+    QVERIFY(javascript
+                ->diagnose(QStringLiteral("main = async cfg => cfg;\n"), QStringLiteral("a.js"))
+                .isEmpty());
+    QVERIFY(javascript
+                ->diagnose(QStringLiteral("const re = /\"/;\nfunction main(c) { return c; }\n"),
+                           QStringLiteral("a.js"))
+                .isEmpty());
 }
 
 QTEST_GUILESS_MAIN(LanguageServicesTest)

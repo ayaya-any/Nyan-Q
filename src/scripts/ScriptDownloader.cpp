@@ -141,11 +141,14 @@ void ScriptDownloader::download(const ScriptDownloadRequest& request)
 
     QNetworkReply* reply = pending->reply;
     connect(reply, &QNetworkReply::readyRead, this, [this, reply, pending] {
-        if (!m_pending.contains(reply) || !reply->isOpen())
+        if (!m_pending.contains(reply) || !reply->isOpen() || pending->tooLarge)
             return;
-        pending->data += reply->readAll();
+        const qint64 remaining = pending->request.maxBytes + 1 - pending->data.size();
+        if (remaining > 0)
+            pending->data += reply->read(remaining);
         if (pending->data.size() > pending->request.maxBytes) {
             pending->tooLarge = true;
+            pending->data.clear();
             reply->abort();
         }
     });
@@ -164,8 +167,15 @@ void ScriptDownloader::finish(Pending* pending)
     if (!m_pending.contains(reply))
         return;
 
-    if (reply->isOpen())
-        pending->data += reply->readAll();
+    if (!pending->tooLarge && reply->isOpen()) {
+        const qint64 remaining = pending->request.maxBytes + 1 - pending->data.size();
+        if (remaining > 0)
+            pending->data += reply->read(remaining);
+        if (pending->data.size() > pending->request.maxBytes) {
+            pending->tooLarge = true;
+            pending->data.clear();
+        }
+    }
     if (pending->timer)
         pending->timer->stop();
     ScriptDownloadResult result;

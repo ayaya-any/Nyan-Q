@@ -2,6 +2,7 @@
 
 #include "core/Types.h"
 
+#include <QElapsedTimer>
 #include <QNetworkAccessManager>
 #include <QNetworkProxy>
 #include <QObject>
@@ -68,4 +69,6 @@ private:
     bool m_running = false;
     bool m_demo = false;
     bool m_backgroundMode = false;
+    bool m_pendingRefresh = false;
+    QElapsedTimer m_lastProbeAt;
 };

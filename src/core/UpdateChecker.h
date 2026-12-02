@@ -5,10 +5,12 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QHash>
+#include <QMutex>
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QUrl>
 
+#include <atomic>
 #include <memory>
 
 class QNetworkReply;
@@ -138,8 +140,14 @@ private:
     bool m_downloadWriteFailed = false;
     QString m_downloadWriteError;
     QNetworkReply* m_checksumsReply = nullptr;
+    struct VerifyGuard {
+        QMutex mutex;
+        UpdateChecker* owner = nullptr;
+        std::atomic<quint64> generation{0};
+    };
+
     QNetworkReply* m_assetReply = nullptr;
     QFile m_partFile;
     std::unique_ptr<QCryptographicHash> m_hasher;
-    quint64 m_verifyGeneration = 0;
+    std::shared_ptr<VerifyGuard> m_verifyGuard;
 };

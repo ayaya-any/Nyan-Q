@@ -4,10 +4,29 @@
 #include "app/Theme.h"
 #include "core/Formatters.h"
 
+#include <QAbstractProxyModel>
 #include <QFontMetricsF>
 #include <QPainter>
 #include <QPainterPath>
 #include <QStyle>
+
+namespace {
+
+const cq::RuleInfo* resolveRule(const QModelIndex& index)
+{
+    if (!index.isValid())
+        return nullptr;
+    if (const auto* model = qobject_cast<const RuleListModel*>(index.model()))
+        return model->ruleAt(index.row());
+    if (const auto* proxy = qobject_cast<const QAbstractProxyModel*>(index.model())) {
+        const QModelIndex sourceIndex = proxy->mapToSource(index);
+        if (const auto* source = qobject_cast<const RuleListModel*>(proxy->sourceModel()))
+            return source->ruleAt(sourceIndex.row());
+    }
+    return nullptr;
+}
+
+}  // namespace
 
 RuleListModel::RuleListModel(QObject* parent)
     : QAbstractListModel(parent)
@@ -17,6 +36,13 @@ RuleListModel::RuleListModel(QObject* parent)
 int RuleListModel::rowCount(const QModelIndex& parent) const
 {
     return parent.isValid() ? 0 : m_rules.size();
+}
+
+const cq::RuleInfo* RuleListModel::ruleAt(int row) const
+{
+    if (row < 0 || row >= m_rules.size())
+        return nullptr;
+    return &m_rules.at(row);
 }
 
 QVariant RuleListModel::data(const QModelIndex& index, int role) const
@@ -86,6 +112,14 @@ bool RuleFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex& so
 {
     if (m_filter.isEmpty())
         return true;
+    if (const auto* model = qobject_cast<const RuleListModel*>(sourceModel())) {
+        const cq::RuleInfo* rule = model->ruleAt(sourceRow);
+        if (!rule)
+            return false;
+        return rule->type.contains(m_filter, Qt::CaseInsensitive) ||
+               rule->payload.contains(m_filter, Qt::CaseInsensitive) ||
+               rule->proxy.contains(m_filter, Qt::CaseInsensitive);
+    }
     const QModelIndex index = sourceModel()->index(sourceRow, 0, sourceParent);
     return index.data(RuleListModel::TypeRole).toString().contains(m_filter, Qt::CaseInsensitive) ||
            index.data(RuleListModel::PayloadRole)
@@ -96,6 +130,8 @@ bool RuleFilterProxyModel::filterAcceptsRow(int sourceRow, const QModelIndex& so
 
 RuleDelegate::RuleDelegate(QObject* parent)
     : QStyledItemDelegate(parent)
+    , m_badgeFont(Fonts::text(10, QFont::DemiBold))
+    , m_payloadFont(Fonts::text(12, QFont::Medium))
 {
 }
 
@@ -114,43 +150,49 @@ void RuleDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option,
         painter->drawRoundedRect(row, 10, 10);
     }
 
-    const QString type = index.data(RuleListModel::TypeRole).toString();
-    const QString payload = index.data(RuleListModel::PayloadRole).toString();
-    const QString proxy = index.data(RuleListModel::ProxyRole).toString();
+    cq::RuleInfo fallback;
+    const cq::RuleInfo* rule = resolveRule(index);
+    if (!rule) {
+        fallback.type = index.data(RuleListModel::TypeRole).toString();
+        fallback.payload = index.data(RuleListModel::PayloadRole).toString();
+        fallback.proxy = index.data(RuleListModel::ProxyRole).toString();
+        rule = &fallback;
+    }
 
-    const QFont typeFont = Fonts::text(10, QFont::DemiBold);
-    const QFontMetricsF typeMetrics(typeFont);
-    const qreal typeWidth = qMin<qreal>(typeMetrics.horizontalAdvance(type) + 18, 138);
+    const QString& type = rule->type;
+    const QString& payload = rule->payload;
+    const QString& proxy = rule->proxy;
+
+    const QFontMetricsF badgeMetrics(m_badgeFont);
+    const qreal typeWidth = qMin<qreal>(badgeMetrics.horizontalAdvance(type) + 18, 138);
     QRectF typeRect(option.rect.left() + 16, option.rect.center().y() - 11, typeWidth, 22);
     painter->setPen(Qt::NoPen);
     painter->setBrush(p.surfaceContainerHigh);
     painter->drawRoundedRect(typeRect, 7, 7);
-    painter->setFont(typeFont);
+    painter->setFont(m_badgeFont);
     painter->setPen(p.onSurfaceVariant);
     painter->drawText(typeRect, Qt::AlignCenter,
-                     typeMetrics.elidedText(type, Qt::ElideRight, static_cast<int>(typeWidth - 12)));
+                      badgeMetrics.elidedText(type, Qt::ElideRight,
+                                              static_cast<int>(typeWidth - 12)));
 
-    const QFont proxyFont = Fonts::text(10, QFont::DemiBold);
-    const QFontMetricsF proxyMetrics(proxyFont);
-    const qreal labelWidth = qMin<qreal>(proxyMetrics.horizontalAdvance(proxy) + 22, 190);
+    const qreal labelWidth = qMin<qreal>(badgeMetrics.horizontalAdvance(proxy) + 22, 190);
     QRectF proxyRect(option.rect.right() - 16 - labelWidth, option.rect.center().y() - 11,
                      labelWidth, 22);
     const bool direct = proxy.compare(QStringLiteral("DIRECT"), Qt::CaseInsensitive) == 0;
     painter->setPen(Qt::NoPen);
     painter->setBrush(direct ? p.surfaceContainerHighest : Theme::alpha(p.secondary, 28));
     painter->drawRoundedRect(proxyRect, 7, 7);
-    painter->setFont(proxyFont);
+    painter->setFont(m_badgeFont);
     painter->setPen(direct ? p.onSurfaceVariant : p.secondary);
     painter->drawText(proxyRect, Qt::AlignCenter,
-                      proxyMetrics.elidedText(proxy, Qt::ElideRight,
+                      badgeMetrics.elidedText(proxy, Qt::ElideRight,
                                               static_cast<int>(labelWidth - 14)));
 
     const qreal payloadX = typeRect.right() + 14;
     const qreal payloadWidth = proxyRect.left() - payloadX - 16;
-    const QFont payloadFont = Fonts::text(12, QFont::Medium);
-    painter->setFont(payloadFont);
+    painter->setFont(m_payloadFont);
     painter->setPen(p.onSurface);
-    const QFontMetricsF payloadMetrics(payloadFont);
+    const QFontMetricsF payloadMetrics(m_payloadFont);
     painter->drawText(QRectF(payloadX, option.rect.top(), payloadWidth, option.rect.height()),
                       Qt::AlignVCenter | Qt::AlignLeft,
                       payloadMetrics.elidedText(payload, Qt::ElideMiddle,

@@ -140,6 +140,17 @@ void MihomoApi::startPolling()
     }
 }
 
+void MihomoApi::cancelPollReply(QNetworkReply*& slot)
+{
+    if (!slot)
+        return;
+    QNetworkReply* reply = slot;
+    slot = nullptr;
+    reply->disconnect(this);
+    reply->abort();
+    reply->deleteLater();
+}
+
 void MihomoApi::stopPolling()
 {
     m_polling = false;
@@ -148,6 +159,10 @@ void MihomoApi::stopPolling()
     m_configTimer.stop();
     stopTrafficStream();
     cancelReload();
+    cancelPollReply(m_configReply);
+    cancelPollReply(m_proxiesReply);
+    cancelPollReply(m_connectionsReply);
+    cancelPollReply(m_rulesReply);
     m_delayQueue.clear();
     m_delayQueued.clear();
     const QSet<QNetworkReply*> activeReplies = m_delayReplies;
@@ -205,12 +220,16 @@ void MihomoApi::probe()
 
 void MihomoApi::fetchConfig()
 {
-    if (m_configInFlight)
+    if (m_configReply)
         return;
-    m_configInFlight = true;
     QNetworkReply* reply = get(QStringLiteral("/configs"));
+    m_configReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        m_configInFlight = false;
+        if (m_configReply != reply) {
+            reply->deleteLater();
+            return;
+        }
+        m_configReply = nullptr;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {
@@ -226,12 +245,16 @@ void MihomoApi::fetchConfig()
 
 void MihomoApi::fetchProxies()
 {
-    if (m_proxiesInFlight)
+    if (m_proxiesReply)
         return;
-    m_proxiesInFlight = true;
     QNetworkReply* reply = get(QStringLiteral("/proxies"));
+    m_proxiesReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        m_proxiesInFlight = false;
+        if (m_proxiesReply != reply) {
+            reply->deleteLater();
+            return;
+        }
+        m_proxiesReply = nullptr;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {
@@ -248,12 +271,16 @@ void MihomoApi::fetchProxies()
 
 void MihomoApi::fetchConnections()
 {
-    if (m_connectionsInFlight)
+    if (m_connectionsReply)
         return;
-    m_connectionsInFlight = true;
     QNetworkReply* reply = get(QStringLiteral("/connections"));
+    m_connectionsReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        m_connectionsInFlight = false;
+        if (m_connectionsReply != reply) {
+            reply->deleteLater();
+            return;
+        }
+        m_connectionsReply = nullptr;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {
@@ -273,12 +300,16 @@ void MihomoApi::fetchConnections()
 
 void MihomoApi::fetchRules()
 {
-    if (m_rulesInFlight)
+    if (m_rulesReply)
         return;
-    m_rulesInFlight = true;
     QNetworkReply* reply = get(QStringLiteral("/rules"));
+    m_rulesReply = reply;
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
-        m_rulesInFlight = false;
+        if (m_rulesReply != reply) {
+            reply->deleteLater();
+            return;
+        }
+        m_rulesReply = nullptr;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {

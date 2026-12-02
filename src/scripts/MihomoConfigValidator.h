@@ -16,6 +16,7 @@ class MihomoConfigValidator : public QObject {
 
 public:
     explicit MihomoConfigValidator(QObject* parent = nullptr);
+    ~MihomoConfigValidator() override;
 
     void validate(const QString& corePath, const QString& configPath,
                   const QString& dataDirectory, int timeoutMs = 20000);
@@ -38,6 +39,7 @@ private:
     QString m_configPath;
     bool m_running = false;
     bool m_canceled = false;
+    bool m_timedOut = false;
 };
 
 }  // namespace nq::scripts

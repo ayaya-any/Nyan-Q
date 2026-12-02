@@ -87,6 +87,7 @@ private:
     QLabel* m_issueLabel = nullptr;
     M3Button* m_saveButton = nullptr;
     M3Button* m_revertButton = nullptr;
+    M3Button* m_testButton = nullptr;
     M3Button* m_updateButton = nullptr;
     M3IconButton* m_quickSaveButton = nullptr;
     QWidget* m_findBar = nullptr;

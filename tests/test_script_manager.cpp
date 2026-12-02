@@ -50,6 +50,7 @@ private slots:
     void shutdownDuringDownloadKeepsOldScript();
     void rejectsSyntaxErrorsOnManualSave();
     void refusesUnconfirmedRemoteImport();
+    void checkForUpdateReturnsFalseWhenNotStarted();
 };
 
 void ScriptManagerTest::initializesAndPersistsLocalScript()
@@ -452,6 +453,49 @@ void ScriptManagerTest::refusesUnconfirmedRemoteImport()
                                   &error));
     QVERIFY(error.contains(QStringLiteral("确认")));
     QCOMPARE(manager.scripts().size(), 0);
+}
+
+void ScriptManagerTest::checkForUpdateReturnsFalseWhenNotStarted()
+{
+    TestHttpServer server;
+    QVERIFY(server.start());
+    TestHttpServer::Route route;
+    route.body = "function main(config) { return config; }\n";
+    server.setRoute(QStringLiteral("/check.js"), route);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    ScriptManager manager;
+    QString error;
+    QVERIFY(manager.initialize(dir.filePath(QStringLiteral("scripts")), &error));
+
+    const QString localId = manager.createLocalScript(
+        QStringLiteral("本地"), {}, QStringLiteral("function main(c){return c;}\n"), &error);
+    QVERIFY(!localId.isEmpty());
+    QVERIFY(!manager.checkForUpdate(localId, true));
+    QVERIFY(!manager.checkForUpdate(QStringLiteral("does-not-exist"), true));
+
+    QSignalSpy updates(&manager, &ScriptManager::updateFinished);
+    QVERIFY(manager.importRemote(QStringLiteral("远程"), server.url(QStringLiteral("/check.js")),
+                                 true, &error));
+    QVERIFY(waitForUpdate(manager, updates).ok);
+    QString remoteId;
+    for (const ScriptMeta& meta : manager.scripts()) {
+        if (meta.remote())
+            remoteId = meta.id;
+    }
+    QVERIFY(!remoteId.isEmpty());
+
+    // autoUpdate is off by default, so non-manual check must not start.
+    QVERIFY(!manager.checkForUpdate(remoteId, false));
+
+    route.delayMs = 200;
+    route.body = "function main(config) { return config; } // v2\n";
+    server.setRoute(QStringLiteral("/check.js"), route);
+    QVERIFY(manager.checkForUpdate(remoteId, true));
+    // Already in-flight for the same script -> returns false instead of stalling callers.
+    QVERIFY(!manager.checkForUpdate(remoteId, true));
+    QVERIFY(waitForUpdate(manager, updates).ok);
 }
 
 QTEST_GUILESS_MAIN(ScriptManagerTest)

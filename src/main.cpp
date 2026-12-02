@@ -633,6 +633,8 @@ int main(int argc, char* argv[])
                               startHiddenRequested);
     if (!startHidden)
         window.show();
+    else
+        controller.setWindowVisible(false);
 
     if (!demo && controller.profileStore()->activeProfile().has_value()) {
         const bool needsStartupElevation =

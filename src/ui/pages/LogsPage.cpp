@@ -92,7 +92,7 @@ void LogsPage::buildUi()
     m_view->setLineWrapMode(QPlainTextEdit::NoWrap);
     m_view->setFont(Fonts::mono(12));
     m_view->setPlaceholderText(QStringLiteral("日志将在这里实时显示…"));
-    m_view->setMaximumBlockCount(4000);
+    m_view->setMaximumBlockCount(3001);
     cardLayout->addWidget(m_view, 1);
 
     root->addWidget(card, 1);
