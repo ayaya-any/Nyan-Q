@@ -22,6 +22,7 @@ public:
     int proxyPort() const { return m_proxyPort; }
     void setRunning(bool running);
     bool isRunning() const { return m_running; }
+    void setBackgroundMode(bool background);
 
     const cq::ExitInfo& exitInfo() const { return m_exitInfo; }
     const QVector<cq::SiteLatency>& siteLatencies() const { return m_sites; }
@@ -66,4 +67,5 @@ private:
     int m_siteGeneration = 0;
     bool m_running = false;
     bool m_demo = false;
+    bool m_backgroundMode = false;
 };

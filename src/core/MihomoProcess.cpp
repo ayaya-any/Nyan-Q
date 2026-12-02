@@ -7,11 +7,15 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QRegularExpression>
+#include <QRunnable>
 #include <QStringList>
+#include <QThreadPool>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -140,6 +144,8 @@ void MihomoProcess::setServiceMode(bool enabled)
         return;
     cancelServiceProbe();
     closeServiceProcessHandle();
+    ++m_servicePollGeneration;
+    m_servicePollInFlight = false;
     m_serviceMode = enabled;
     m_serviceRunning = false;
     m_servicePid = 0;
@@ -179,6 +185,8 @@ void MihomoProcess::start(const QString& configPath, int controllerPort, const Q
     if (m_serviceMode) {
         cancelServiceProbe();
         closeServiceProcessHandle();
+        ++m_servicePollGeneration;
+        m_servicePollInFlight = false;
         m_serviceLogSeq = 0;
         m_servicePid = 0;
         m_serviceWorkingSet = 0;
@@ -228,6 +236,8 @@ void MihomoProcess::stop()
     if (m_serviceMode) {
         m_serviceTimer.stop();
         cancelServiceProbe();
+        ++m_servicePollGeneration;
+        m_servicePollInFlight = false;
         QString error;
         if (!nq::service::ServiceClient::stop(&error)) {
             emit logLine(QStringLiteral("warning\t%1").arg(error));
@@ -290,6 +300,8 @@ bool MihomoProcess::stopAndWait(int timeoutMs)
     if (m_serviceMode) {
         m_serviceTimer.stop();
         cancelServiceProbe();
+        ++m_servicePollGeneration;
+        m_servicePollInFlight = false;
         QString error;
         const bool stopped = nq::service::ServiceClient::stop(&error);
         if (!stopped) {
@@ -330,11 +342,57 @@ bool MihomoProcess::stopAndWait(int timeoutMs)
 
 void MihomoProcess::pollServiceStatus()
 {
+    if (!m_serviceMode || !m_serviceRunning || m_stopping || m_servicePollInFlight)
+        return;
+
+    m_servicePollInFlight = true;
+    const quint64 generation = m_servicePollGeneration;
+    const quint64 seq = m_serviceLogSeq;
+    QPointer<MihomoProcess> self(this);
+
+    class StatusPollTask final : public QRunnable {
+    public:
+        StatusPollTask(QPointer<MihomoProcess> owner, quint64 gen, quint64 since)
+            : m_owner(owner)
+            , m_generation(gen)
+            , m_since(since)
+        {
+            setAutoDelete(true);
+        }
+
+        void run() override
+        {
+            QString error;
+            const QJsonObject status = nq::service::ServiceClient::status(m_since, &error);
+            if (!m_owner)
+                return;
+            QMetaObject::invokeMethod(
+                m_owner,
+                [owner = m_owner, gen = m_generation, status, error] {
+                    if (owner)
+                        owner->handleServiceStatusResult(gen, status, error);
+                },
+                Qt::QueuedConnection);
+        }
+
+    private:
+        QPointer<MihomoProcess> m_owner;
+        quint64 m_generation = 0;
+        quint64 m_since = 0;
+    };
+
+    QThreadPool::globalInstance()->start(new StatusPollTask(self, generation, seq));
+}
+
+void MihomoProcess::handleServiceStatusResult(quint64 generation, QJsonObject status,
+                                              QString error)
+{
+    if (generation != m_servicePollGeneration)
+        return;
+    m_servicePollInFlight = false;
     if (!m_serviceMode || !m_serviceRunning || m_stopping)
         return;
-    QString error;
-    QJsonObject status =
-        nq::service::ServiceClient::status(m_serviceLogSeq, &error);
+
     if (!status.isEmpty() &&
         (!status.value(QStringLiteral("running")).isBool() ||
          status.value(QStringLiteral("protocol")).toInt() != nq::service::kProtocolVersion)) {

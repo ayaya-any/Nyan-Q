@@ -6,6 +6,7 @@
 
 #include <QAbstractItemView>
 #include <QFontMetricsF>
+#include <QHelpEvent>
 #include <QKeyEvent>
 #include <QListWidget>
 #include <QPainter>
@@ -16,6 +17,7 @@
 #include <QTextDocument>
 #include <QTextFormat>
 #include <QTimer>
+#include <QToolTip>
 
 #include <algorithm>
 #include <utility>
@@ -57,6 +59,11 @@ CodeEditor::CodeEditor(QWidget* parent)
     m_diagnosticTimer->setSingleShot(true);
     m_diagnosticTimer->setInterval(220);
     connect(m_diagnosticTimer, &QTimer::timeout, this, &CodeEditor::runDiagnostics);
+
+    m_completionTimer = new QTimer(this);
+    m_completionTimer->setSingleShot(true);
+    m_completionTimer->setInterval(90);
+    connect(m_completionTimer, &QTimer::timeout, this, &CodeEditor::requestCompletions);
 
     connect(this, &QPlainTextEdit::blockCountChanged, this,
             &CodeEditor::updateLineNumberAreaWidth);
@@ -149,8 +156,6 @@ void CodeEditor::updateEditorPalette()
 
     const qreal space = QFontMetricsF(font()).horizontalAdvance(QLatin1Char(' '));
     setTabStopDistance(space * 2);
-    if (m_highlighter)
-        m_highlighter->rehighlight();
 }
 
 int CodeEditor::lineNumberAreaWidth() const
@@ -177,6 +182,41 @@ void CodeEditor::updateLineNumberArea(const QRect& rect, int dy)
         m_lineNumberArea->update(0, rect.y(), m_lineNumberArea->width(), rect.height());
     if (rect.contains(viewport()->rect()))
         updateLineNumberAreaWidth();
+}
+
+bool CodeEditor::viewportEvent(QEvent* event)
+{
+    if (event->type() == QEvent::ToolTip && !m_diagnostics.isEmpty()) {
+        const auto* help = static_cast<QHelpEvent*>(event);
+        const QTextCursor hovered = cursorForPosition(help->pos());
+        const int pos = hovered.position();
+        QStringList messages;
+        for (const nq::lang::Diagnostic& diagnostic : std::as_const(m_diagnostics)) {
+            const QTextCursor start = cursorForDiagnostic(diagnostic);
+            if (start.isNull())
+                continue;
+            QTextCursor end = start;
+            end.movePosition(QTextCursor::Right, QTextCursor::KeepAnchor,
+                             qMax(1, diagnostic.length));
+            if (pos >= start.position() && pos <= end.position()) {
+                const QString prefix =
+                    diagnostic.severity == nq::lang::DiagnosticSeverity::Error
+                        ? QStringLiteral("[错误] ")
+                        : diagnostic.severity == nq::lang::DiagnosticSeverity::Warning
+                              ? QStringLiteral("[警告] ")
+                              : QStringLiteral("[提示] ");
+                messages.append(prefix + diagnostic.message);
+            }
+        }
+        if (!messages.isEmpty()) {
+            QToolTip::showText(help->globalPos(), messages.join(QLatin1Char('\n')), this);
+            return true;
+        }
+        QToolTip::hideText();
+        event->ignore();
+        return true;
+    }
+    return QPlainTextEdit::viewportEvent(event);
 }
 
 void CodeEditor::resizeEvent(QResizeEvent* event)
@@ -370,7 +410,7 @@ void CodeEditor::hideCompletions()
 
 void CodeEditor::acceptCompletion()
 {
-    if (!m_completionPopup || !m_completionPopup->isVisible())
+    if (isReadOnly() || !m_completionPopup || !m_completionPopup->isVisible())
         return;
     QListWidgetItem* item = m_completionPopup->currentItem();
     if (!item)
@@ -406,11 +446,13 @@ bool CodeEditor::formatDocument(QString* error)
 {
     hideCompletions();
     QString failure;
-    if (!m_provider) {
+    if (isReadOnly()) {
+        failure = QStringLiteral("只读模式无法格式化");
+    } else if (!m_provider) {
         failure = QStringLiteral("当前文件没有匹配的语言插件，无法格式化");
     } else if (!m_provider->supportsFormatting()) {
         failure = QStringLiteral("当前语言不支持格式化");
-    } else if (toPlainText().size() > 4 * 1024 * 1024) {
+    } else if (document()->characterCount() > 4 * 1024 * 1024) {
         failure = QStringLiteral("文档超过 4 MB，已跳过格式化");
     } else {
         const QString source = toPlainText();
@@ -462,9 +504,16 @@ void CodeEditor::keyPressEvent(QKeyEvent* event)
         }
         if (event->key() == Qt::Key_Down || event->key() == Qt::Key_Up ||
             event->key() == Qt::Key_PageDown || event->key() == Qt::Key_PageUp) {
-            const int delta = event->key() == Qt::Key_Down || event->key() == Qt::Key_PageDown
-                                  ? 1
-                                  : -1;
+            const int pageStep = qMax(1, m_completionPopup->height() / 28);
+            int delta = 0;
+            if (event->key() == Qt::Key_Down)
+                delta = 1;
+            else if (event->key() == Qt::Key_Up)
+                delta = -1;
+            else if (event->key() == Qt::Key_PageDown)
+                delta = pageStep;
+            else
+                delta = -pageStep;
             m_completionPopup->setCurrentRow(
                 qBound(0, m_completionPopup->currentRow() + delta,
                        m_completionPopup->count() - 1));
@@ -483,6 +532,16 @@ void CodeEditor::keyPressEvent(QKeyEvent* event)
         }
     }
 
+    if (ctrl && event->key() == Qt::Key_F) {
+        emit searchRequested();
+        event->accept();
+        return;
+    }
+    if (isReadOnly()) {
+        QPlainTextEdit::keyPressEvent(event);
+        return;
+    }
+
     // VS Code compatible format-document shortcut.
     if (shift && alt && event->key() == Qt::Key_F) {
         formatDocument();
@@ -496,11 +555,6 @@ void CodeEditor::keyPressEvent(QKeyEvent* event)
     }
     if (ctrl && event->key() == Qt::Key_Slash) {
         toggleComment();
-        event->accept();
-        return;
-    }
-    if (ctrl && event->key() == Qt::Key_F) {
-        emit searchRequested();
         event->accept();
         return;
     }
@@ -522,7 +576,7 @@ void CodeEditor::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     }
-    if (ctrl && event->key() == Qt::Key_Return) {
+    if (ctrl && (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)) {
         insertLine(!shift);
         event->accept();
         return;
@@ -544,13 +598,18 @@ void CodeEditor::keyPressEvent(QKeyEvent* event)
         const QChar ch = event->text().at(0);
         if (ch.isLetterOrNumber() || ch == QLatin1Char('_') || ch == QLatin1Char('-') ||
             ch == QLatin1Char('$')) {
-            QTimer::singleShot(90, this, &CodeEditor::requestCompletions);
+            if (m_completionTimer)
+                m_completionTimer->start();
+        } else if (m_completionTimer) {
+            m_completionTimer->stop();
         }
     }
 }
 
 void CodeEditor::moveCurrentLine(int delta)
 {
+    if (isReadOnly())
+        return;
     const QTextBlock block = textCursor().block();
     const QTextBlock target = delta > 0 ? block.next() : block.previous();
     if (!block.isValid() || !target.isValid())
@@ -581,6 +640,8 @@ void CodeEditor::moveCurrentLine(int delta)
 
 void CodeEditor::copyCurrentLine(int delta)
 {
+    if (isReadOnly())
+        return;
     const QTextBlock block = textCursor().block();
     if (!block.isValid())
         return;
@@ -606,6 +667,8 @@ void CodeEditor::copyCurrentLine(int delta)
 
 void CodeEditor::deleteCurrentLine()
 {
+    if (isReadOnly())
+        return;
     QTextCursor cursor = textCursor();
     QTextBlock block = cursor.block();
     if (!block.isValid())
@@ -622,26 +685,32 @@ void CodeEditor::deleteCurrentLine()
 }
 
 void CodeEditor::insertLine(bool below)
-{    QTextBlock block = textCursor().block();
+{
+    if (isReadOnly())
+        return;
+    QTextBlock block = textCursor().block();
     if (!block.isValid())
         return;
     const QString indent =
         block.text().left(block.text().size() - block.text().trimmed().size());
     QTextCursor cursor(block);
-    if (below)
+    if (below) {
         cursor.movePosition(QTextCursor::EndOfBlock);
-    else
-        cursor.movePosition(QTextCursor::StartOfBlock);
-    cursor.insertText(below ? QLatin1Char('\n') + indent : indent + QLatin1Char('\n'));
-    if (!below)
-        cursor.movePosition(QTextCursor::StartOfBlock);
-    else
+        cursor.insertText(QLatin1Char('\n') + indent);
         cursor.movePosition(QTextCursor::EndOfBlock);
+    } else {
+        cursor.movePosition(QTextCursor::StartOfBlock);
+        const int insertPos = cursor.position();
+        cursor.insertText(indent + QLatin1Char('\n'));
+        cursor.setPosition(insertPos + indent.size());
+    }
     setTextCursor(cursor);
 }
 
 void CodeEditor::toggleComment()
 {
+    if (isReadOnly())
+        return;
     const QString prefix = m_provider ? m_provider->lineCommentPrefix() : QStringLiteral("# ");
     const QString marker = prefix.trimmed();
     const int markerLength = qMax(1, marker.size());
@@ -692,6 +761,8 @@ void CodeEditor::toggleComment()
 
 void CodeEditor::indentSelection(bool outdent)
 {
+    if (isReadOnly())
+        return;
     const QString spaces(QStringLiteral("  "));
     QTextCursor cursor = textCursor();
     if (!cursor.hasSelection() && !outdent) {
@@ -730,6 +801,8 @@ void CodeEditor::indentSelection(bool outdent)
 
 void CodeEditor::autoIndentNewline()
 {
+    if (isReadOnly())
+        return;
     QTextCursor cursor = textCursor();
     if (cursor.hasSelection())
         cursor.removeSelectedText();

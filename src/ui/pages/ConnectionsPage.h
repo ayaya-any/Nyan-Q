@@ -23,6 +23,9 @@ public:
 
     void refresh();
 
+protected:
+    void showEvent(QShowEvent* event) override;
+
 private:
     void buildUi();
     void wire();
@@ -42,4 +45,5 @@ private:
     ConnectionFilterProxyModel* m_filter = nullptr;
     ConnectionListView* m_view = nullptr;
     M3EmptyState* m_empty = nullptr;
+    bool m_pendingUpdate = false;
 };

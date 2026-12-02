@@ -286,6 +286,7 @@ ScriptPipelineResult ScriptPipeline::process(const Request& request,
         execution.profileName = request.profileName;
         execution.config = current;
         execution.limits = limits;
+        execution.computeDiff = request.computeDiff;
 
         const ScriptExecutionResult executed = ScriptEngine::execute(execution, control);
         stepResult.durationMs = executed.durationMs;
@@ -306,8 +307,10 @@ ScriptPipelineResult ScriptPipeline::process(const Request& request,
 
         if (executed.ok) {
             stepResult.ok = true;
-            stepResult.diff = nq::yaml::diff(current, executed.config);
-            stepResult.configChanged = !stepResult.diff.entries.isEmpty();
+            if (request.computeDiff) {
+                stepResult.diff = executed.diff;
+                stepResult.configChanged = executed.changed;
+            }
             current = executed.config;
         } else {
             stepResult.ok = false;
@@ -370,9 +373,10 @@ ScriptPipelineResult ScriptPipeline::process(const Request& request,
 
     result.ok = true;
     result.finalYaml = finalYaml;
-    // The authoritative diff for previews is baseline -> final. The step
-    // diffs already describe each individual script's writes.
-    result.diff = nq::yaml::diff(document.root, finalDocument.root);
+    // The authoritative diff for previews is baseline -> final. Skip it for
+    // production runtime composition where no diff table is displayed.
+    if (request.computeDiff)
+        result.diff = nq::yaml::diff(document.root, finalDocument.root);
     return finish();
 }
 

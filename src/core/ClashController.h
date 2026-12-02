@@ -13,6 +13,7 @@
 
 #include <QDateTime>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QHash>
 #include <QObject>
 #include <QTimer>
@@ -78,6 +79,8 @@ public slots:
     void shutdown();
 
     bool updateSettings(const cq::AppSettings& settings, bool restartIfNeeded = true);
+    void setTheme(const QString& theme);
+    void setWindowVisible(bool visible);
     void setMode(const QString& mode);
     void setTunEnabled(bool enabled);
     void setAllowLanEnabled(bool enabled);
@@ -132,7 +135,10 @@ private:
     void setState(cq::CoreState state);
     void log(cq::LogLevel level, const QString& message);
     void logCoreLine(const QString& raw);
+    void appendLogEntry(cq::LogLevel level, const QString& message);
     void appendLogFile(const cq::LogEntry& entry);
+    void rotateLogFileIfNeeded();
+    void closeLogFile();
     void handleCoreReady(const QString& version);
     void handleProcessFinished(int exitCode, bool crashed);
     void handleProcessFailure(const QString& message);
@@ -215,4 +221,6 @@ private:
     QElapsedTimer m_lastApiErrorAt;
     QString m_lastApiError;
     QHash<QString, QDateTime> m_lastAutoUpdateAttempt;
+    QFile m_logFile;
+    qint64 m_logFileBytes = 0;
 };

@@ -283,8 +283,10 @@ void SettingsPage::buildUi()
     auto* name = new QLabel(QStringLiteral("Nyan-Q %1").arg(AppPaths::appVersion()), aboutRow);
     name->setProperty("role", "cardTitle");
     aboutText->addWidget(name);
-    auto* tech = new QLabel(QStringLiteral("Material Design 3 · Qt 6.12.0 · C++20 · Mihomo"),
-                            aboutRow);
+    auto* tech = new QLabel(
+        QStringLiteral("Material Design 3 · Qt %1 · C++20 · Mihomo")
+            .arg(QString::fromLatin1(qVersion())),
+        aboutRow);
     tech->setProperty("role", "caption");
     aboutText->addWidget(tech);
     auto* copyright =
@@ -364,7 +366,8 @@ void SettingsPage::buildUi()
     connect(m_save, &QAbstractButton::clicked, this, &SettingsPage::apply);
 
     auto connectSwitch = [this](M3Switch* toggle) {
-        connect(toggle, &QAbstractButton::clicked, this, [this](bool) { markDirty(); });
+        connect(toggle, &QAbstractButton::clicked, this,
+                [this, toggle](bool) { markFieldEdited(toggle); });
     };
     connectSwitch(m_allowLan);
     connectSwitch(m_ipv6);
@@ -376,24 +379,29 @@ void SettingsPage::buildUi()
     connectSwitch(m_autoCheckUpdate);
 
     for (QLineEdit* edit : {m_mixedPort, m_controllerPort, m_delayUrl, m_corePath}) {
-        connect(edit, &QLineEdit::textChanged, this, [this](const QString&) {
+        connect(edit, &QLineEdit::textChanged, this, [this, edit](const QString&) {
             if (!m_syncing)
-                markDirty();
+                markFieldEdited(edit);
         });
     }
-    connect(m_theme, &M3SegmentedControl::currentChanged, this,
-            [this](int, const QString&) { markDirty(); });
+    connect(m_theme, &M3SegmentedControl::currentChanged, this, [this](int index, const QString&) {
+        if (m_syncing || !m_controller)
+            return;
+        const QString theme = index == 1 ? QStringLiteral("light")
+                              : index == 2 ? QStringLiteral("system")
+                                           : QStringLiteral("dark");
+        m_controller->setTheme(theme);
+    });
     connect(m_logLevel, &M3SegmentedControl::currentChanged, this,
-            [this](int, const QString&) { markDirty(); });
+            [this](int, const QString&) { markFieldEdited(m_logLevel); });
     connect(m_appLogLevel, &M3SegmentedControl::currentChanged, this,
-            [this](int, const QString&) { markDirty(); });
+            [this](int, const QString&) { markFieldEdited(m_appLogLevel); });
 }
 
 void SettingsPage::wire()
 {
     connect(m_controller, &ClashController::settingsChanged, this, [this] {
-        if (!m_dirty)
-            refreshFromSettings();
+        refreshFromSettings(false);
         updateCoreInfo();
     });
     connect(m_controller, &ClashController::coreVersionChanged, this,
@@ -417,66 +425,134 @@ void SettingsPage::wire()
 
 void SettingsPage::refresh()
 {
-    refreshFromSettings();
+    refreshFromSettings(true);
     updateCoreInfo();
     updateVersionInfo();
     updateDirtyUi();
 }
 
-void SettingsPage::refreshFromSettings()
+void SettingsPage::refreshFromSettings(bool forceAll)
 {
     if (!m_controller)
         return;
     m_syncing = true;
+    if (forceAll) {
+        m_editedWidgets.clear();
+        m_dirty = false;
+    }
     const cq::AppSettings& settings = m_controller->settings();
+    const auto shouldSync = [this, forceAll](QWidget* widget) {
+        return forceAll || !m_editedWidgets.contains(widget);
+    };
 
-    int themeIndex = settings.theme == QStringLiteral("light") ? 1
-                     : settings.theme == QStringLiteral("system") ? 2
-                                                                  : 0;
+    const int themeIndex = settings.theme == QStringLiteral("light")    ? 1
+                           : settings.theme == QStringLiteral("system") ? 2
+                                                                        : 0;
     m_theme->setCurrentIndex(themeIndex);
-    m_mixedPort->setText(QString::number(settings.mixedPort));
-    m_controllerPort->setText(QString::number(settings.controllerPort));
-    m_allowLan->setChecked(settings.allowLan);
-    m_ipv6->setChecked(settings.ipv6);
-    m_tun->setChecked(settings.tunEnabled);
+    if (shouldSync(m_mixedPort))
+        m_mixedPort->setText(QString::number(settings.mixedPort));
+    if (shouldSync(m_controllerPort))
+        m_controllerPort->setText(QString::number(settings.controllerPort));
+    if (shouldSync(m_allowLan))
+        m_allowLan->setChecked(settings.allowLan);
+    if (shouldSync(m_ipv6))
+        m_ipv6->setChecked(settings.ipv6);
+    if (shouldSync(m_tun))
+        m_tun->setChecked(settings.tunEnabled);
 
-    m_autoLaunch->setChecked(settings.autoLaunch);
-    m_startMinimized->setChecked(settings.startMinimized);
-    m_closeToTray->setChecked(settings.closeToTray);
-    m_autoCheckUpdate->setChecked(settings.autoCheckUpdate);
+    if (shouldSync(m_autoLaunch))
+        m_autoLaunch->setChecked(settings.autoLaunch);
+    if (shouldSync(m_startMinimized))
+        m_startMinimized->setChecked(settings.startMinimized);
+    if (shouldSync(m_closeToTray))
+        m_closeToTray->setChecked(settings.closeToTray);
+    if (shouldSync(m_autoCheckUpdate))
+        m_autoCheckUpdate->setChecked(settings.autoCheckUpdate);
 
-    m_delayUrl->setText(settings.delayTestUrl);
-    m_corePath->setText(settings.corePath);
+    if (shouldSync(m_delayUrl))
+        m_delayUrl->setText(settings.delayTestUrl);
+    if (shouldSync(m_corePath))
+        m_corePath->setText(settings.corePath);
 
-    int logIndex = 0;
-    if (settings.logLevel == QStringLiteral("warning"))
-        logIndex = 1;
-    else if (settings.logLevel == QStringLiteral("error"))
-        logIndex = 2;
-    else if (settings.logLevel == QStringLiteral("debug"))
-        logIndex = 3;
-    m_logLevel->setCurrentIndex(logIndex);
+    if (shouldSync(m_logLevel)) {
+        int logIndex = 0;
+        if (settings.logLevel == QStringLiteral("warning"))
+            logIndex = 1;
+        else if (settings.logLevel == QStringLiteral("error"))
+            logIndex = 2;
+        else if (settings.logLevel == QStringLiteral("debug"))
+            logIndex = 3;
+        m_logLevel->setCurrentIndex(logIndex);
+    }
 
-    int appLogIndex = 2;
-    if (settings.appLogLevel == QStringLiteral("error"))
-        appLogIndex = 0;
-    else if (settings.appLogLevel == QStringLiteral("warning"))
-        appLogIndex = 1;
-    else if (settings.appLogLevel == QStringLiteral("debug"))
-        appLogIndex = 3;
-    m_appLogLevel->setCurrentIndex(appLogIndex);
-    m_appLogToFile->setChecked(settings.appLogToFile);
+    if (shouldSync(m_appLogLevel)) {
+        int appLogIndex = 2;
+        if (settings.appLogLevel == QStringLiteral("error"))
+            appLogIndex = 0;
+        else if (settings.appLogLevel == QStringLiteral("warning"))
+            appLogIndex = 1;
+        else if (settings.appLogLevel == QStringLiteral("debug"))
+            appLogIndex = 3;
+        m_appLogLevel->setCurrentIndex(appLogIndex);
+    }
+    if (shouldSync(m_appLogToFile))
+        m_appLogToFile->setChecked(settings.appLogToFile);
 
     m_dataRow->setSubtitle(QDir::toNativeSeparators(AppPaths::dataDir()));
     m_syncing = false;
+    updateDirtyUi();
 }
 
-void SettingsPage::markDirty()
+void SettingsPage::markFieldEdited(QWidget* widget)
 {
-    if (m_syncing)
+    if (m_syncing || !m_controller || !widget)
         return;
-    if (!m_dirty) {
-        m_dirty = true;
+    const cq::AppSettings& settings = m_controller->settings();
+    static const QStringList levels = {QStringLiteral("info"), QStringLiteral("warning"),
+                                       QStringLiteral("error"), QStringLiteral("debug")};
+    static const QStringList appLevels = {QStringLiteral("error"), QStringLiteral("warning"),
+                                          QStringLiteral("info"), QStringLiteral("debug")};
+
+    bool changed = false;
+    if (widget == m_mixedPort)
+        changed = m_mixedPort->text().trimmed() != QString::number(settings.mixedPort);
+    else if (widget == m_controllerPort)
+        changed = m_controllerPort->text().trimmed() != QString::number(settings.controllerPort);
+    else if (widget == m_allowLan)
+        changed = m_allowLan->isChecked() != settings.allowLan;
+    else if (widget == m_ipv6)
+        changed = m_ipv6->isChecked() != settings.ipv6;
+    else if (widget == m_tun)
+        changed = m_tun->isChecked() != settings.tunEnabled;
+    else if (widget == m_autoLaunch)
+        changed = m_autoLaunch->isChecked() != settings.autoLaunch;
+    else if (widget == m_startMinimized)
+        changed = m_startMinimized->isChecked() != settings.startMinimized;
+    else if (widget == m_closeToTray)
+        changed = m_closeToTray->isChecked() != settings.closeToTray;
+    else if (widget == m_autoCheckUpdate)
+        changed = m_autoCheckUpdate->isChecked() != settings.autoCheckUpdate;
+    else if (widget == m_delayUrl)
+        changed = m_delayUrl->text().trimmed() != settings.delayTestUrl;
+    else if (widget == m_corePath)
+        changed = m_corePath->text().trimmed() != settings.corePath;
+    else if (widget == m_logLevel)
+        changed = levels.value(m_logLevel->currentIndex(), QStringLiteral("info")) !=
+                  settings.logLevel;
+    else if (widget == m_appLogLevel)
+        changed = appLevels.value(m_appLogLevel->currentIndex(), QStringLiteral("info")) !=
+                  settings.appLogLevel;
+    else if (widget == m_appLogToFile)
+        changed = m_appLogToFile->isChecked() != settings.appLogToFile;
+
+    if (changed)
+        m_editedWidgets.insert(widget);
+    else
+        m_editedWidgets.remove(widget);
+
+    const bool nextDirty = !m_editedWidgets.isEmpty();
+    if (nextDirty != m_dirty) {
+        m_dirty = nextDirty;
         updateDirtyUi();
     }
 }
@@ -494,35 +570,45 @@ void SettingsPage::apply()
         return;
 
     cq::AppSettings next = m_controller->settings();
-    next.mixedPort = m_mixedPort->text().toInt();
-    next.controllerPort = m_controllerPort->text().toInt();
-    next.allowLan = m_allowLan->isChecked();
-    next.ipv6 = m_ipv6->isChecked();
-    next.tunEnabled = m_tun->isChecked();
-    next.autoLaunch = m_autoLaunch->isChecked();
-    next.startMinimized = m_startMinimized->isChecked();
-    next.closeToTray = m_closeToTray->isChecked();
-    next.autoCheckUpdate = m_autoCheckUpdate->isChecked();
-    next.delayTestUrl = m_delayUrl->text().trimmed();
-    next.corePath = m_corePath->text().trimmed();
-    next.theme = m_theme->currentIndex() == 1   ? QStringLiteral("light")
-                 : m_theme->currentIndex() == 2 ? QStringLiteral("system")
-                                                : QStringLiteral("dark");
+    if (m_editedWidgets.contains(m_mixedPort))
+        next.mixedPort = m_mixedPort->text().toInt();
+    if (m_editedWidgets.contains(m_controllerPort))
+        next.controllerPort = m_controllerPort->text().toInt();
+    if (m_editedWidgets.contains(m_allowLan))
+        next.allowLan = m_allowLan->isChecked();
+    if (m_editedWidgets.contains(m_ipv6))
+        next.ipv6 = m_ipv6->isChecked();
+    if (m_editedWidgets.contains(m_tun))
+        next.tunEnabled = m_tun->isChecked();
+    if (m_editedWidgets.contains(m_autoLaunch))
+        next.autoLaunch = m_autoLaunch->isChecked();
+    if (m_editedWidgets.contains(m_startMinimized))
+        next.startMinimized = m_startMinimized->isChecked();
+    if (m_editedWidgets.contains(m_closeToTray))
+        next.closeToTray = m_closeToTray->isChecked();
+    if (m_editedWidgets.contains(m_autoCheckUpdate))
+        next.autoCheckUpdate = m_autoCheckUpdate->isChecked();
+    if (m_editedWidgets.contains(m_delayUrl))
+        next.delayTestUrl = m_delayUrl->text().trimmed();
+    if (m_editedWidgets.contains(m_corePath))
+        next.corePath = m_corePath->text().trimmed();
     static const QStringList levels = {QStringLiteral("info"), QStringLiteral("warning"),
-                                      QStringLiteral("error"), QStringLiteral("debug")};
-    next.logLevel = levels.value(m_logLevel->currentIndex(), QStringLiteral("info"));
+                                       QStringLiteral("error"), QStringLiteral("debug")};
+    if (m_editedWidgets.contains(m_logLevel))
+        next.logLevel = levels.value(m_logLevel->currentIndex(), QStringLiteral("info"));
     static const QStringList appLevels = {QStringLiteral("error"), QStringLiteral("warning"),
                                           QStringLiteral("info"), QStringLiteral("debug")};
-    next.appLogLevel =
-        appLevels.value(m_appLogLevel->currentIndex(), QStringLiteral("info"));
-    next.appLogToFile = m_appLogToFile->isChecked();
+    if (m_editedWidgets.contains(m_appLogLevel)) {
+        next.appLogLevel =
+            appLevels.value(m_appLogLevel->currentIndex(), QStringLiteral("info"));
+    }
+    if (m_editedWidgets.contains(m_appLogToFile))
+        next.appLogToFile = m_appLogToFile->isChecked();
     // The mode is controlled from the dashboard; preserve its current value.
     next.mode = m_controller->settings().mode;
 
     if (m_controller->updateSettings(next, true)) {
-        m_dirty = false;
-        refreshFromSettings();
-        updateDirtyUi();
+        refreshFromSettings(true);
     }
 }
 
@@ -533,7 +619,7 @@ void SettingsPage::browseCore()
         QStringLiteral("Mihomo (mihomo.exe);;可执行文件 (*.exe);;所有文件 (*.*)"));
     if (!path.isEmpty()) {
         m_corePath->setText(path);
-        markDirty();
+        markFieldEdited(m_corePath);
     }
 }
 

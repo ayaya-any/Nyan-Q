@@ -4,16 +4,27 @@
 #include <QFile>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 #include <QStringList>
 #include <QThread>
 
 namespace nq::service {
 
+namespace {
+QMutex& tokenMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+}  // namespace
+
 QString ServiceClient::cachedToken;
 
 QString ServiceClient::readToken(QString* error)
 {
+    QMutexLocker locker(&tokenMutex());
     if (!cachedToken.isEmpty())
         return cachedToken;
 
@@ -36,6 +47,7 @@ QString ServiceClient::readToken(QString* error)
 
 void ServiceClient::invalidateToken()
 {
+    QMutexLocker locker(&tokenMutex());
     cachedToken.clear();
 }
 
@@ -159,12 +171,6 @@ bool ServiceClient::ping(QString* error)
         if (error)
             *error = QStringLiteral("Helper 服务协议不匹配（expected=%1 actual=%2）")
                 .arg(kProtocolVersion).arg(response.value(QStringLiteral("protocol")).toInt());
-        return false;
-    }
-    const QString version = response.value(QStringLiteral("version")).toString();
-    if (!version.isEmpty() && version != QStringLiteral(NYANQ_VERSION)) {
-        if (error)
-            *error = QStringLiteral("Helper 服务版本不匹配");
         return false;
     }
     return true;

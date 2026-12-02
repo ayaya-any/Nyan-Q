@@ -1,6 +1,8 @@
 #include "core/NetworkProbe.h"
 
-#include <QDateTime>
+#include "app/AppPaths.h"
+
+#include <QElapsedTimer>
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -17,7 +19,8 @@ constexpr int kRequestTimeoutMs = 7000;
 QNetworkRequest makeRequest(const QUrl& url, const char* accept)
 {
     QNetworkRequest request(url);
-    request.setRawHeader("User-Agent", "Nyan-Q/0.1");
+    request.setRawHeader("User-Agent",
+                         QStringLiteral("Nyan-Q/%1").arg(AppPaths::appVersion()).toUtf8());
     request.setRawHeader("Accept", accept);
     request.setRawHeader("Cache-Control", "no-cache");
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
@@ -90,9 +93,11 @@ void NetworkProbe::setRunning(bool running)
     m_running = running;
     if (running) {
         applyProxy();
-        m_siteTimer.start();
-        m_exitTimer.start();
-        refreshAll();
+        if (!m_backgroundMode) {
+            m_siteTimer.start();
+            m_exitTimer.start();
+            refreshAll();
+        }
         return;
     }
 
@@ -303,15 +308,33 @@ void NetworkProbe::markSitesPending()
     emit siteLatenciesChanged();
 }
 
+void NetworkProbe::setBackgroundMode(bool background)
+{
+    if (m_backgroundMode == background)
+        return;
+    m_backgroundMode = background;
+    if (m_demo || !m_running)
+        return;
+    if (m_backgroundMode) {
+        m_siteTimer.stop();
+        m_exitTimer.stop();
+    } else {
+        m_siteTimer.start();
+        m_exitTimer.start();
+        refreshAll();
+    }
+}
+
 void NetworkProbe::requestSite(const SiteDefinition& definition, int generation)
 {
-    const qint64 startedAt = QDateTime::currentMSecsSinceEpoch();
+    QElapsedTimer timer;
+    timer.start();
     QNetworkReply* reply =
         m_network.head(makeRequest(definition.url, "text/html,application/json;q=0.9,*/*;q=0.8"));
     m_siteReplies.insert(reply);
 
     connect(reply, &QNetworkReply::finished, this,
-            [this, reply, generation, id = definition.id, startedAt] {
+            [this, reply, generation, id = definition.id, timer] {
                 m_siteReplies.remove(reply);
                 const int status =
                     reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -321,8 +344,10 @@ void NetworkProbe::requestSite(const SiteDefinition& definition, int generation)
                 if (generation != m_siteGeneration || !m_running)
                     return;
 
-                const bool reachable = status > 0 || error == QNetworkReply::NoError;
-                const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - startedAt;
+                const bool reachable =
+                    (status >= 200 && status < 400) ||
+                    (status == 0 && error == QNetworkReply::NoError);
+                const qint64 elapsed = timer.elapsed();
                 const auto it = std::find_if(m_sites.begin(), m_sites.end(),
                                              [&id](const cq::SiteLatency& site) {
                                                  return site.id == id;

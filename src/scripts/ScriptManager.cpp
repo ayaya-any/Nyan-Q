@@ -219,7 +219,6 @@ QString ScriptManager::addScriptWithBinding(ScriptMeta meta, const QByteArray& c
             *error = bindError;
         return {};
     }
-    emit changed();
     return meta.id;
 }
 
@@ -262,6 +261,11 @@ QString ScriptManager::importLocalFile(const QString& path, const QString& name,
     if (!file.open(QIODevice::ReadOnly)) {
         if (error)
             *error = QStringLiteral("无法读取脚本文件：%1").arg(file.errorString());
+        return {};
+    }
+    if (file.size() > kMaxScriptBytes) {
+        if (error)
+            *error = QStringLiteral("脚本大小不能超过 512 KB");
         return {};
     }
     const QByteArray data = file.readAll();
@@ -341,10 +345,10 @@ bool ScriptManager::saveContent(const QString& id, const QByteArray& sourceData,
     if (!validateSource(sourceData, script->name, error))
         return false;
 
-    bool changed = false;
+    bool contentChanged = false;
     if (!m_repository.updateContent(id, sourceData,
                                     QStringLiteral("手动保存"),
-                                    &changed, error)) {
+                                    &contentChanged, error)) {
         return false;
     }
     script = m_repository.find(id);
@@ -353,15 +357,18 @@ bool ScriptManager::saveContent(const QString& id, const QByteArray& sourceData,
             *error = QStringLiteral("脚本在保存过程中被删除");
         return false;
     }
+    const bool hadError = !script->lastError.isEmpty();
     script->lastError.clear();
-    if (script->remote()) {
+    if (contentChanged && script->remote()) {
         // Local edits diverge from the remote copy; force a conditional
         // download next time instead of assuming the cached validator.
         script->etag.clear();
         script->lastModified.clear();
     }
-    saveCatalog(nullptr);
-    emit scriptUpdated(id);
+    if (contentChanged || hadError)
+        saveCatalog(nullptr);
+    if (contentChanged)
+        emit scriptUpdated(id);
     emit operationSucceeded(QStringLiteral("脚本「%1」已保存").arg(script->name));
     return true;
 }
@@ -389,11 +396,12 @@ bool ScriptManager::renameScript(const QString& id, const QString& name, QString
             return false;
         }
     }
+    if (script->name == trimmed)
+        return true;
     script->name = trimmed;
     script->updatedAt = QDateTime::currentDateTimeUtc();
     if (!saveCatalog(error))
         return false;
-    emit scriptUpdated(id);
     emit operationSucceeded(QStringLiteral("脚本名称已更新"));
     return true;
 }
@@ -505,7 +513,6 @@ bool ScriptManager::setAutoUpdate(const QString& id, bool enabled, QString* erro
     script->autoUpdate = enabled;
     if (!saveCatalog(error))
         return false;
-    emit changed();
     return true;
 }
 
@@ -520,7 +527,6 @@ bool ScriptManager::setUpdateInterval(const QString& id, int hours, QString* err
     script->updateIntervalHours = qBound(1, hours, 24 * 30);
     if (!saveCatalog(error))
         return false;
-    emit changed();
     return true;
 }
 
@@ -548,7 +554,6 @@ bool ScriptManager::setExpectedSha256(const QString& id, const QString& hash, QS
     }
     if (!saveCatalog(error))
         return false;
-    emit changed();
     emit operationSucceeded(trimmed.isEmpty() ? QStringLiteral("已清除脚本哈希固定")
                                                : QStringLiteral("已保存脚本哈希固定值"));
     return true;
@@ -570,7 +575,6 @@ bool ScriptManager::setTrusted(const QString& id, bool trusted, QString* error)
     script->trusted = trusted;
     if (!saveCatalog(error))
         return false;
-    emit changed();
     return true;
 }
 
@@ -732,7 +736,6 @@ bool ScriptManager::updateSettings(const ScriptSettings& settings, QString* erro
     if (!saveCatalog(error))
         return false;
     m_logs.setCapacity(settings.logRetention);
-    emit changed();
     return true;
 }
 
@@ -1069,22 +1072,25 @@ void ScriptManager::recordPipelineResult(const ScriptPipelineResult& result,
                                          const QString& profileName)
 {
     for (const ScriptStepResult& step : result.steps) {
-        m_logs.recordRun(profileName, step);
-        emitLogTail();
+        const int added = m_logs.recordRun(profileName, step);
+        emitLogTail(added);
         if (result.ok && step.ok)
             m_pendingVerification.remove(step.scriptId);
     }
     if (!result.ok && !result.error.isEmpty() && result.steps.isEmpty()) {
         m_logs.append(ScriptLogLevel::Error, QString(), QString(), result.error);
-        emitLogTail();
+        emitLogTail(1);
     }
 }
 
-void ScriptManager::emitLogTail()
+void ScriptManager::emitLogTail(int count)
 {
     const QVector<ScriptLogEntry> entries = m_logs.entries();
-    if (!entries.isEmpty())
-        emit logAdded(entries.last());
+    if (entries.isEmpty() || count <= 0)
+        return;
+    const int start = qMax(0, entries.size() - count);
+    for (int i = start; i < entries.size(); ++i)
+        emit logAdded(entries.at(i));
 }
 
 void ScriptManager::confirmPendingVersions()

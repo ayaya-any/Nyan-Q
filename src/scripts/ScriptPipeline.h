@@ -28,6 +28,7 @@ public:
         ScriptSettings scriptSettings;
         bool applyClientSettings = true;
         bool stopOnError = true;
+        bool computeDiff = true;
     };
 
     explicit ScriptPipeline(QObject* parent = nullptr);

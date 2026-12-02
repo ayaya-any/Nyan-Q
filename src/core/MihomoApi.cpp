@@ -3,6 +3,7 @@
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QUrlQuery>
@@ -16,14 +17,13 @@ constexpr int kDelayConcurrency = 8;
 MihomoApi::MihomoApi(QObject* parent)
     : QObject(parent)
 {
+    m_network.setProxy(QNetworkProxy::NoProxy);
     m_connectionsTimer.setInterval(2000);
     m_proxiesTimer.setInterval(3000);
-    m_rulesTimer.setInterval(15000);
     m_configTimer.setInterval(10000);
 
     connect(&m_connectionsTimer, &QTimer::timeout, this, &MihomoApi::fetchConnections);
     connect(&m_proxiesTimer, &QTimer::timeout, this, &MihomoApi::fetchProxies);
-    connect(&m_rulesTimer, &QTimer::timeout, this, &MihomoApi::fetchRules);
     connect(&m_configTimer, &QTimer::timeout, this, &MihomoApi::fetchConfig);
     setEndpoint(9090);
 }
@@ -45,13 +45,24 @@ void MihomoApi::setDelayTestUrl(const QString& url)
         m_delayTestUrl = url;
 }
 
-QUrl MihomoApi::makeUrl(const QString& path, const QUrlQuery& query) const
+QString MihomoApi::encodePathSegment(const QString& segment)
 {
-    QUrl url = m_base;
-    url.setPath(path, QUrl::DecodedMode);
+    return QString::fromLatin1(QUrl::toPercentEncoding(segment));
+}
+
+QUrl MihomoApi::buildEndpointUrl(const QUrl& base, const QString& encodedPath,
+                                 const QUrlQuery& query)
+{
+    QUrl url = base;
+    url.setPath(encodedPath, QUrl::StrictMode);
     if (!query.isEmpty())
         url.setQuery(query);
     return url;
+}
+
+QUrl MihomoApi::makeUrl(const QString& path, const QUrlQuery& query) const
+{
+    return buildEndpointUrl(m_base, path, query);
 }
 
 QNetworkRequest MihomoApi::makeRequest(const QString& path, const QUrlQuery& query) const
@@ -122,10 +133,11 @@ void MihomoApi::startPolling()
     fetchConnections();
     fetchRules();
     startTrafficStream();
-    m_connectionsTimer.start();
-    m_proxiesTimer.start();
-    m_rulesTimer.start();
-    m_configTimer.start();
+    if (!m_backgroundMode) {
+        m_connectionsTimer.start();
+        m_proxiesTimer.start();
+        m_configTimer.start();
+    }
 }
 
 void MihomoApi::stopPolling()
@@ -133,13 +145,40 @@ void MihomoApi::stopPolling()
     m_polling = false;
     m_connectionsTimer.stop();
     m_proxiesTimer.stop();
-    m_rulesTimer.stop();
     m_configTimer.stop();
     stopTrafficStream();
     cancelReload();
     m_delayQueue.clear();
     m_delayQueued.clear();
+    const QSet<QNetworkReply*> activeReplies = m_delayReplies;
+    m_delayReplies.clear();
+    for (QNetworkReply* reply : activeReplies) {
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
     m_delayActive = 0;
+}
+
+void MihomoApi::setBackgroundMode(bool background)
+{
+    if (m_backgroundMode == background)
+        return;
+    m_backgroundMode = background;
+    if (!m_polling)
+        return;
+    if (m_backgroundMode) {
+        m_connectionsTimer.stop();
+        m_proxiesTimer.stop();
+        m_configTimer.stop();
+    } else {
+        m_connectionsTimer.start();
+        m_proxiesTimer.start();
+        m_configTimer.start();
+        fetchConfig();
+        fetchProxies();
+        fetchConnections();
+    }
 }
 
 void MihomoApi::probe()
@@ -166,8 +205,12 @@ void MihomoApi::probe()
 
 void MihomoApi::fetchConfig()
 {
+    if (m_configInFlight)
+        return;
+    m_configInFlight = true;
     QNetworkReply* reply = get(QStringLiteral("/configs"));
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        m_configInFlight = false;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {
@@ -183,8 +226,12 @@ void MihomoApi::fetchConfig()
 
 void MihomoApi::fetchProxies()
 {
+    if (m_proxiesInFlight)
+        return;
+    m_proxiesInFlight = true;
     QNetworkReply* reply = get(QStringLiteral("/proxies"));
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        m_proxiesInFlight = false;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {
@@ -201,8 +248,12 @@ void MihomoApi::fetchProxies()
 
 void MihomoApi::fetchConnections()
 {
+    if (m_connectionsInFlight)
+        return;
+    m_connectionsInFlight = true;
     QNetworkReply* reply = get(QStringLiteral("/connections"));
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        m_connectionsInFlight = false;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {
@@ -222,8 +273,12 @@ void MihomoApi::fetchConnections()
 
 void MihomoApi::fetchRules()
 {
+    if (m_rulesInFlight)
+        return;
+    m_rulesInFlight = true;
     QNetworkReply* reply = get(QStringLiteral("/rules"));
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        m_rulesInFlight = false;
         const QByteArray body = reply->readAll();
         const QString error = replyError(reply, body);
         if (!error.isEmpty()) {
@@ -382,7 +437,7 @@ void MihomoApi::selectProxy(const QString& group, const QString& proxy)
 {
     QJsonObject body;
     body.insert(QStringLiteral("name"), proxy);
-    sendJson("PUT", QStringLiteral("/proxies/") + group, body,
+    sendJson("PUT", QStringLiteral("/proxies/") + encodePathSegment(group), body,
              QStringLiteral("切换节点到 %1").arg(proxy));
 }
 
@@ -407,9 +462,15 @@ void MihomoApi::pumpDelayQueue()
         QUrlQuery query;
         query.addQueryItem(QStringLiteral("timeout"), QStringLiteral("5000"));
         query.addQueryItem(QStringLiteral("url"), m_delayTestUrl);
-        QNetworkReply* reply =
-            get(QStringLiteral("/proxies/") + name + QStringLiteral("/delay"), query);
+        QNetworkReply* reply = get(
+            QStringLiteral("/proxies/") + encodePathSegment(name) + QStringLiteral("/delay"),
+            query);
+        m_delayReplies.insert(reply);
         connect(reply, &QNetworkReply::finished, this, [this, reply, name] {
+            if (!m_delayReplies.remove(reply)) {
+                reply->deleteLater();
+                return;
+            }
             const QByteArray body = reply->readAll();
             const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
             int delay = -1;
@@ -420,7 +481,7 @@ void MihomoApi::pumpDelayQueue()
             } else if (body.contains("timeout") || reply->error() == QNetworkReply::TimeoutError) {
                 delay = 0;
             }
-            --m_delayActive;
+            m_delayActive = qMax(0, m_delayActive - 1);
             finishDelay(name, delay);
             reply->deleteLater();
             QTimer::singleShot(20, this, &MihomoApi::pumpDelayQueue);
@@ -436,7 +497,7 @@ void MihomoApi::finishDelay(const QString& name, int delay)
 
 void MihomoApi::closeConnection(const QString& id)
 {
-    sendJson("DELETE", QStringLiteral("/connections/") + id, {},
+    sendJson("DELETE", QStringLiteral("/connections/") + encodePathSegment(id), {},
              QStringLiteral("关闭连接"));
 }
 

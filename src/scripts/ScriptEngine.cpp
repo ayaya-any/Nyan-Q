@@ -946,8 +946,10 @@ ScriptExecutionResult ScriptEngine::execute(const ScriptExecutionRequest& reques
     result.status = ScriptRunStatus::Success;
     result.config = std::move(output);
     result.logs = state.logs;
-    const nq::yaml::DiffResult diff = nq::yaml::diff(request.config, result.config);
-    result.changed = !diff.entries.isEmpty();
+    if (request.computeDiff) {
+        result.diff = nq::yaml::diff(request.config, result.config);
+        result.changed = !result.diff.entries.isEmpty();
+    }
     result.durationMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
     return result;

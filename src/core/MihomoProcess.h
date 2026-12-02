@@ -41,6 +41,7 @@ private:
     void consumeOutput(bool flush = false);
     void forwardLine(const QString& line);
     void pollServiceStatus();
+    void handleServiceStatusResult(quint64 generation, QJsonObject status, QString error);
     void verifyServiceKernel();
     void cancelServiceProbe();
     void closeServiceProcessHandle();
@@ -75,4 +76,6 @@ private:
     void* m_serviceProcessHandle = nullptr;
     QElapsedTimer m_serviceWarningTimer;
     QElapsedTimer m_serviceVerificationLogTimer;
+    bool m_servicePollInFlight = false;
+    quint64 m_servicePollGeneration = 0;
 };

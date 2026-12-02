@@ -21,8 +21,9 @@ public:
     void append(ScriptLogLevel level, const QString& scriptId, const QString& scriptName,
                 const QString& message);
     void append(const ScriptLogEntry& entry);
+    void appendBatch(const QVector<ScriptLogEntry>& batch);
 
-    void recordRun(const QString& profileName, const ScriptStepResult& step);
+    int recordRun(const QString& profileName, const ScriptStepResult& step);
     void recordUpdate(const ScriptUpdateResult& update);
 
     QVector<ScriptLogEntry> entries() const { return m_entries; }

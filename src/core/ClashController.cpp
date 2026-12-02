@@ -260,6 +260,10 @@ void ClashController::wire()
     connect(&m_profiles, &ProfileStore::profileUpdated, this, [this](const QString& id) {
         m_scripts.checkUpdatesForProfile(id, false);
     });
+    connect(&m_profiles, &ProfileStore::profileRenamed, this, [this](const QString& id) {
+        if (id == m_profiles.activeId())
+            emit activeProfileChanged();
+    });
     connect(&m_profiles, &ProfileStore::changed, this, [this] { pruneScriptBindings(); });
     connect(&m_composer, &nq::scripts::ConfigComposer::finished, this,
             &ClashController::handleComposerFinished);
@@ -442,6 +446,10 @@ void ClashController::initialize(bool demo, bool ephemeral)
     m_api.setSecret(m_settings.secret);
     m_api.setDelayTestUrl(m_settings.delayTestUrl);
     m_updater.setEtag(m_settings.updateEtag);
+    if (!m_demo && !m_ephemeral) {
+        m_updater.setReleaseCachePath(
+            QDir(AppPaths::updatesDir()).filePath(QStringLiteral("latest-release.json")));
+    }
 
     if (!m_demo && !m_ephemeral) {
         QString launchError;
@@ -1153,6 +1161,25 @@ void ClashController::clearTransientState()
     emit statsChanged(m_stats);
 }
 
+void ClashController::setTheme(const QString& theme)
+{
+    const QString normalized = (theme == QStringLiteral("light") || theme == QStringLiteral("system"))
+                                   ? theme
+                                   : QStringLiteral("dark");
+    if (m_settings.theme == normalized)
+        return;
+    m_settings.theme = normalized;
+    if (!m_demo && !m_ephemeral)
+        m_settingsStore.save(m_settings);
+    emit settingsChanged();
+}
+
+void ClashController::setWindowVisible(bool visible)
+{
+    m_api.setBackgroundMode(!visible);
+    m_networkProbe.setBackgroundMode(!visible);
+}
+
 void ClashController::setMode(const QString& mode)
 {
     const QString normalized = mode.toLower();
@@ -1302,6 +1329,8 @@ bool ClashController::updateSettings(const cq::AppSettings& settings, bool resta
     m_settings = next;
     m_mode = next.mode;
     m_settingsStore.save(m_settings);
+    if (!m_settings.appLogToFile)
+        closeLogFile();
     m_api.setEndpoint(m_settings.controllerPort);
     m_api.setSecret(m_settings.secret);
     m_api.setDelayTestUrl(m_settings.delayTestUrl);
@@ -1988,15 +2017,22 @@ QString ClashController::activeProfileName() const
 
 cq::LogLevel ClashController::parseLogLevel(const QString& raw)
 {
-    const QString lower = raw.toLower();
-    if (lower.contains(QStringLiteral("level=error")) ||
+    const QString trimmed = raw.trimmed();
+    const QString lower = trimmed.toLower();
+    if (lower.startsWith(QStringLiteral("error\t")) ||
+        lower.startsWith(QStringLiteral("fatal\t")) ||
+        lower.contains(QStringLiteral("level=error")) ||
         lower.contains(QStringLiteral("level=fatal")) ||
         lower.contains(QStringLiteral("\"level\":\"error\"")))
         return cq::LogLevel::Error;
-    if (lower.contains(QStringLiteral("level=warn")) ||
+    if (lower.startsWith(QStringLiteral("warning\t")) ||
+        lower.startsWith(QStringLiteral("warn\t")) ||
+        lower.contains(QStringLiteral("level=warn")) ||
         lower.contains(QStringLiteral("\"level\":\"warn")))
         return cq::LogLevel::Warning;
-    if (lower.contains(QStringLiteral("level=debug")) ||
+    if (lower.startsWith(QStringLiteral("debug\t")) ||
+        lower.startsWith(QStringLiteral("trace\t")) ||
+        lower.contains(QStringLiteral("level=debug")) ||
         lower.contains(QStringLiteral("level=trace")) ||
         lower.contains(QStringLiteral("\"level\":\"debug\"")))
         return cq::LogLevel::Debug;
@@ -2006,6 +2042,11 @@ cq::LogLevel ClashController::parseLogLevel(const QString& raw)
 QString ClashController::cleanCoreMessage(const QString& raw)
 {
     QString message = raw.trimmed();
+    static const QRegularExpression tabPrefixRe(
+        QStringLiteral("^(?:trace|debug|info|warn|warning|error|fatal)\\t+"),
+        QRegularExpression::CaseInsensitiveOption);
+    message.remove(tabPrefixRe);
+
     if (message.startsWith(QLatin1Char('{'))) {
         const QJsonObject object = QJsonDocument::fromJson(message.toUtf8()).object();
         const QString jsonMessage = object.value(QStringLiteral("msg")).toString();
@@ -2033,7 +2074,12 @@ void ClashController::logCoreLine(const QString& raw)
     if (raw.trimmed().isEmpty())
         return;
     const cq::LogLevel level = parseLogLevel(raw);
-    log(level, cleanCoreMessage(raw));
+    const QString cleaned = cleanCoreMessage(raw);
+    if (cleaned.isEmpty())
+        return;
+    // Mihomo core logs are already filtered by m_settings.logLevel; do not drop
+    // core debug/warning lines based on the separate appLogLevel setting.
+    appendLogEntry(level, cleaned);
 }
 
 void ClashController::log(cq::LogLevel level, const QString& message)
@@ -2042,6 +2088,11 @@ void ClashController::log(cq::LogLevel level, const QString& message)
         return;
     if (static_cast<int>(level) < appLogThreshold(m_settings.appLogLevel))
         return;
+    appendLogEntry(level, message);
+}
+
+void ClashController::appendLogEntry(cq::LogLevel level, const QString& message)
+{
     cq::LogEntry entry;
     entry.time = QDateTime::currentDateTime();
     entry.level = level;
@@ -2053,13 +2104,41 @@ void ClashController::log(cq::LogLevel level, const QString& message)
     emit logAdded(entry);
 }
 
+void ClashController::rotateLogFileIfNeeded()
+{
+    constexpr qint64 kMaxLogFileBytes = 2 * 1024 * 1024;
+    if (m_logFile.isOpen() && m_logFileBytes < kMaxLogFileBytes)
+        return;
+
+    const QString path = AppPaths::logFile();
+    const qint64 currentSize = m_logFile.isOpen() ? m_logFileBytes : QFileInfo(path).size();
+    if (currentSize >= kMaxLogFileBytes) {
+        closeLogFile();
+        QFile::remove(path + QStringLiteral(".1"));
+        QFile::rename(path, path + QStringLiteral(".1"));
+    }
+}
+
+void ClashController::closeLogFile()
+{
+    if (m_logFile.isOpen()) {
+        m_logFile.flush();
+        m_logFile.close();
+    }
+    m_logFileBytes = 0;
+}
+
 void ClashController::appendLogFile(const cq::LogEntry& entry)
 {
     if (!m_settings.appLogToFile)
         return;
-    QFile file(AppPaths::logFile());
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
-        return;
+    rotateLogFileIfNeeded();
+    if (!m_logFile.isOpen()) {
+        m_logFile.setFileName(AppPaths::logFile());
+        if (!m_logFile.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+            return;
+        m_logFileBytes = m_logFile.size();
+    }
     const char* level = "INFO";
     switch (entry.level) {
     case cq::LogLevel::Debug:
@@ -2074,10 +2153,14 @@ void ClashController::appendLogFile(const cq::LogEntry& entry)
     default:
         break;
     }
-    const QString line = QStringLiteral("[%1] [%2] %3\n")
-                             .arg(entry.time.toString(Qt::ISODate), QString::fromLatin1(level),
-                                  entry.message);
-    file.write(line.toUtf8());
+    const QByteArray bytes =
+        QStringLiteral("[%1] [%2] %3\n")
+            .arg(entry.time.toString(Qt::ISODate), QString::fromLatin1(level), entry.message)
+            .toUtf8();
+    const qint64 written = m_logFile.write(bytes);
+    if (written > 0)
+        m_logFileBytes += written;
+    m_logFile.flush();
 }
 
 void ClashController::shutdown()
@@ -2098,6 +2181,7 @@ void ClashController::shutdown()
     m_configReloadTimer.stop();
     m_subscriptionTimer.stop();
     m_updateTimer.stop();
+    closeLogFile();
     m_updater.shutdown();
     m_demoTimer.stop();
     m_memoryTimer.stop();

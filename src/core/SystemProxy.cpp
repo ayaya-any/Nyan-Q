@@ -14,6 +14,17 @@ QString internetSettingsPath()
         "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
 }
 #endif
+
+bool isLoopbackProxyServer(const QString& server)
+{
+    const QString lower = server.trimmed().toLower();
+    return lower == QStringLiteral("127.0.0.1") ||
+           lower == QStringLiteral("localhost") ||
+           lower.startsWith(QStringLiteral("127.0.0.1:")) ||
+           lower.startsWith(QStringLiteral("localhost:")) ||
+           lower.contains(QStringLiteral("=127.0.0.1:")) ||
+           lower.contains(QStringLiteral("=localhost:"));
+}
 }  // namespace
 
 SystemProxy::SystemProxy(QObject* parent)
@@ -47,6 +58,17 @@ void SystemProxy::captureOriginal()
     m_originalEnable = settings.value(QStringLiteral("ProxyEnable"));
     m_originalServer = settings.value(QStringLiteral("ProxyServer"));
     m_originalOverride = settings.value(QStringLiteral("ProxyOverride"));
+    if (m_hadEnable && m_originalEnable.toInt() != 0 &&
+        isLoopbackProxyServer(m_originalServer.toString())) {
+        // A leftover loopback proxy from a prior crash/unclean exit should not be
+        // treated as the user's original proxy, otherwise disabling Nyan-Q would
+        // leave Windows pointed at a dead local port.
+        m_originalEnable = 0;
+        m_hadServer = false;
+        m_originalServer.clear();
+        m_hadOverride = false;
+        m_originalOverride.clear();
+    }
     m_captured = true;
 #endif
 }
@@ -111,6 +133,14 @@ bool SystemProxy::enable(int port, QString* error)
 bool SystemProxy::disable(QString* error)
 {
     if (!m_captured) {
+        if (isEnabled()) {
+            if (!applyRegistry(false, {}, {}, error))
+                return false;
+            m_applied = false;
+            m_port = 0;
+            emit stateChanged(false);
+            return true;
+        }
         if (error)
             *error = QStringLiteral("没有可恢复的系统代理状态");
         return false;

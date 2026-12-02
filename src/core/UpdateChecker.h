@@ -39,6 +39,7 @@ public:
     void setProxyPort(int port);
     void setEtag(const QString& etag);
     QString etag() const { return m_etag; }
+    void setReleaseCachePath(const QString& filePath);
 
     bool isChecking() const { return m_checking; }
     bool isDownloading() const
@@ -95,6 +96,10 @@ private:
 
     void startChecksumsRequest(bool useProxy);
     void finishChecksumsReply(QNetworkReply* reply, bool usedProxy);
+    void verifyExistingInstallerAsync();
+    void handleExistingInstallerVerified(quint64 generation, const QString& hash, qint64 size);
+    void loadReleaseCache();
+    void saveReleaseCache(const QByteArray& rawJson) const;
     void startAssetDownload(bool useProxy);
     void handleAssetReadyRead();
     void finishAssetReply(QNetworkReply* reply, bool usedProxy);
@@ -110,6 +115,8 @@ private:
     bool m_portableMode = false;
     int m_proxyPort = 0;
     QString m_etag;
+    QString m_releaseCachePath;
+    QByteArray m_cachedReleaseJson;
 
     QNetworkAccessManager m_proxyNetwork;
     QNetworkAccessManager m_directNetwork;
@@ -134,4 +141,5 @@ private:
     QNetworkReply* m_assetReply = nullptr;
     QFile m_partFile;
     std::unique_ptr<QCryptographicHash> m_hasher;
+    quint64 m_verifyGeneration = 0;
 };

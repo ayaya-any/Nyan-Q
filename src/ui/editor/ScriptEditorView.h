@@ -7,6 +7,7 @@
 class ClashController;
 class CodeEditor;
 class M3Button;
+class M3IconButton;
 class M3Pill;
 class M3Switch;
 class QLabel;
@@ -39,6 +40,7 @@ private:
     void wire();
     void loadContent();
     void saveContent();
+    void revertContent();
     void commitName();
     void testScript();
     void openBindings();
@@ -47,16 +49,23 @@ private:
     void checkUpdate();
     void refreshMeta();
     void updateModifiedState();
+    void updateDiagnosticsStyle();
     void setFeedback(const QString& message, bool error = false);
-    void showFindBar();
+    void showFindBar(bool replace);
     void hideFindBar();
     void findNext(bool backward);
+    void replaceOne();
+    void replaceAll();
     void applyExpectedHash();
 
     ClashController* m_controller = nullptr;
     QString m_scriptId;
     QByteArray m_originalText;
     bool m_loading = false;
+    bool m_readError = false;
+    bool m_feedbackError = false;
+    int m_diagErrors = 0;
+    int m_diagWarnings = 0;
 
     CodeEditor* m_editor = nullptr;
     QLineEdit* m_nameEdit = nullptr;
@@ -67,6 +76,7 @@ private:
     M3Pill* m_sourcePill = nullptr;
     M3Pill* m_trustPill = nullptr;
     M3Pill* m_modifiedPill = nullptr;
+    QWidget* m_remoteSection = nullptr;
     QLabel* m_urlLabel = nullptr;
     QLabel* m_hashLabel = nullptr;
     QLabel* m_updatedLabel = nullptr;
@@ -74,8 +84,14 @@ private:
     QLabel* m_feedback = nullptr;
     QLabel* m_cursorLabel = nullptr;
     QLabel* m_statsLabel = nullptr;
+    QLabel* m_issueLabel = nullptr;
     M3Button* m_saveButton = nullptr;
+    M3Button* m_revertButton = nullptr;
     M3Button* m_updateButton = nullptr;
+    M3IconButton* m_quickSaveButton = nullptr;
     QWidget* m_findBar = nullptr;
     QLineEdit* m_findEdit = nullptr;
+    QLineEdit* m_replaceEdit = nullptr;
+    M3Button* m_replaceButton = nullptr;
+    M3Button* m_replaceAllButton = nullptr;
 };

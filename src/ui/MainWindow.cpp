@@ -33,6 +33,7 @@
 #include <QDir>
 #include <QFile>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
@@ -366,9 +367,12 @@ void MainWindow::closeConfigEditor()
 {
     if (!m_editorView)
         return;
-    m_bodyStack->setCurrentIndex(0);
-    m_editorView->deleteLater();
+    ConfigEditorView* editor = m_editorView;
     m_editorView = nullptr;
+    editor->disconnect(this);
+    m_bodyStack->setCurrentIndex(0);
+    m_bodyStack->removeWidget(editor);
+    editor->deleteLater();
     m_stack->setCurrentIndex(m_editorReturnPage);
     m_sidebar->setCurrentPage(m_editorReturnPage);
 }
@@ -405,9 +409,12 @@ void MainWindow::closeScriptEditor()
 {
     if (!m_scriptEditorView)
         return;
-    m_bodyStack->setCurrentIndex(0);
-    m_scriptEditorView->deleteLater();
+    ScriptEditorView* editor = m_scriptEditorView;
     m_scriptEditorView = nullptr;
+    editor->disconnect(this);
+    m_bodyStack->setCurrentIndex(0);
+    m_bodyStack->removeWidget(editor);
+    editor->deleteLater();
     m_stack->setCurrentIndex(m_editorReturnPage);
     m_sidebar->setCurrentPage(m_editorReturnPage);
     if (m_scriptsPage)
@@ -795,6 +802,7 @@ void MainWindow::closeEvent(QCloseEvent* event)
     }
 
     if (!ensureEditorClosable()) {
+        m_forceQuit = false;
         event->ignore();
         return;
     }
@@ -813,6 +821,8 @@ void MainWindow::changeEvent(QEvent* event)
         layoutResizeHandles();
         if (isVisible())
             m_snackbar->reposition();
+        if (m_controller)
+            m_controller->setWindowVisible(isVisible() && !isMinimized());
     }
     QMainWindow::changeEvent(event);
 }
@@ -901,6 +911,8 @@ void MainWindow::showEvent(QShowEvent* event)
         m_centered = true;
     if (m_snackbar)
         m_snackbar->raise();
+    if (m_controller)
+        m_controller->setWindowVisible(!isMinimized());
     if (!m_themeRefreshedOnShow) {
         m_themeRefreshedOnShow = true;
         // The frameless title bar can be polished before the first theme
@@ -911,6 +923,13 @@ void MainWindow::showEvent(QShowEvent* event)
                 m_titleBar->update();
         });
     }
+}
+
+void MainWindow::hideEvent(QHideEvent* event)
+{
+    QMainWindow::hideEvent(event);
+    if (m_controller)
+        m_controller->setWindowVisible(false);
 }
 
 bool MainWindow::nativeEvent(const QByteArray& eventType, void* message, qintptr* result)

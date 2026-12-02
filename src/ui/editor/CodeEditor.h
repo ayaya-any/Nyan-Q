@@ -45,6 +45,7 @@ signals:
     void diagnosticsChanged(int errors, int warnings);
 
 protected:
+    bool viewportEvent(QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
 
@@ -72,6 +73,7 @@ private:
     QListWidget* m_completionPopup = nullptr;
     QSyntaxHighlighter* m_highlighter = nullptr;
     QTimer* m_diagnosticTimer = nullptr;
+    QTimer* m_completionTimer = nullptr;
     const nq::lang::LanguageProvider* m_provider = nullptr;
     QString m_documentPath;
     QVector<nq::lang::Diagnostic> m_diagnostics;

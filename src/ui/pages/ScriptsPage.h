@@ -53,4 +53,5 @@ private:
     QVBoxLayout* m_listLayout = nullptr;
     QLabel* m_countLabel = nullptr;
     QLabel* m_feedback = nullptr;
+    bool m_feedbackError = false;
 };

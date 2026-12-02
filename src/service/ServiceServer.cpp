@@ -6,10 +6,17 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QPointer>
+#include <QTimer>
 
 #include <utility>
 
 namespace nq::service {
+
+namespace {
+constexpr qsizetype kMaxRequestBytes = 64 * 1024;
+constexpr int kClientTimeoutMs = 5000;
+}  // namespace
 
 ServiceServer::ServiceServer(QString token, ServiceRuntime* runtime, QObject* parent)
     : QObject(parent)
@@ -49,6 +56,13 @@ void ServiceServer::acceptConnection()
         if (!socket)
             continue;
         m_buffers.insert(socket, {});
+        QPointer<QLocalSocket> guardedSocket(socket);
+        QTimer::singleShot(kClientTimeoutMs, socket, [this, guardedSocket] {
+            if (!guardedSocket || !m_buffers.contains(guardedSocket))
+                return;
+            m_buffers.remove(guardedSocket);
+            guardedSocket->abort();
+        });
         connect(socket, &QLocalSocket::readyRead, this, [this, socket] { readClient(socket); });
         connect(socket, &QLocalSocket::disconnected, this, [this, socket] {
             m_buffers.remove(socket);
@@ -61,11 +75,26 @@ void ServiceServer::acceptConnection()
 
 void ServiceServer::readClient(QLocalSocket* socket)
 {
-    QByteArray& buffer = m_buffers[socket];
-    buffer.append(socket->readAll());
-    const int newline = buffer.indexOf('\n');
-    if (newline < 0)
+    if (!m_buffers.contains(socket))
         return;
+    QByteArray& buffer = m_buffers[socket];
+    const qsizetype remaining = kMaxRequestBytes + 1 - buffer.size();
+    if (remaining > 0)
+        buffer.append(socket->read(remaining));
+    const int newline = buffer.indexOf('\n');
+    if (newline < 0) {
+        if (buffer.size() > kMaxRequestBytes) {
+            m_buffers.remove(socket);
+            QJsonObject response;
+            response.insert(QStringLiteral("protocol"), kProtocolVersion);
+            response.insert(QStringLiteral("ok"), false);
+            response.insert(QStringLiteral("error"), QStringLiteral("请求体过大"));
+            socket->write(QJsonDocument(response).toJson(QJsonDocument::Compact) + '\n');
+            socket->flush();
+            socket->disconnectFromServer();
+        }
+        return;
+    }
 
     const QByteArray request = buffer.left(newline);
     m_buffers.remove(socket);

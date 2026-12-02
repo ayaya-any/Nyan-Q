@@ -13,10 +13,13 @@
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QScrollBar>
+#include <QShowEvent>
 #include <QTextCharFormat>
 #include <QTextCursor>
 #include <QUrl>
 #include <QVBoxLayout>
+
+#include <array>
 
 LogsPage::LogsPage(ClashController* controller, QWidget* parent)
     : QWidget(parent)
@@ -98,6 +101,9 @@ void LogsPage::buildUi()
             [this](int, const QString&) { rebuild(); });
     connect(clear, &QAbstractButton::clicked, this, [this] {
         m_entries.clear();
+        for (int& c : m_levelCounts)
+            c = 0;
+        m_dirtyView = false;
         m_view->clear();
         updateCount();
     });
@@ -113,14 +119,26 @@ void LogsPage::buildUi()
 void LogsPage::wire()
 {
     connect(m_controller, &ClashController::logAdded, this, [this](const cq::LogEntry& entry) {
-        m_entries.append(entry);
-        if (m_entries.size() > 3000)
-            m_entries.remove(0, m_entries.size() - 3000);
+        m_entries.push_back(entry);
+        ++m_levelCounts[levelBucket(entry.level)];
+        while (m_entries.size() > 3000) {
+            --m_levelCounts[levelBucket(m_entries.front().level)];
+            m_entries.pop_front();
+        }
+        if (!isVisible()) {
+            m_dirtyView = true;
+            return;
+        }
         if (accepts(entry.level))
             appendEntry(entry);
         updateCount();
     });
-    connect(&Theme::instance(), &Theme::changed, this, &LogsPage::rebuild);
+    connect(&Theme::instance(), &Theme::changed, this, [this] {
+        if (isVisible())
+            rebuild();
+        else
+            m_dirtyView = true;
+    });
     connect(m_controller, &ClashController::stateChanged, this, [this](cq::CoreState state) {
         m_header->setSubtitle(
             state == cq::CoreState::Running
@@ -129,10 +147,48 @@ void LogsPage::wire()
     });
 }
 
+void LogsPage::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    if (m_dirtyView)
+        rebuild();
+}
+
 void LogsPage::refresh()
 {
-    m_entries = m_controller->logs();
-    rebuild();
+    m_entries.clear();
+    for (int& c : m_levelCounts)
+        c = 0;
+    const QVector<cq::LogEntry>& history = m_controller->logs();
+    for (const cq::LogEntry& entry : history) {
+        m_entries.push_back(entry);
+        ++m_levelCounts[levelBucket(entry.level)];
+    }
+    while (m_entries.size() > 3000) {
+        --m_levelCounts[levelBucket(m_entries.front().level)];
+        m_entries.pop_front();
+    }
+    if (isVisible())
+        rebuild();
+    else {
+        m_dirtyView = true;
+        updateCount();
+    }
+}
+
+int LogsPage::levelBucket(cq::LogLevel level)
+{
+    switch (level) {
+    case cq::LogLevel::Debug:
+        return 0;
+    case cq::LogLevel::Info:
+        return 1;
+    case cq::LogLevel::Warning:
+        return 2;
+    case cq::LogLevel::Error:
+        return 3;
+    }
+    return 1;
 }
 
 bool LogsPage::accepts(cq::LogLevel level) const
@@ -150,13 +206,9 @@ bool LogsPage::accepts(cq::LogLevel level) const
     }
 }
 
-void LogsPage::appendEntry(const cq::LogEntry& entry)
+void LogsPage::appendEntryToCursor(QTextCursor& cursor, const cq::LogEntry& entry)
 {
-    if (!m_view)
-        return;
     const Palette& p = pal();
-    QTextCursor cursor(m_view->document());
-    cursor.movePosition(QTextCursor::End);
 
     QTextCharFormat timeFormat;
     timeFormat.setForeground(Theme::alpha(p.onSurfaceVariant, 165));
@@ -192,24 +244,72 @@ void LogsPage::appendEntry(const cq::LogEntry& entry)
     QTextCharFormat messageFormat;
     messageFormat.setForeground(entry.level == cq::LogLevel::Error ? p.error : p.onSurface);
     cursor.insertText(entry.message + QLatin1Char('\n'), messageFormat);
+}
+
+void LogsPage::appendEntry(const cq::LogEntry& entry)
+{
+    if (!m_view)
+        return;
+    QTextCursor cursor(m_view->document());
+    cursor.movePosition(QTextCursor::End);
+    appendEntryToCursor(cursor, entry);
 
     if (!m_bulkUpdating && m_autoScroll->isChecked()) {
         m_view->verticalScrollBar()->setValue(m_view->verticalScrollBar()->maximum());
     }
-    if (!m_bulkUpdating)
-        updateCount();
 }
 
 void LogsPage::rebuild()
 {
     if (!m_view)
         return;
+    m_dirtyView = false;
     m_bulkUpdating = true;
+    m_view->setUpdatesEnabled(false);
     m_view->clear();
-    for (const cq::LogEntry& entry : m_entries) {
-        if (accepts(entry.level))
-            appendEntry(entry);
+
+    const Palette& p = pal();
+    QTextCharFormat timeFormat;
+    timeFormat.setForeground(Theme::alpha(p.onSurfaceVariant, 165));
+    timeFormat.setFontFamilies({QStringLiteral("Cascadia Mono"), QStringLiteral("Consolas")});
+
+    std::array<QTextCharFormat, 4> levelFormats;
+    std::array<QString, 4> levelTags = {
+        QStringLiteral("DEBUG  "),
+        QStringLiteral("INFO   "),
+        QStringLiteral("WARN   "),
+        QStringLiteral("ERROR  "),
+    };
+    const std::array<QColor, 4> levelColors = {
+        Theme::alpha(p.onSurfaceVariant, 190),
+        p.primary,
+        p.warning,
+        p.error,
+    };
+    for (int i = 0; i < 4; ++i) {
+        levelFormats[i].setForeground(levelColors[i]);
+        levelFormats[i].setFontWeight(QFont::DemiBold);
     }
+    QTextCharFormat normalMessage;
+    normalMessage.setForeground(p.onSurface);
+    QTextCharFormat errorMessage;
+    errorMessage.setForeground(p.error);
+
+    QTextCursor cursor(m_view->document());
+    cursor.beginEditBlock();
+    for (const cq::LogEntry& entry : m_entries) {
+        if (!accepts(entry.level))
+            continue;
+        const int bucket = levelBucket(entry.level);
+        cursor.insertText(entry.time.toString(QStringLiteral("HH:mm:ss")) + QStringLiteral("  "),
+                          timeFormat);
+        cursor.insertText(levelTags[bucket], levelFormats[bucket]);
+        cursor.insertText(entry.message + QLatin1Char('\n'),
+                          bucket == 3 ? errorMessage : normalMessage);
+    }
+    cursor.endEditBlock();
+
+    m_view->setUpdatesEnabled(true);
     m_bulkUpdating = false;
     if (m_autoScroll->isChecked())
         m_view->verticalScrollBar()->setValue(m_view->verticalScrollBar()->maximum());
@@ -218,10 +318,21 @@ void LogsPage::rebuild()
 
 void LogsPage::updateCount()
 {
+    const int filter = m_levelFilter ? m_levelFilter->currentIndex() : 0;
     int visible = 0;
-    for (const cq::LogEntry& entry : m_entries) {
-        if (accepts(entry.level))
-            ++visible;
+    switch (filter) {
+    case 1:
+        visible = m_levelCounts[1] + m_levelCounts[2] + m_levelCounts[3];
+        break;
+    case 2:
+        visible = m_levelCounts[2] + m_levelCounts[3];
+        break;
+    case 3:
+        visible = m_levelCounts[3];
+        break;
+    default:
+        visible = static_cast<int>(m_entries.size());
+        break;
     }
     m_countLabel->setText(QStringLiteral("%1 / %2 条").arg(visible).arg(m_entries.size()));
 }

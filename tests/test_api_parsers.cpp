@@ -11,6 +11,7 @@ private slots:
     void parsesProxyGroups();
     void skipsGlobalAndHiddenGroups();
     void parsesConnections();
+    void percentEncodesSlashInProxyEndpointUrl();
 };
 
 void ApiParsersTest::parsesProxyGroups()
@@ -121,6 +122,22 @@ void ApiParsersTest::parsesConnections()
     QCOMPARE(ipOnly.host, QStringLiteral("198.18.0.5:443"));
     QCOMPARE(ipOnly.destinationIp, QStringLiteral("198.18.0.5"));
     QVERIFY(ipOnly.dnsMode.isEmpty());
+}
+
+void ApiParsersTest::percentEncodesSlashInProxyEndpointUrl()
+{
+    const QString name = QStringLiteral("香港 IPLC / 01?x#y");
+    const QString encoded = MihomoApi::encodePathSegment(name);
+    QVERIFY(encoded.contains(QStringLiteral("%2F")));
+    QVERIFY(!encoded.contains(QLatin1Char('/')));
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("timeout"), QStringLiteral("5000"));
+    const QUrl url = MihomoApi::buildEndpointUrl(
+        QUrl(QStringLiteral("http://127.0.0.1:9090")),
+        QStringLiteral("/proxies/") + encoded + QStringLiteral("/delay"), query);
+    const QByteArray wire = url.toEncoded();
+    QVERIFY2(wire.contains("%2F"), wire.constData());
+    QVERIFY2(wire.endsWith("/delay?timeout=5000"), wire.constData());
 }
 
 QTEST_GUILESS_MAIN(ApiParsersTest)

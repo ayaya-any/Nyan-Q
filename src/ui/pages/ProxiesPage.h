@@ -36,6 +36,7 @@ signals:
 protected:
     bool event(QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
+    void showEvent(QShowEvent* event) override;
 
 private:
     void updateNodeHostHeight();
@@ -72,4 +73,5 @@ private:
     QString m_renderedGroup;
     QStringList m_renderedNodeKeys;
     QStringList m_chipNames;
+    bool m_pendingSync = false;
 };

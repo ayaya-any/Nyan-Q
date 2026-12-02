@@ -7,11 +7,16 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMetaObject>
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QRunnable>
+#include <QSaveFile>
+#include <QThreadPool>
 #include <QVersionNumber>
 
 #ifdef Q_OS_WIN
@@ -73,7 +78,14 @@ void UpdateChecker::setCurrentVersion(const QString& version)
 
 void UpdateChecker::setPortableMode(bool portable)
 {
+    if (m_portableMode == portable)
+        return;
     m_portableMode = portable;
+    if (!m_cachedReleaseJson.isEmpty()) {
+        cq::UpdateInfo reparsed;
+        if (parseReleaseJson(m_cachedReleaseJson, m_portableMode, &reparsed))
+            m_latestInfo = reparsed;
+    }
 }
 
 void UpdateChecker::setProxyPort(int port)
@@ -93,6 +105,54 @@ void UpdateChecker::setProxyPort(int port)
 void UpdateChecker::setEtag(const QString& etag)
 {
     m_etag = etag.trimmed();
+}
+
+void UpdateChecker::setReleaseCachePath(const QString& filePath)
+{
+    m_releaseCachePath = filePath.trimmed();
+    loadReleaseCache();
+}
+
+void UpdateChecker::loadReleaseCache()
+{
+    if (m_releaseCachePath.isEmpty())
+        return;
+    QFile file(m_releaseCachePath);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+    if (!doc.isObject())
+        return;
+    const QJsonObject root = doc.object();
+    const QString cachedEtag = root.value(QStringLiteral("etag")).toString().trimmed();
+    const QByteArray payload = root.value(QStringLiteral("payload")).toString().toUtf8();
+    if (payload.isEmpty())
+        return;
+    cq::UpdateInfo info;
+    if (!parseReleaseJson(payload, m_portableMode, &info))
+        return;
+    m_cachedReleaseJson = payload;
+    m_latestInfo = info;
+    if (m_etag.isEmpty() && !cachedEtag.isEmpty())
+        m_etag = cachedEtag;
+}
+
+void UpdateChecker::saveReleaseCache(const QByteArray& rawJson) const
+{
+    if (m_releaseCachePath.isEmpty() || rawJson.isEmpty())
+        return;
+    const QFileInfo info(m_releaseCachePath);
+    if (!info.absolutePath().isEmpty())
+        QDir().mkpath(info.absolutePath());
+    QJsonObject root;
+    root.insert(QStringLiteral("etag"), m_etag);
+    root.insert(QStringLiteral("payload"), QString::fromUtf8(rawJson));
+    QSaveFile file(m_releaseCachePath);
+    if (!file.open(QIODevice::WriteOnly))
+        return;
+    const QByteArray data = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    if (file.write(data) == data.size())
+        file.commit();
 }
 
 QString UpdateChecker::normalizeVersion(const QString& raw)
@@ -714,11 +774,11 @@ void UpdateChecker::finishCheckReply(QNetworkReply* reply, bool usedProxy)
         emit etagUpdated(m_etag);
     }
 
+    const QByteArray rawBody = reply->readAll();
     cq::UpdateInfo info;
     bool skippedNonRelease = false;
     QString parseError;
-    if (!parseReleaseJson(reply->readAll(), m_portableMode, &info, &skippedNonRelease,
-                          &parseError)) {
+    if (!parseReleaseJson(rawBody, m_portableMode, &info, &skippedNonRelease, &parseError)) {
         setChecking(false);
         if (skippedNonRelease) {
             m_availableUpdate = {};
@@ -730,7 +790,9 @@ void UpdateChecker::finishCheckReply(QNetworkReply* reply, bool usedProxy)
         return;
     }
 
+    m_cachedReleaseJson = rawBody;
     m_latestInfo = info;
+    saveReleaseCache(rawBody);
     setChecking(false);
     if (isNewerVersion(info.version, m_currentVersion)) {
         m_availableUpdate = info;
@@ -776,6 +838,7 @@ void UpdateChecker::downloadUpdate(const cq::UpdateInfo& info, const QString& de
     m_receivedBytes = 0;
     m_downloadWriteFailed = false;
     m_downloadWriteError.clear();
+    ++m_verifyGeneration;
 
     setDownloadState(DownloadState::FetchingChecksums);
     startChecksumsRequest(m_proxyPort > 0);
@@ -827,21 +890,72 @@ void UpdateChecker::finishChecksumsReply(QNetworkReply* reply, bool usedProxy)
     }
     m_expectedSha256 = expected;
 
-    // Reuse an already downloaded file if its SHA-256 already matches.
+    // Reuse an already downloaded file if its SHA-256 already matches (hash off UI thread).
     if (QFileInfo::exists(m_downloadedFilePath)) {
-        setDownloadState(DownloadState::Verifying);
-        const QString existingHash = fileSha256(m_downloadedFilePath);
-        if (!existingHash.isEmpty() && existingHash == m_expectedSha256) {
-            m_verifiedSha256 = existingHash;
-            const qint64 existingSize = QFileInfo(m_downloadedFilePath).size();
-            emit downloadProgress(existingSize, existingSize);
-            setDownloadState(DownloadState::Ready);
-            emit downloadReady(m_downloadedFilePath, m_verifiedSha256);
-            return;
-        }
-        QFile::remove(m_downloadedFilePath);
+        verifyExistingInstallerAsync();
+        return;
     }
 
+    setDownloadState(DownloadState::Downloading);
+    startAssetDownload(m_proxyPort > 0);
+}
+
+void UpdateChecker::verifyExistingInstallerAsync()
+{
+    setDownloadState(DownloadState::Verifying);
+    const quint64 generation = ++m_verifyGeneration;
+    const QString path = m_downloadedFilePath;
+    QPointer<UpdateChecker> self(this);
+
+    class HashTask final : public QRunnable {
+    public:
+        HashTask(QPointer<UpdateChecker> owner, quint64 gen, QString filePath)
+            : m_owner(owner)
+            , m_generation(gen)
+            , m_path(std::move(filePath))
+        {
+            setAutoDelete(true);
+        }
+
+        void run() override
+        {
+            const QString hash = UpdateChecker::fileSha256(m_path);
+            const qint64 size = QFileInfo(m_path).size();
+            if (!m_owner)
+                return;
+            QMetaObject::invokeMethod(
+                m_owner,
+                [owner = m_owner, gen = m_generation, hash, size] {
+                    if (owner)
+                        owner->handleExistingInstallerVerified(gen, hash, size);
+                },
+                Qt::QueuedConnection);
+        }
+
+    private:
+        QPointer<UpdateChecker> m_owner;
+        quint64 m_generation = 0;
+        QString m_path;
+    };
+
+    QThreadPool::globalInstance()->start(new HashTask(self, generation, path));
+}
+
+void UpdateChecker::handleExistingInstallerVerified(quint64 generation, const QString& hash,
+                                                    qint64 size)
+{
+    if (generation != m_verifyGeneration || m_downloadState != DownloadState::Verifying)
+        return;
+
+    if (!hash.isEmpty() && hash == m_expectedSha256) {
+        m_verifiedSha256 = hash;
+        emit downloadProgress(size, size);
+        setDownloadState(DownloadState::Ready);
+        emit downloadReady(m_downloadedFilePath, m_verifiedSha256);
+        return;
+    }
+
+    QFile::remove(m_downloadedFilePath);
     setDownloadState(DownloadState::Downloading);
     startAssetDownload(m_proxyPort > 0);
 }
@@ -983,6 +1097,7 @@ void UpdateChecker::cleanupPartFile()
 void UpdateChecker::cancelDownload()
 {
     const bool wasActive = isDownloading();
+    ++m_verifyGeneration;
     if (m_checksumsReply) {
         QNetworkReply* reply = m_checksumsReply;
         m_checksumsReply = nullptr;

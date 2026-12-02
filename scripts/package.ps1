@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Builds, tests and packages Nyan-Q for Windows x64.
@@ -192,12 +192,21 @@ try {
 
     $editorPreview = Join-Path $OutDir "package-editor-check.png"
     $editorProcess = Start-Process -FilePath (Join-Path $OutDir "Nyan-Q.exe") `
-        -ArgumentList @("--screenshot-editor", "`"$editorPreview`"") `
+        -ArgumentList @("--demo", "--screenshot-editor", "`"$editorPreview`"") `
         -WindowStyle Hidden -Wait -PassThru
     if ($editorProcess.ExitCode -ne 0 -or -not (Test-Path $editorPreview)) {
         throw "Packaged editor check failed (exit $($editorProcess.ExitCode))."
     }
     Remove-Item -LiteralPath $editorPreview -Force -ErrorAction SilentlyContinue
+
+    $scriptPreview = Join-Path $OutDir "package-script-check.png"
+    $scriptProcess = Start-Process -FilePath (Join-Path $OutDir "Nyan-Q.exe") `
+        -ArgumentList @("--demo", "--screenshot-script", "`"$scriptPreview`"") `
+        -WindowStyle Hidden -Wait -PassThru
+    if ($scriptProcess.ExitCode -ne 0 -or -not (Test-Path $scriptPreview)) {
+        throw "Packaged script editor check failed (exit $($scriptProcess.ExitCode))."
+    }
+    Remove-Item -LiteralPath $scriptPreview -Force -ErrorAction SilentlyContinue
 }
 finally {
     $env:Path = $savedPath

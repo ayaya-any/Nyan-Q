@@ -130,7 +130,6 @@ set(NYANQ_SOURCES
     src/main.cpp
 
     src/app/AppPaths.cpp
-    src/app/Elevation.cpp
     src/app/Fonts.cpp
     src/app/MenuStyler.cpp
     src/app/RoundedPopupFilter.cpp
@@ -159,7 +158,6 @@ set(NYANQ_SOURCES
 
     src/ui/widgets/MaterialWidgets.cpp
     src/ui/widgets/TrafficChart.cpp
-    src/ui/widgets/PowerOrb.cpp
     src/ui/widgets/ProxyNodeCard.cpp
     src/ui/widgets/ProfileCard.cpp
     src/ui/widgets/SiteLatencyTile.cpp

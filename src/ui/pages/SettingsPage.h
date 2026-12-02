@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QSet>
 #include <QWidget>
 
 class ClashController;
@@ -30,8 +31,8 @@ signals:
 private:
     void buildUi();
     void wire();
-    void refreshFromSettings();
-    void markDirty();
+    void refreshFromSettings(bool forceAll = true);
+    void markFieldEdited(QWidget* widget);
     void updateDirtyUi();
     void updateCoreInfo();
     void updateVersionInfo(const QString& statusOverride = {});
@@ -71,6 +72,7 @@ private:
     QLabel* m_updateStatusLabel = nullptr;
     M3IconButton* m_checkUpdateButton = nullptr;
     M3Button* m_restartCore = nullptr;
+    QSet<QWidget*> m_editedWidgets;
     bool m_dirty = false;
     bool m_syncing = false;
 };

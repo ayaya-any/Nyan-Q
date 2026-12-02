@@ -31,6 +31,7 @@ public:
     std::atomic<int> requests{0};
     std::atomic<int> starts{0};
     std::atomic<int> stops{0};
+    QString reportedVersion = QStringLiteral(NYANQ_VERSION);
 
     ~HelperFixture() override { quit(); wait(); }
 
@@ -64,7 +65,7 @@ public:
                         return;
                     }
                     QJsonObject response{{"ok", true}, {"protocol", 1},
-                                         {"version", NYANQ_VERSION},
+                                         {"version", reportedVersion},
                                          {"running", running.load()},
                                          {"pid", static_cast<double>(pid.load())},
                                          {"next", 0}, {"logs", QJsonArray{}}};
@@ -180,6 +181,15 @@ private slots:
         QString error;
         QVERIFY2(nq::service::ServiceClient::ping(&error), qPrintable(error));
         QCOMPARE(helper.requests.load(), 2);
+    }
+    void pingAcceptsOlderMinorVersionWithSameProtocol()
+    {
+        HelperFixture helper;
+        helper.reportedVersion = QStringLiteral("0.2.6");
+        helper.start();
+        QTRY_VERIFY(helper.ready.load());
+        QString error;
+        QVERIFY2(nq::service::ServiceClient::ping(&error), qPrintable(error));
     }
     void lostHelperKeepsLiveControllerAndReconnects()
     {

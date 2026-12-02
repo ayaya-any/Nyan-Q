@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string[]]$Assets,
     [Parameter(Mandatory)][string]$ChecksumsFile,
     [Parameter(Mandatory)][string]$OutputFile,
-    [string]$Repository = $env:GITHUB_REPOSITORY
+    [string]$Repository = $env:GITHUB_REPOSITORY,
+    [string]$QtVersion = $(if ($env:QT_VERSION) { $env:QT_VERSION } else { "6.12.0" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -97,6 +98,15 @@ if (Test-Path -LiteralPath $versionNotesPath) {
     $versionNotes = @(Get-Content -LiteralPath $versionNotesPath -Encoding utf8)
 }
 
+$fetchDepsPath = Join-Path $PSScriptRoot "fetch-deps.ps1"
+$mihomoVersion = "1.19.33"
+if (Test-Path -LiteralPath $fetchDepsPath) {
+    $fetchDepsContent = Get-Content -LiteralPath $fetchDepsPath -Raw -Encoding utf8
+    if ($fetchDepsContent -match '\$MihomoVersion\s*=\s*"([^"]+)"') {
+        $mihomoVersion = $Matches[1]
+    }
+}
+
 $lines = New-Object System.Collections.Generic.List[string]
 $lines.Add("# Nyan-Q $Tag")
 $lines.Add("")
@@ -106,8 +116,8 @@ $lines.Add("- 版本：``$Version``")
 $lines.Add("- 提交：``$commitHash``")
 $lines.Add("- 构建时间：$builtAt")
 $lines.Add("- 平台：Windows 10 / 11 x64")
-$lines.Add("- 构建：Qt 6.12.0、MSVC 2022、C++20")
-$lines.Add("- Mihomo：v1.19.33")
+$lines.Add("- 构建：Qt $QtVersion、MSVC 2022、C++20")
+$lines.Add("- Mihomo：v$mihomoVersion")
 $lines.Add("- 安装界面：简体中文")
 $lines.Add("")
 if ($versionNotes.Count -gt 0) {
@@ -163,7 +173,7 @@ $lines.Add("")
 $lines.Add("## 兼容性与说明")
 $lines.Add("")
 $lines.Add("- 仅支持 Windows 10 / 11 x64。")
-$lines.Add("- TUN 模式需要管理员权限；开启 TUN 或启动时检测到 TUN 已启用会请求 UAC 提权。")
+$lines.Add("- TUN 模式通过 Nyan-Q Helper 服务运行，首次开启 TUN 时请求一次 UAC 安装服务，后续启动无需重复提权。")
 $lines.Add("- 系统代理偏好会在应用重启、内核就绪后自动恢复。")
 $lines.Add("- 安装包由 Nyan Setup 生成，静态链接，不依赖 Inno Setup、.NET 或外部运行库。")
 $lines.Add("- 编辑器语言能力由内置 YAML / JavaScript 插件提供，不启动外部 LSP 进程。")

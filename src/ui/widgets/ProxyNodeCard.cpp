@@ -25,6 +25,10 @@ ProxyNodeCard::ProxyNodeCard(const cq::ProxyNode& node, bool selected, QWidget* 
 
 void ProxyNodeCard::setNode(const cq::ProxyNode& node, bool selected)
 {
+    if (m_selected == selected && m_node.name == node.name && m_node.type == node.type &&
+        m_node.delay == node.delay && m_node.udp == node.udp) {
+        return;
+    }
     m_node = node;
     m_selected = selected;
     refreshToolTip();
@@ -33,6 +37,8 @@ void ProxyNodeCard::setNode(const cq::ProxyNode& node, bool selected)
 
 void ProxyNodeCard::setDelay(int delay)
 {
+    if (m_node.delay == delay)
+        return;
     m_node.delay = delay;
     refreshToolTip();
     update();

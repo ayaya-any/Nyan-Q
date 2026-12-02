@@ -2,6 +2,7 @@
 
 #include "core/MihomoProcess.h"
 
+#include <QFile>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
@@ -23,12 +24,15 @@ public:
 private:
     void appendLog(const QString& line);
     void appendLogFile(const QString& line);
+    void closeLogFile();
 
     MihomoProcess m_process;
     QVector<QString> m_logs;
     quint64 m_logBase = 0;
     quint64 m_logNext = 0;
     QString m_logPath;
+    QFile m_logFile;
+    qint64 m_logFileBytes = 0;
     QString m_error;
     bool m_started = false;
 };

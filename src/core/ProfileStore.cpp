@@ -145,7 +145,11 @@ void ProfileStore::saveMetadata() const
     QSaveFile file(QDir(m_directory).filePath(QStringLiteral("profiles.json")));
     if (!file.open(QIODevice::WriteOnly))
         return;
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(payload) != payload.size()) {
+        file.cancelWriting();
+        return;
+    }
     file.commit();
 }
 
@@ -313,9 +317,7 @@ bool ProfileStore::renameProfile(const QString& id, const QString& name, QString
     profile.name = trimmed;
     saveMetadata();
     emit changed();
-    emit profileUpdated(id);
-    if (m_activeId == id)
-        emit activeChanged(id);
+    emit profileRenamed(id);
     emit operationSucceeded(QStringLiteral("配置名称已更新"));
     return true;
 }
@@ -603,9 +605,23 @@ void ProfileStore::beginDownload(PendingKind kind, const QString& profileId, con
     m_pending.requestedName = name;
     m_pending.url = url;
     m_pending.updateIntervalHours = normalizedUpdateInterval(updateIntervalHours);
+    m_pending.buffer.clear();
+    m_pending.sizeExceeded = false;
     m_pending.reply = m_network.get(request);
 
     QNetworkReply* reply = m_pending.reply;
+    connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
+        if (m_pending.reply != reply || m_pending.sizeExceeded)
+            return;
+        const qsizetype remaining = kMaxProfileSize + 1 - m_pending.buffer.size();
+        if (remaining > 0)
+            m_pending.buffer.append(reply->read(remaining));
+        if (m_pending.buffer.size() > kMaxProfileSize) {
+            m_pending.sizeExceeded = true;
+            m_pending.buffer.clear();
+            reply->abort();
+        }
+    });
     connect(reply, &QNetworkReply::finished, this, [this, reply] { finishDownload(reply); });
 }
 
@@ -616,7 +632,24 @@ void ProfileStore::finishDownload(QNetworkReply* reply)
         return;
     m_pending.reply = nullptr;
 
-    const QByteArray data = reply->readAll();
+    if (m_pending.sizeExceeded) {
+        m_pending.buffer.clear();
+        m_pending.sizeExceeded = false;
+        fail(QStringLiteral("配置文件超过 16 MB，已取消下载"));
+        return;
+    }
+    if (reply->bytesAvailable() > 0) {
+        const qsizetype remaining = kMaxProfileSize + 1 - m_pending.buffer.size();
+        if (remaining > 0)
+            m_pending.buffer.append(reply->read(remaining));
+        if (m_pending.buffer.size() > kMaxProfileSize) {
+            m_pending.buffer.clear();
+            fail(QStringLiteral("配置文件超过 16 MB，已取消下载"));
+            return;
+        }
+    }
+    const QByteArray data = std::move(m_pending.buffer);
+    m_pending.buffer.clear();
     const QVariant statusVariant = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute);
     const int status = statusVariant.toInt();
 
@@ -698,6 +731,8 @@ void ProfileStore::fail(const QString& message)
 {
     setBusy(false);
     m_pending.reply = nullptr;
+    m_pending.buffer.clear();
+    m_pending.sizeExceeded = false;
     emit operationFailed(message);
 }
 
@@ -706,6 +741,10 @@ void ProfileStore::importFile(const QString& path, const QString& name)
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         emit operationFailed(QStringLiteral("无法读取文件：%1").arg(file.errorString()));
+        return;
+    }
+    if (file.size() > kMaxProfileSize) {
+        emit operationFailed(QStringLiteral("配置文件超过 16 MB，无法导入"));
         return;
     }
     QByteArray data = file.readAll();

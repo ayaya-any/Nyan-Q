@@ -73,7 +73,16 @@ void ScriptLogManager::append(ScriptLogLevel level, const QString& scriptId,
 
 void ScriptLogManager::append(const ScriptLogEntry& entry)
 {
-    m_entries.append(entry);
+    appendBatch({entry});
+}
+
+void ScriptLogManager::appendBatch(const QVector<ScriptLogEntry>& batch)
+{
+    if (batch.isEmpty())
+        return;
+
+    for (const ScriptLogEntry& entry : batch)
+        m_entries.append(entry);
     while (m_entries.size() > m_capacity)
         m_entries.removeFirst();
 
@@ -87,14 +96,16 @@ void ScriptLogManager::append(const ScriptLogEntry& entry)
     QFile file(m_filePath);
     if (!file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
         return;
-    QJsonObject object;
-    object.insert(QStringLiteral("time"), entry.time.toString(Qt::ISODateWithMs));
-    object.insert(QStringLiteral("level"), logLevelLabel(entry.level));
-    object.insert(QStringLiteral("scriptId"), entry.scriptId);
-    object.insert(QStringLiteral("script"), entry.scriptName);
-    object.insert(QStringLiteral("message"), entry.message);
-    file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
-    file.write("\n");
+    for (const ScriptLogEntry& entry : batch) {
+        QJsonObject object;
+        object.insert(QStringLiteral("time"), entry.time.toString(Qt::ISODateWithMs));
+        object.insert(QStringLiteral("level"), logLevelLabel(entry.level));
+        object.insert(QStringLiteral("scriptId"), entry.scriptId);
+        object.insert(QStringLiteral("script"), entry.scriptName);
+        object.insert(QStringLiteral("message"), entry.message);
+        file.write(QJsonDocument(object).toJson(QJsonDocument::Compact));
+        file.write("\n");
+    }
 }
 
 void ScriptLogManager::rotateIfNeeded()
@@ -108,13 +119,15 @@ void ScriptLogManager::rotateIfNeeded()
     QFile::rename(m_filePath, backup);
 }
 
-void ScriptLogManager::recordRun(const QString& profileName, const ScriptStepResult& step)
+int ScriptLogManager::recordRun(const QString& profileName, const ScriptStepResult& step)
 {
     QString message;
     if (step.ok) {
-        message = QStringLiteral("执行成功 · %1 ms · 修改 %2 处")
-                      .arg(step.durationMs)
-                      .arg(step.diff.total);
+        message = step.diff.total > 0
+                      ? QStringLiteral("执行成功 · %1 ms · 修改 %2 处")
+                            .arg(step.durationMs)
+                            .arg(step.diff.total)
+                      : QStringLiteral("执行成功 · %1 ms").arg(step.durationMs);
     } else if (step.skipped) {
         message = QStringLiteral("执行失败但按策略跳过 · %1").arg(step.errorMessage);
     } else {
@@ -124,10 +137,31 @@ void ScriptLogManager::recordRun(const QString& profileName, const ScriptStepRes
     }
     if (!profileName.isEmpty())
         message = QStringLiteral("[%1] %2").arg(profileName, message);
-    append(step.ok ? ScriptLogLevel::Info : ScriptLogLevel::Error, step.scriptId, step.name,
-           message);
-    for (const ScriptLogLine& line : step.logs)
-        append(line.level, step.scriptId, step.name, line.message);
+
+    const QDateTime now = QDateTime::currentDateTime();
+    QVector<ScriptLogEntry> batch;
+    batch.reserve(1 + step.logs.size());
+
+    ScriptLogEntry summary;
+    summary.time = now;
+    summary.level = step.ok ? ScriptLogLevel::Info : ScriptLogLevel::Error;
+    summary.scriptId = step.scriptId;
+    summary.scriptName = step.name;
+    summary.message = message;
+    batch.append(summary);
+
+    for (const ScriptLogLine& line : step.logs) {
+        ScriptLogEntry item;
+        item.time = now;
+        item.level = line.level;
+        item.scriptId = step.scriptId;
+        item.scriptName = step.name;
+        item.message = line.message;
+        batch.append(item);
+    }
+
+    appendBatch(batch);
+    return batch.size();
 }
 
 void ScriptLogManager::recordUpdate(const ScriptUpdateResult& update)

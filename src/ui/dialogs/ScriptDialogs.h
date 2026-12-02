@@ -81,6 +81,8 @@ public:
     ScriptHistoryDialog(nq::scripts::ScriptManager* manager, const QString& scriptId,
                         QWidget* parent = nullptr);
 
+    bool rolledBack() const { return m_rolledBack; }
+
 private:
     void rebuild();
     void showSelected();
@@ -92,6 +94,7 @@ private:
     QPlainTextEdit* m_preview = nullptr;
     QLabel* m_details = nullptr;
     QLabel* m_feedback = nullptr;
+    bool m_rolledBack = false;
 };
 
 class ScriptLogsDialog final : public MaterialDialog {

@@ -52,6 +52,7 @@ void ConfigComposer::startRequest(const Request& request)
     pipelineRequest.scriptSettings = request.scriptSettings;
     pipelineRequest.applyClientSettings = true;
     pipelineRequest.stopOnError = request.stopOnError;
+    pipelineRequest.computeDiff = false;
 
     if (!m_pipeline.run(pipelineRequest)) {
         Result result;

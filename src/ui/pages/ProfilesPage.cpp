@@ -89,8 +89,6 @@ void ProfilesPage::wire()
     connect(store, &ProfileStore::changed, this, &ProfilesPage::rebuild);
     connect(store, &ProfileStore::busyChanged, this,
             [this](bool) { updateBusyState(); });
-    connect(m_controller, &ClashController::activeProfileChanged, this,
-            [this] { rebuild(); });
 }
 
 void ProfilesPage::refresh()

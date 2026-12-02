@@ -67,9 +67,11 @@ bool ServiceRuntime::start(const QString& configPath, const QString& dataDir, in
     m_logBase = 0;
     m_logNext = 0;
     m_error.clear();
+    closeLogFile();
     m_logPath = QDir(dataDir).filePath(QStringLiteral("runtime/core.log"));
     QDir().mkpath(QFileInfo(m_logPath).absolutePath());
     QFile::remove(m_logPath);
+    QFile::remove(m_logPath + QStringLiteral(".1"));
 
     m_process.setProgram(corePath());
     m_process.setDataDirectory(dataDir);
@@ -83,6 +85,7 @@ bool ServiceRuntime::stop(QString* error)
     if (!stopped && error)
         *error = QStringLiteral("Mihomo 核心未能及时退出");
     m_started = false;
+    closeLogFile();
     return stopped;
 }
 
@@ -138,15 +141,36 @@ void ServiceRuntime::appendLog(const QString& line)
     appendLogFile(line);
 }
 
+void ServiceRuntime::closeLogFile()
+{
+    if (m_logFile.isOpen()) {
+        m_logFile.flush();
+        m_logFile.close();
+    }
+    m_logFileBytes = 0;
+}
+
 void ServiceRuntime::appendLogFile(const QString& line)
 {
     if (m_logPath.isEmpty())
         return;
-    QFile file(m_logPath);
-    if (file.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
-        file.write(line.toUtf8());
-        file.write("\n");
+    constexpr qint64 kMaxCoreLogBytes = 2 * 1024 * 1024;
+    if (m_logFile.isOpen() && m_logFileBytes >= kMaxCoreLogBytes) {
+        closeLogFile();
+        QFile::remove(m_logPath + QStringLiteral(".1"));
+        QFile::rename(m_logPath, m_logPath + QStringLiteral(".1"));
     }
+    if (!m_logFile.isOpen()) {
+        m_logFile.setFileName(m_logPath);
+        if (!m_logFile.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+            return;
+        m_logFileBytes = m_logFile.size();
+    }
+    const QByteArray bytes = line.toUtf8() + '\n';
+    const qint64 written = m_logFile.write(bytes);
+    if (written > 0)
+        m_logFileBytes += written;
+    m_logFile.flush();
 }
 
 }  // namespace nq::service

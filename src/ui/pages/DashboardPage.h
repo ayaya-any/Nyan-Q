@@ -43,6 +43,7 @@ private:
     void updateState();
     void updateStats();
     void updateSettings();
+    void updateLocalIp();
     void updateNetworkExit();
     void updateSiteLatencies();
     void updateMemoryUsage();
@@ -55,6 +56,7 @@ private:
     PageHeader* m_header = nullptr;
     M3SegmentedControl* m_modeControl = nullptr;
     QLabel* m_localIpLabel = nullptr;
+    M3IconButton* m_copyIpButton = nullptr;
     M3SettingRow* m_sysProxyRow = nullptr;
     M3Switch* m_sysProxySwitch = nullptr;
     M3SettingRow* m_tunRow = nullptr;

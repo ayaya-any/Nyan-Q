@@ -31,6 +31,7 @@ public:
     bool isPolling() const { return m_polling; }
     void startPolling();
     void stopPolling();
+    void setBackgroundMode(bool background);
 
     void probe();
     void fetchConfig();
@@ -47,6 +48,9 @@ public:
     void closeConnection(const QString& id);
     void closeAllConnections();
 
+    static QString encodePathSegment(const QString& segment);
+    static QUrl buildEndpointUrl(const QUrl& base, const QString& encodedPath,
+                                 const QUrlQuery& query = {});
     static QVector<cq::ProxyGroup> parseProxyGroups(const QJsonObject& proxiesRoot);
     static QVector<cq::ConnectionInfo> parseConnections(const QJsonObject& root,
                                                         qint64* uploadTotal,
@@ -87,15 +91,20 @@ private:
     QByteArray m_secret;
     QTimer m_connectionsTimer;
     QTimer m_proxiesTimer;
-    QTimer m_rulesTimer;
     QTimer m_configTimer;
     QNetworkReply* m_trafficReply = nullptr;
     QNetworkReply* m_reloadReply = nullptr;
     QByteArray m_trafficBuffer;
     QQueue<QString> m_delayQueue;
     QSet<QString> m_delayQueued;
+    QSet<QNetworkReply*> m_delayReplies;
     int m_delayActive = 0;
     QString m_delayTestUrl = QStringLiteral("http://www.gstatic.com/generate_204");
     QString m_secretString;
     bool m_polling = false;
+    bool m_backgroundMode = false;
+    bool m_configInFlight = false;
+    bool m_proxiesInFlight = false;
+    bool m_connectionsInFlight = false;
+    bool m_rulesInFlight = false;
 };

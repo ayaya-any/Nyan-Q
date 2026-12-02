@@ -44,6 +44,7 @@ private:
     void commitName();
     void commitAutoUpdate();
     void updateModifiedState();
+    void updateDiagnosticsStyle();
     void updateCursorStatus(int line, int column);
     void showFindBar(bool replace);
     void hideFindBar();
@@ -60,11 +61,14 @@ private:
     QWidget* m_findBar = nullptr;
     QLineEdit* m_findEdit = nullptr;
     QLineEdit* m_replaceEdit = nullptr;
+    M3Button* m_replaceButton = nullptr;
+    M3Button* m_replaceAllButton = nullptr;
     QLineEdit* m_nameEdit = nullptr;
     M3Switch* m_autoUpdateSwitch = nullptr;
     QSpinBox* m_updateIntervalSpin = nullptr;
     M3Button* m_saveButton = nullptr;
     M3Button* m_revertButton = nullptr;
+    M3IconButton* m_quickSaveButton = nullptr;
     M3Pill* m_modifiedPill = nullptr;
     QLabel* m_fileName = nullptr;
     QLabel* m_feedback = nullptr;
@@ -74,4 +78,7 @@ private:
     QString m_originalText;
     bool m_readError = false;
     bool m_syncingMeta = false;
+    bool m_feedbackError = false;
+    int m_diagErrors = 0;
+    int m_diagWarnings = 0;
 };

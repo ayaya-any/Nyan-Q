@@ -353,19 +353,19 @@ void DashboardPage::buildUi()
     ipColumn->addWidget(m_localIpLabel);
     ipRow->addLayout(ipColumn, 1);
 
-    auto* copyIp = new M3IconButton(QStringLiteral("content_copy"), kernelCard);
-    copyIp->setDiameter(24);
-    copyIp->setGlyphSize(14);
-    copyIp->setToolTip(QStringLiteral("复制内网 IP"));
-    copyIp->setEnabled(localIp != QStringLiteral("未获取"));
-    connect(copyIp, &QAbstractButton::clicked, this, [this, copyIp] {
+    m_copyIpButton = new M3IconButton(QStringLiteral("content_copy"), kernelCard);
+    m_copyIpButton->setDiameter(24);
+    m_copyIpButton->setGlyphSize(14);
+    m_copyIpButton->setToolTip(QStringLiteral("复制内网 IP"));
+    m_copyIpButton->setEnabled(localIp != QStringLiteral("未获取"));
+    connect(m_copyIpButton, &QAbstractButton::clicked, this, [this] {
         const QString ip = m_localIpLabel->text();
         if (ip.isEmpty() || ip == QStringLiteral("未获取"))
             return;
         QApplication::clipboard()->setText(ip);
-        QToolTip::showText(QCursor::pos(), QStringLiteral("已复制内网 IP"), copyIp);
+        QToolTip::showText(QCursor::pos(), QStringLiteral("已复制内网 IP"), m_copyIpButton);
     });
-    ipRow->addWidget(copyIp, 0, Qt::AlignVCenter);
+    ipRow->addWidget(m_copyIpButton, 0, Qt::AlignVCenter);
     kernelLayout->addLayout(ipRow);
     kernelLayout->addWidget(new M3Divider(kernelCard));
 
@@ -601,6 +601,7 @@ void DashboardPage::wire()
     connect(m_controller, &ClashController::stateChanged, this, [this] {
         if (m_controller->state() == cq::CoreState::Running)
             m_lastSampleSecond = -1;
+        updateLocalIp();
         updateState();
         updateStats();
     });
@@ -614,10 +615,7 @@ void DashboardPage::wire()
     });
     connect(m_controller, &ClashController::settingsChanged, this, &DashboardPage::updateSettings);
     connect(m_controller, &ClashController::activeProfileChanged, this,
-            [this] {
-                updateSettings();
-                updateConfigCard();
-            });
+            &DashboardPage::updateSettings);
     connect(m_controller->profileStore(), &ProfileStore::profileUpdated, this,
             [this](const QString&) { updateConfigCard(); });
     connect(m_controller->profileStore(), &ProfileStore::changed, this,
@@ -629,7 +627,7 @@ void DashboardPage::wire()
     connect(m_controller, &ClashController::tunChanged, this,
             [this](bool) { updateSettings(); });
     connect(m_controller, &ClashController::coreVersionChanged, this,
-            [this](const QString&) { updateSettings(); updateState(); });
+            [this](const QString&) { updateSettings(); });
     connect(m_controller->networkProbe(), &NetworkProbe::exitInfoChanged, this,
             &DashboardPage::updateNetworkExit);
     connect(m_controller->networkProbe(), &NetworkProbe::siteLatenciesChanged, this,
@@ -641,6 +639,7 @@ void DashboardPage::wire()
 void DashboardPage::showEvent(QShowEvent* event)
 {
     QWidget::showEvent(event);
+    updateLocalIp();
     if (m_initialScrollReset)
         return;
     m_initialScrollReset = true;
@@ -652,12 +651,22 @@ void DashboardPage::showEvent(QShowEvent* event)
 
 void DashboardPage::refresh()
 {
+    updateLocalIp();
     updateSettings();
-    updateState();
     updateStats();
     updateMemoryUsage();
     updateActivity();
-    updateConfigCard();
+}
+
+void DashboardPage::updateLocalIp()
+{
+    if (!m_localIpLabel || !m_controller)
+        return;
+    const QString ip = m_controller->isDemo() ? QStringLiteral("192.168.1.24")
+                                              : detectLocalIp();
+    m_localIpLabel->setText(ip);
+    if (m_copyIpButton)
+        m_copyIpButton->setEnabled(ip != QStringLiteral("未获取"));
 }
 
 void DashboardPage::updateState()

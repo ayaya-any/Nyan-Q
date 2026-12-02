@@ -90,7 +90,7 @@ ScriptCard::ScriptCard(const ScriptMeta& script, QWidget* parent)
     }
     auto* source = new QLabel(sourceText, this);
     source->setProperty("role", "caption");
-    source->setToolTip(script.url);
+    source->setToolTip(script.remote() ? script.url : script.sourcePath);
     source->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     center->addWidget(source);
 
@@ -124,6 +124,9 @@ ScriptCard::ScriptCard(const ScriptMeta& script, QWidget* parent)
         auto* error = new QLabel(script.lastError, this);
         error->setProperty("role", "micro");
         error->setStyleSheet(QStringLiteral("color: %1;").arg(pal().error.name()));
+        connect(&Theme::instance(), &Theme::changed, error, [error] {
+            error->setStyleSheet(QStringLiteral("color: %1;").arg(pal().error.name()));
+        });
         error->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         metaRow->addWidget(error, 1);
     }

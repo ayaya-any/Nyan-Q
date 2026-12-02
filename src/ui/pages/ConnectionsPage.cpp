@@ -13,6 +13,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QScrollBar>
+#include <QShowEvent>
 #include <QTimer>
 #include <QVBoxLayout>
 
@@ -118,24 +119,55 @@ void ConnectionsPage::wire()
 {
     connect(m_controller, &ClashController::connectionsChanged, this,
             [this](const QVector<cq::ConnectionInfo>& connections) {
-                const int scroll = m_view->verticalScrollBar()->value();
+                if (!isVisible()) {
+                    m_pendingUpdate = true;
+                    return;
+                }
+                QScrollBar* bar = m_view->verticalScrollBar();
+                const int scroll = bar->value();
+                const bool userDragging = bar->isSliderDown();
                 m_model->setConnections(connections);
-                QTimer::singleShot(0, this, [this, scroll] {
-                    m_view->verticalScrollBar()->setValue(scroll);
-                });
+                if (!userDragging) {
+                    QTimer::singleShot(0, this, [this, scroll] {
+                        QScrollBar* currentBar = m_view->verticalScrollBar();
+                        if (!currentBar->isSliderDown())
+                            currentBar->setValue(scroll);
+                    });
+                }
                 updateSummary();
                 updateViewVisibility();
             });
     connect(m_controller, &ClashController::statsChanged, this,
-            [this](const cq::SessionStats&) { updateSummary(); });
+            [this](const cq::SessionStats&) {
+                if (isVisible())
+                    updateSummary();
+                else
+                    m_pendingUpdate = true;
+            });
     connect(m_controller, &ClashController::stateChanged, this, [this](cq::CoreState) {
+        if (!isVisible()) {
+            m_pendingUpdate = true;
+            return;
+        }
         updateSummary();
         updateViewVisibility();
     });
+    connect(&Theme::instance(), &Theme::changed, this, [this] {
+        if (m_closeAll)
+            m_closeAll->setAccent(Qt::transparent, pal().error);
+    });
+}
+
+void ConnectionsPage::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    if (m_pendingUpdate)
+        refresh();
 }
 
 void ConnectionsPage::refresh()
 {
+    m_pendingUpdate = false;
     m_model->setConnections(m_controller->connections());
     updateSummary();
     updateViewVisibility();

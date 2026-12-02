@@ -251,11 +251,11 @@ void ConfigEditorView::buildUi()
     quickFormat->setGlyphSize(16);
     quickFormat->setToolTip(QStringLiteral("格式化文档 (Shift+Alt+F)"));
     tabLayout->addWidget(quickFormat);
-    auto* quickSave = new M3IconButton(QStringLiteral("save"), tabBar);
-    quickSave->setDiameter(30);
-    quickSave->setGlyphSize(16);
-    quickSave->setToolTip(QStringLiteral("保存 (Ctrl+S)"));
-    tabLayout->addWidget(quickSave);
+    m_quickSaveButton = new M3IconButton(QStringLiteral("save"), tabBar);
+    m_quickSaveButton->setDiameter(30);
+    m_quickSaveButton->setGlyphSize(16);
+    m_quickSaveButton->setToolTip(QStringLiteral("保存 (Ctrl+S)"));
+    tabLayout->addWidget(m_quickSaveButton);
     rightLayout->addWidget(tabBar);
 
     m_findBar = new EditorChrome(EditorChrome::Edge::Bottom, right);
@@ -277,13 +277,13 @@ void ConfigEditorView::buildUi()
     findLayout->addWidget(next);
     m_replaceEdit = editorField(QStringLiteral("替换为"), m_findBar);
     findLayout->addWidget(m_replaceEdit, 2);
-    auto* replace = new M3Button(QStringLiteral("替换"), M3Button::Variant::Tonal, m_findBar);
-    replace->setCompact(true);
-    findLayout->addWidget(replace);
-    auto* replaceAllButton =
+    m_replaceButton = new M3Button(QStringLiteral("替换"), M3Button::Variant::Tonal, m_findBar);
+    m_replaceButton->setCompact(true);
+    findLayout->addWidget(m_replaceButton);
+    m_replaceAllButton =
         new M3Button(QStringLiteral("全部"), M3Button::Variant::Text, m_findBar);
-    replaceAllButton->setCompact(true);
-    findLayout->addWidget(replaceAllButton);
+    m_replaceAllButton->setCompact(true);
+    findLayout->addWidget(m_replaceAllButton);
     auto* closeFind = new M3IconButton(QStringLiteral("close"), m_findBar);
     closeFind->setDiameter(28);
     closeFind->setGlyphSize(15);
@@ -325,15 +325,15 @@ void ConfigEditorView::buildUi()
             emit closeRequested();
     });
     connect(m_saveButton, &QAbstractButton::clicked, this, &ConfigEditorView::saveContent);
-    connect(quickSave, &QAbstractButton::clicked, this, &ConfigEditorView::saveContent);
+    connect(m_quickSaveButton, &QAbstractButton::clicked, this, &ConfigEditorView::saveContent);
     connect(m_revertButton, &QAbstractButton::clicked, this, &ConfigEditorView::revertContent);
     connect(quickFind, &QAbstractButton::clicked, this, [this] { showFindBar(false); });
     connect(quickFormat, &QAbstractButton::clicked, this,
             [this] { m_editor->formatDocument(); });
     connect(prev, &QAbstractButton::clicked, this, [this] { findNext(true); });
     connect(next, &QAbstractButton::clicked, this, [this] { findNext(false); });
-    connect(replace, &QAbstractButton::clicked, this, &ConfigEditorView::replaceOne);
-    connect(replaceAllButton, &QAbstractButton::clicked, this, &ConfigEditorView::replaceAll);
+    connect(m_replaceButton, &QAbstractButton::clicked, this, &ConfigEditorView::replaceOne);
+    connect(m_replaceAllButton, &QAbstractButton::clicked, this, &ConfigEditorView::replaceAll);
     connect(closeFind, &QAbstractButton::clicked, this, &ConfigEditorView::hideFindBar);
     connect(m_findEdit, &QLineEdit::returnPressed, this, [this] { findNext(false); });
     connect(m_replaceEdit, &QLineEdit::returnPressed, this, &ConfigEditorView::replaceOne);
@@ -354,26 +354,23 @@ void ConfigEditorView::wire()
         updateModifiedState();
         m_statsLabel->setText(QStringLiteral("%1 行 · %2 字符")
                                   .arg(m_editor->document()->blockCount())
-                                  .arg(m_editor->toPlainText().size()));
+                                  .arg(qMax(0, m_editor->document()->characterCount() - 1)));
     });
     connect(&Theme::instance(), &Theme::changed, this, [this] {
         m_editor->update();
+        updateDiagnosticsStyle();
+        if (!m_feedback->text().isEmpty()) {
+            m_feedback->setStyleSheet(
+                QStringLiteral("color: %1;")
+                    .arg((m_feedbackError ? pal().error : pal().primary).name()));
+        }
         update();
     });
     connect(m_editor, &CodeEditor::diagnosticsChanged, this,
             [this](int errors, int warnings) {
-                if (errors == 0 && warnings == 0) {
-                    m_issueLabel->setText(QStringLiteral("无诊断"));
-                    m_issueLabel->setStyleSheet(
-                        QStringLiteral("color: %1;").arg(pal().onSurfaceVariant.name()));
-                } else {
-                    m_issueLabel->setText(QStringLiteral("%1 错误 · %2 警告")
-                                              .arg(errors)
-                                              .arg(warnings));
-                    m_issueLabel->setStyleSheet(
-                        QStringLiteral("color: %1;")
-                            .arg((errors > 0 ? pal().error : pal().warning).name()));
-                }
+                m_diagErrors = errors;
+                m_diagWarnings = warnings;
+                updateDiagnosticsStyle();
             });
 
     auto* saveShortcut = new QShortcut(QKeySequence::Save, this);
@@ -386,6 +383,14 @@ void ConfigEditorView::wire()
         if (confirmClose())
             emit closeRequested();
     });
+
+    auto* findShortcut = new QShortcut(QKeySequence::Find, this);
+    findShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(findShortcut, &QShortcut::activated, this, [this] { showFindBar(false); });
+
+    auto* replaceShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_H), this);
+    replaceShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(replaceShortcut, &QShortcut::activated, this, [this] { showFindBar(true); });
 
     auto* nextShortcut = new QShortcut(QKeySequence(Qt::Key_F3), this);
     nextShortcut->setContext(Qt::WidgetWithChildrenShortcut);
@@ -426,7 +431,7 @@ void ConfigEditorView::loadContent()
     m_editor->document()->setModified(false);
     m_statsLabel->setText(QStringLiteral("%1 行 · %2 字符")
                               .arg(m_editor->document()->blockCount())
-                              .arg(m_editor->toPlainText().size()));
+                              .arg(qMax(0, m_editor->document()->characterCount() - 1)));
     updateModifiedState();
 
     m_editor->setFocus();
@@ -479,6 +484,26 @@ void ConfigEditorView::updateModifiedState()
     m_modifiedPill->setVisible(modified);
     m_saveButton->setEnabled(modified && !m_readError);
     m_revertButton->setEnabled(modified && !m_readError);
+    if (m_quickSaveButton)
+        m_quickSaveButton->setEnabled(modified && !m_readError);
+}
+
+void ConfigEditorView::updateDiagnosticsStyle()
+{
+    if (!m_issueLabel)
+        return;
+    if (m_diagErrors == 0 && m_diagWarnings == 0) {
+        m_issueLabel->setText(QStringLiteral("无诊断"));
+        m_issueLabel->setStyleSheet(
+            QStringLiteral("color: %1;").arg(pal().onSurfaceVariant.name()));
+    } else {
+        m_issueLabel->setText(QStringLiteral("%1 错误 · %2 警告")
+                                  .arg(m_diagErrors)
+                                  .arg(m_diagWarnings));
+        m_issueLabel->setStyleSheet(
+            QStringLiteral("color: %1;")
+                .arg((m_diagErrors > 0 ? pal().error : pal().warning).name()));
+    }
 }
 
 void ConfigEditorView::updateCursorStatus(int line, int column)
@@ -488,15 +513,13 @@ void ConfigEditorView::updateCursorStatus(int line, int column)
 
 void ConfigEditorView::showFindBar(bool replace)
 {
+    const bool allowReplace = replace && !m_readError && !m_editor->isReadOnly();
     m_findBar->setVisible(true);
-    m_replaceEdit->setVisible(replace);
-    for (QWidget* widget : m_findBar->findChildren<QWidget*>()) {
-        if (auto* button = qobject_cast<QAbstractButton*>(widget)) {
-            if (button->text() == QStringLiteral("替换") ||
-                button->text() == QStringLiteral("全部"))
-                button->setVisible(replace);
-        }
-    }
+    m_replaceEdit->setVisible(allowReplace);
+    if (m_replaceButton)
+        m_replaceButton->setVisible(allowReplace);
+    if (m_replaceAllButton)
+        m_replaceAllButton->setVisible(allowReplace);
     const QString selected = m_editor->textCursor().selectedText();
     if (!selected.isEmpty() && !selected.contains(QChar::ParagraphSeparator))
         m_findEdit->setText(selected);
@@ -536,6 +559,8 @@ void ConfigEditorView::findNext(bool backward)
 
 void ConfigEditorView::replaceOne()
 {
+    if (m_readError || m_editor->isReadOnly())
+        return;
     const QString needle = m_findEdit->text();
     if (needle.isEmpty())
         return;
@@ -550,6 +575,8 @@ void ConfigEditorView::replaceOne()
 
 void ConfigEditorView::replaceAll()
 {
+    if (m_readError || m_editor->isReadOnly())
+        return;
     const QString needle = m_findEdit->text();
     if (needle.isEmpty())
         return;
@@ -622,6 +649,7 @@ void ConfigEditorView::commitAutoUpdate()
 
 void ConfigEditorView::setFeedback(const QString& text, bool error)
 {
+    m_feedbackError = error;
     m_feedback->setText(text);
     m_feedback->setStyleSheet(
         QStringLiteral("color: %1;").arg((error ? pal().error : pal().primary).name()));

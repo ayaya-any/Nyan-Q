@@ -29,6 +29,7 @@ private slots:
     void rejectsMissingChecksumsAsset();
     void cleansUpOldInstallersAndPartFiles();
     void formatsGitHubReleaseNotesLinks();
+    void persistsReleaseCacheForColdStart304();
 };
 
 namespace {
@@ -429,6 +430,59 @@ void UpdateCheckerTest::formatsGitHubReleaseNotesLinks()
     QVERIFY(!plain.contains(QStringLiteral("https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7")));
     QVERIFY(!plain.contains(QStringLiteral("[v0.2.6...v0.2.7]")));
     QVERIFY(html.contains(QStringLiteral("href=\"https://github.com/ayaya-any/Nyan-Q/compare/v0.2.6...v0.2.7\"")));
+}
+
+void UpdateCheckerTest::persistsReleaseCacheForColdStart304()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString cacheFile = QDir(dir.path()).filePath(QStringLiteral("latest-release.json"));
+
+    TestHttpServer server;
+    QVERIFY(server.start());
+
+    TestHttpServer::Route latestRoute;
+    latestRoute.contentType = "application/json";
+    latestRoute.etag = "\"etag-cold-start\"";
+    latestRoute.body = makeReleaseJson(
+        QStringLiteral("v0.2.8"), server.url(QStringLiteral("/setup.exe")).toString(),
+        server.url(QStringLiteral("/portable.zip")).toString(),
+        server.url(QStringLiteral("/SHA256SUMS.txt")).toString());
+    server.setRoute(QStringLiteral("/releases/latest"), latestRoute);
+
+    {
+        UpdateChecker first;
+        first.setApiUrl(server.url(QStringLiteral("/releases/latest")));
+        first.setCurrentVersion(QStringLiteral("0.2.7"));
+        first.setPortableMode(false);
+        first.setReleaseCachePath(cacheFile);
+
+        QSignalSpy spy(&first, &UpdateChecker::updateAvailable);
+        first.check(true);
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 1, 5000);
+        QVERIFY(QFile::exists(cacheFile));
+    }
+
+    // Second instance simulates a cold restart: server returns 304 and the
+    // checker must send If-None-Match from the persisted release cache.
+    TestHttpServer::Route notModified;
+    notModified.status = 304;
+    notModified.contentType = "application/json";
+    server.setRoute(QStringLiteral("/releases/latest"), notModified);
+
+    UpdateChecker second;
+    second.setApiUrl(server.url(QStringLiteral("/releases/latest")));
+    second.setCurrentVersion(QStringLiteral("0.2.7"));
+    second.setPortableMode(false);
+    second.setReleaseCachePath(cacheFile);
+
+    QSignalSpy availableSpy(&second, &UpdateChecker::updateAvailable);
+    second.check(true);
+    QTRY_COMPARE_WITH_TIMEOUT(availableSpy.count(), 1, 5000);
+    QCOMPARE(server.lastRequestHeaders(QStringLiteral("/releases/latest"))
+                 .value("if-none-match"),
+             QByteArray("\"etag-cold-start\""));
+    QCOMPARE(second.availableUpdate().version, QStringLiteral("0.2.8"));
 }
 
 QTEST_MAIN(UpdateCheckerTest)

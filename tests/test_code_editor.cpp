@@ -16,6 +16,8 @@ private slots:
     void javascriptCompletionsReplaceOnlyThePrefix();
     void diagnosticsAreAppliedToTheDocument();
     void formatDocumentShortcutFormatsYaml();
+    void insertLineAbovePlacesCursorOnNewLine();
+    void readOnlyBlocksEditingShortcutsAndFormatting();
 };
 
 void CodeEditorTest::yamlCompletionsUseThePopup()
@@ -97,6 +99,50 @@ void CodeEditorTest::formatDocumentShortcutFormatsYaml()
     QVERIFY(editor.document()->isUndoAvailable());
     editor.undo();
     QCOMPARE(editor.toPlainText(), QStringLiteral("ports:\n    - 7890\n    - 7891\n"));
+}
+
+void CodeEditorTest::insertLineAbovePlacesCursorOnNewLine()
+{
+    CodeEditor editor;
+    editor.resize(900, 600);
+    editor.setPlainText(QStringLiteral("first\n  second\n"));
+    QTextCursor cursor = editor.textCursor();
+    cursor.movePosition(QTextCursor::Start);
+    cursor.movePosition(QTextCursor::Down);
+    cursor.movePosition(QTextCursor::EndOfBlock);
+    editor.setTextCursor(cursor);
+    editor.show();
+    editor.setFocus();
+    QTest::qWait(30);
+
+    QTest::keyClick(&editor, Qt::Key_Return, Qt::ControlModifier | Qt::ShiftModifier);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(editor.currentLine(), 2);
+    QCOMPARE(editor.currentColumn(), 3);
+    QCOMPARE(editor.toPlainText(), QStringLiteral("first\n  \n  second\n"));
+}
+
+void CodeEditorTest::readOnlyBlocksEditingShortcutsAndFormatting()
+{
+    CodeEditor editor;
+    editor.resize(900, 600);
+    editor.setLanguageProvider(
+        LanguageRegistry::instance().providerById(QStringLiteral("yaml")));
+    const QString original = QStringLiteral("ports:\n    - 7890\n");
+    editor.setPlainText(original);
+    editor.setReadOnly(true);
+    editor.show();
+    editor.setFocus();
+    QTest::qWait(30);
+
+    QVERIFY(!editor.formatDocument());
+    QTest::keyClick(&editor, Qt::Key_Slash, Qt::ControlModifier);
+    QTest::keyClick(&editor, Qt::Key_Tab);
+    QTest::keyClick(&editor, Qt::Key_K, Qt::ControlModifier | Qt::ShiftModifier);
+    QCoreApplication::processEvents();
+
+    QCOMPARE(editor.toPlainText(), original);
 }
 
 QTEST_MAIN(CodeEditorTest)

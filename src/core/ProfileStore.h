@@ -54,6 +54,7 @@ signals:
     void operationSucceeded(const QString& message);
     void operationFailed(const QString& message);
     void profileUpdated(const QString& id);
+    void profileRenamed(const QString& id);
 
 private:
     enum class PendingKind { Import, Refresh };
@@ -65,6 +66,8 @@ private:
         QUrl url;
         int updateIntervalHours = 0;
         QNetworkReply* reply = nullptr;
+        QByteArray buffer;
+        bool sizeExceeded = false;
     };
 
     void loadMetadata();

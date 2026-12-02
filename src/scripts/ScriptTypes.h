@@ -101,6 +101,7 @@ struct ScriptExecutionRequest {
     QString profileName;
     nq::yaml::Node config;
     ScriptExecutionLimits limits;
+    bool computeDiff = true;
 };
 
 struct ScriptExecutionResult {
@@ -115,6 +116,7 @@ struct ScriptExecutionResult {
     nq::yaml::Node config;
     qint64 durationMs = 0;
     bool changed = false;
+    nq::yaml::DiffResult diff;
 
     bool timedOut() const { return status == ScriptRunStatus::TimedOut; }
     bool memoryExceeded() const { return status == ScriptRunStatus::MemoryExceeded; }

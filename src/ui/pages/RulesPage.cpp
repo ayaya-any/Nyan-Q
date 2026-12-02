@@ -136,7 +136,7 @@ void RulesPage::updateViewVisibility()
         if (!running) {
             m_empty->setTitle(QStringLiteral("等待内核就绪"));
             m_empty->setSubtitle(QStringLiteral("Mihomo 启动后，当前配置中的分流规则会加载到这里。"));
-        } else if (!hasVisible) {
+        } else if (hasAny && !hasVisible) {
             m_empty->setTitle(QStringLiteral("没有匹配的规则"));
             m_empty->setSubtitle(QStringLiteral("尝试更换搜索关键词，或清空搜索框查看全部规则。"));
         } else {

@@ -144,7 +144,7 @@ void Theme::setThemeMode(const QString& mode)
                                    ? mode
                                    : QStringLiteral("dark");
     ensureSystemConnection();
-    if (m_mode == normalized && !m_palette.background.isValid())
+    if (m_mode == normalized && m_palette.background.isValid())
         return;
     m_mode = normalized;
     rebuild();
@@ -282,23 +282,6 @@ QLineEdit#editorField {
     border-radius: 8px;
     padding: 0 9px;
     font-size: 12px;
-}
-QComboBox#editorCombo {
-    color: @onsurface@;
-    background-color: @surfacecontainer@;
-    border: 1px solid @outlinevariant@;
-    border-radius: 8px;
-    padding: 0 10px;
-}
-QComboBox#editorCombo::drop-down { border: none; width: 24px; }
-QComboBox#editorCombo QAbstractItemView {
-    background-color: @surfacehigh@;
-    color: @onsurface@;
-    border: 1px solid @outlinevariant@;
-    border-radius: 8px;
-    padding: 4px;
-    selection-background-color: @primarycontainer@;
-    selection-color: @onprimarycontainer@;
 }
 QPlainTextEdit {
     color: @onsurface@;

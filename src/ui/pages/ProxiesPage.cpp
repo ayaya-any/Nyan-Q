@@ -18,6 +18,7 @@
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QShowEvent>
 #include <QVBoxLayout>
 
 ProxiesPage::ProxiesPage(ClashController* controller, QWidget* parent)
@@ -119,17 +120,38 @@ void ProxiesPage::buildUi()
 void ProxiesPage::wire()
 {
     connect(m_controller, &ClashController::proxyGroupsChanged, this,
-            [this](const QVector<cq::ProxyGroup>&) { syncGroups(); });
+            [this](const QVector<cq::ProxyGroup>&) {
+                if (!isVisible()) {
+                    m_pendingSync = true;
+                    return;
+                }
+                syncGroups();
+            });
     connect(m_controller, &ClashController::stateChanged, this, [this](cq::CoreState) {
+        if (!isVisible()) {
+            m_pendingSync = true;
+            return;
+        }
         updateToolbar();
         if (m_controller->proxyGroups().isEmpty())
             syncGroups();
     });
     connect(m_controller, &ClashController::delayUpdated, this,
             [this](const QString& node, int delay) {
+                if (!isVisible()) {
+                    m_pendingSync = true;
+                    return;
+                }
                 if (ProxyNodeCard* card = m_cards.value(node, nullptr))
                     card->setDelay(delay);
             });
+}
+
+void ProxiesPage::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
+    if (m_pendingSync)
+        syncGroups();
 }
 
 void ProxiesPage::refresh()
@@ -195,6 +217,7 @@ void ProxiesPage::selectGroup(const QString& name)
 
 void ProxiesPage::syncGroups()
 {
+    m_pendingSync = false;
     m_groups = m_controller->proxyGroups();
 
     const QString previous = m_currentGroup;

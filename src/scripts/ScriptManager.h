@@ -117,7 +117,7 @@ private:
     void maybeAutoCheck();
     void rollbackPending(const QString& scriptId);
     QString uniqueName(const QString& desired) const;
-    void emitLogTail();
+    void emitLogTail(int count = 1);
 
     ScriptRepository m_repository;
     ScriptBindingManager m_bindings;

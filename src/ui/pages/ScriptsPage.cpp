@@ -128,8 +128,14 @@ void ScriptsPage::wire()
                         dialog.exec();
                     }
                 }
-                rebuild();
             });
+    connect(&Theme::instance(), &Theme::changed, this, [this] {
+        if (m_feedback && !m_feedback->text().isEmpty()) {
+            m_feedback->setStyleSheet(
+                QStringLiteral("color: %1;")
+                    .arg((m_feedbackError ? pal().error : pal().primary).name()));
+        }
+    });
 }
 
 void ScriptsPage::refresh()
@@ -223,16 +229,18 @@ void ScriptsPage::rebuild()
         connect(card, &ScriptCard::enabledChanged, this,
                 [this](const QString& id, bool value) {
                     QString error;
-                    if (!m_controller->scriptManager()->setEnabled(id, value, &error))
+                    if (!m_controller->scriptManager()->setEnabled(id, value, &error)) {
                         setFeedback(error, true);
-                    rebuild();
+                        rebuild();
+                    }
                 });
         connect(card, &ScriptCard::moveRequested, this,
                 [this](const QString& id, int delta) {
                     QString error;
-                    if (!m_controller->scriptManager()->moveScript(id, delta, &error))
+                    if (!m_controller->scriptManager()->moveScript(id, delta, &error)) {
                         setFeedback(error, true);
-                    rebuild();
+                        rebuild();
+                    }
                 });
         m_listLayout->addWidget(card);
     }
@@ -274,7 +282,6 @@ void ScriptsPage::createScript()
         setFeedback(error, true);
         return;
     }
-    rebuild();
     openEditor(id);
 }
 
@@ -309,7 +316,6 @@ void ScriptsPage::createScriptForProfile(const QString& profileId)
     } else {
         setFeedback(QStringLiteral("已为「%1」创建专属脚本").arg(profile->name), false);
     }
-    rebuild();
     openEditor(id);
 }
 
@@ -327,7 +333,6 @@ void ScriptsPage::importFile()
         return;
     }
     setFeedback(QStringLiteral("已导入本地脚本"), false);
-    rebuild();
     openEditor(id);
 }
 
@@ -387,7 +392,6 @@ void ScriptsPage::deleteScript(const QString& id)
         setFeedback(error, true);
         return;
     }
-    rebuild();
 }
 
 void ScriptsPage::checkUpdate(const QString& id)
@@ -433,6 +437,7 @@ void ScriptsPage::testScript(const QString& id)
 
 void ScriptsPage::setFeedback(const QString& message, bool error)
 {
+    m_feedbackError = error;
     m_feedback->setText(message);
     m_feedback->setStyleSheet(
         QStringLiteral("color: %1;").arg((error ? pal().error : pal().primary).name()));

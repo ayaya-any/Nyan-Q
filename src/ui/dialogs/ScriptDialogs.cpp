@@ -172,18 +172,16 @@ ScriptNameDialog::ScriptNameDialog(QWidget* parent, const QString& initialName)
     footerLayout()->addWidget(cancel);
     footerLayout()->addWidget(create);
     setPrimaryAction(create);
-    connect(cancel, &QAbstractButton::clicked, this, &QDialog::reject);
-    connect(create, &QAbstractButton::clicked, this, [this] {
+    auto submit = [this] {
         if (m_name->text().trimmed().isEmpty()) {
             setErrorText(QStringLiteral("请输入脚本名称"));
             return;
         }
         accept();
-    });
-    connect(m_name, &QLineEdit::returnPressed, this, [this] {
-        if (!m_name->text().trimmed().isEmpty())
-            accept();
-    });
+    };
+    connect(cancel, &QAbstractButton::clicked, this, &QDialog::reject);
+    connect(create, &QAbstractButton::clicked, this, submit);
+    connect(m_name, &QLineEdit::returnPressed, this, submit);
     m_name->setFocus();
     if (!initialName.isEmpty())
         m_name->selectAll();
@@ -207,6 +205,9 @@ ScriptBindingsDialog::ScriptBindingsDialog(ClashController* controller, const QS
     const auto script = manager->find(scriptId);
     if (!script) {
         setErrorText(QStringLiteral("找不到脚本"));
+        auto* close = new M3Button(QStringLiteral("关闭"), M3Button::Variant::Text, this);
+        footerLayout()->addWidget(close);
+        connect(close, &QAbstractButton::clicked, this, &QDialog::reject);
         return;
     }
 
@@ -399,6 +400,7 @@ void ScriptHistoryDialog::rollbackSelected()
         m_feedback->setStyleSheet(QStringLiteral("color: %1;").arg(pal().error.name()));
         return;
     }
+    m_rolledBack = true;
     m_feedback->setText(QStringLiteral("已回滚，当前配置将重新生成"));
     m_feedback->setStyleSheet(QStringLiteral("color: %1;").arg(pal().primary.name()));
     rebuild();
@@ -652,8 +654,10 @@ void ScriptTestDialog::run()
     m_after->clear();
     m_logs->clear();
     m_error->clear();
-    if (!m_pipeline->run(request))
+    if (!m_pipeline->run(request)) {
+        m_run->setEnabled(true);
         showError(QStringLiteral("已有测试正在执行"));
+    }
 }
 
 void ScriptTestDialog::handleResult(const ScriptPipelineResult& result)
@@ -665,6 +669,7 @@ void ScriptTestDialog::handleResult(const ScriptPipelineResult& result)
                               : result.finalYaml);
 
     QStringList logs;
+    QString firstErrorDetail;
     for (const ScriptStepResult& step : result.steps) {
         for (const ScriptLogLine& line : step.logs)
             logs.append(QStringLiteral("[%1] %2").arg(logLevelLabel(line.level), line.message));
@@ -672,12 +677,17 @@ void ScriptTestDialog::handleResult(const ScriptPipelineResult& result)
             logs.append(QStringLiteral("[错误] %1（第 %2 行）")
                             .arg(step.errorMessage)
                             .arg(step.line));
+            if (firstErrorDetail.isEmpty()) {
+                firstErrorDetail = step.stack.isEmpty() ? step.errorMessage : step.stack;
+            }
+        } else if (firstErrorDetail.isEmpty() && !step.stack.isEmpty()) {
+            firstErrorDetail = step.stack;
         }
     }
     m_logs->setPlainText(logs.join(QLatin1Char('\n')));
 
-    if (!result.steps.isEmpty() && !result.steps.first().stack.isEmpty())
-        m_error->setPlainText(result.steps.first().stack);
+    if (!firstErrorDetail.isEmpty())
+        m_error->setPlainText(firstErrorDetail);
     else if (!result.error.isEmpty())
         m_error->setPlainText(result.error);
 
