@@ -84,7 +84,7 @@ build\Release\Nyan-Q.exe
 输出：
 
 - `dist\Nyan-Q\`
-- `dist\Nyan-Q-0.2.8-win64.zip`
+- `dist\Nyan-Q-0.2.9-win64.zip`
 
 制作简体中文安装包：
 
@@ -94,7 +94,7 @@ build\Release\Nyan-Q.exe
 
 输出：
 
-- `dist\Nyan-Q-0.2.8-win64-setup.exe`
+- `dist\Nyan-Q-0.2.9-win64-setup.exe`
 - 默认安装到 `%LOCALAPPDATA%\Programs\Nyan-Q`
 - 安装前检测并安装所需的 MSVC x64 运行库
 - 卸载默认保留 `%LOCALAPPDATA%\Nyan-Q` 中的配置和订阅
@@ -102,7 +102,7 @@ build\Release\Nyan-Q.exe
 安装包由 `nyan-setup.exe pack` 生成，可用以下命令无界面校验归档完整性：
 
 ```powershell
-.\dist\Nyan-Q-0.2.8-win64-setup.exe --extract-to .\build\installer-verify
+.\dist\Nyan-Q-0.2.9-win64-setup.exe --extract-to .\build\installer-verify
 ```
 
 ### 发布
@@ -143,11 +143,11 @@ build\Release\Nyan-Q.exe
 
 | 状态 | 配色与表情 | 触发条件 |
 | --- | --- | --- |
-| 待机 / 默认 | 灰调 · 闭眼 | 内核未运行，或仅后台运行但未开启系统代理与 TUN |
-| 规则模式 | 翠绿 · `:3` | 内核运行中，开启系统代理（未开启 TUN）且处于规则模式 |
-| 全局模式 | 湛蓝 · 微笑 | 内核运行中，开启系统代理（未开启 TUN）且处于全局模式 |
-| 直连模式 | 青蓝 · `-_-` | 内核运行中，开启系统代理（未开启 TUN）且处于直连模式 |
-| TUN 模式 | 紫罗兰 · `:3` | 内核运行中且已开启 TUN（优先级高于系统代理模式） |
+| 待机 / 默认 | 灰调 · 闭眼浅笑 | 内核未运行，或仅后台运行但未开启系统代理与 TUN |
+| 规则模式 | 翠绿 · 开心小开口笑 | 内核运行中，开启系统代理（未开启 TUN）且处于规则模式 |
+| 全局模式 | 湛蓝 · 温柔微笑 | 内核运行中，开启系统代理（未开启 TUN）且处于全局模式 |
+| 直连模式 | 青蓝 · 半垂眼冷静 | 内核运行中，开启系统代理（未开启 TUN）且处于直连模式 |
+| TUN 模式 | 紫罗兰 · 星芒瞳小圆嘴 | 内核运行中且已开启 TUN（优先级高于系统代理模式） |
 
 ## TUN 与 Helper 服务
 
@@ -158,9 +158,9 @@ TUN 需要管理员权限，但 Nyan-Q 不再让 GUI 以管理员身份重启。
 
 Helper 短暂失联时，Nyan-Q 会自动重连并核验内核状态。若故障持续，请查看应用内的
 **日志**页，或按 [Helper 通信故障排查](docs/helper-service.md#通信故障与恢复) 查找日志文件。
-本版本（0.2.8）与 0.2.3–0.2.7 兼容：Helper 协议、数据目录与核心配置格式未变化，升级不需要
+本版本（0.2.9）与 0.2.3–0.2.8 兼容：Helper 协议、数据目录与核心配置格式未变化，升级不需要
 更新 Helper 或确认额外 UAC，详见
-[0.2.8 升级说明](docs/release-notes/v0.2.8.md#升级说明)。安装位置、安全边界和卸载命令见
+[0.2.9 升级说明](docs/release-notes/v0.2.9.md#升级说明)。安装位置、安全边界和卸载命令见
 [Helper 服务](docs/helper-service.md)。
 
 TUN 设置会合并保留订阅或脚本里的 `tun` 字段：`stack`、`mtu`、`strict-route`、
