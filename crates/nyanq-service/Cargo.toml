@@ -1,0 +1,19 @@
+[package]
+name = "nyanq-service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nyanq-service"
+path = "src/main.rs"
+
+[dependencies]
+nyanq-core.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

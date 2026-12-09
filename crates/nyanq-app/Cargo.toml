@@ -1,0 +1,46 @@
+[package]
+name = "nyanq-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Nyan-Q"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+gpui-kit.workspace = true
+hex.workspace = true
+image.workspace = true
+lsp-types.workspace = true
+nyanq-core.workspace = true
+nyanq-lang.workspace = true
+nyanq-scripting.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+similar.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
+[dev-dependencies]
+gpui-kit = { version = "0.13", features = [
+    "tree-sitter",
+    "tree-sitter-yaml",
+    "tree-sitter-javascript",
+    "tree-sitter-diff",
+    "test-support",
+] }
+tempfile.workspace = true

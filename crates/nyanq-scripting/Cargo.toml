@@ -1,0 +1,23 @@
+[package]
+name = "nyanq-scripting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chrono.workspace = true
+futures-util.workspace = true
+nyanq-core.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

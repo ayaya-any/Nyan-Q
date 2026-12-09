@@ -1,0 +1,93 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/nyanq-core",
+    "crates/nyanq-scripting",
+    "crates/nyanq-lang",
+    "crates/nyanq-service",
+    "crates/nyanq-app",
+]
+
+[workspace.package]
+version = "0.2.9"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
+gpui-kit = { version = "0.13", features = [
+    "tree-sitter",
+    "tree-sitter-yaml",
+    "tree-sitter-javascript",
+    "tree-sitter-diff",
+] }
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+lsp-types = "0.97"
+rand = "0.9"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = [
+    "native-tls",
+    "json",
+    "stream",
+    "gzip",
+    "deflate",
+    "charset",
+    "http2",
+] }
+rquickjs = { version = "0.15", features = ["parallel"] }
+saphyr-parser = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+similar = "3"
+tempfile = "3"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "net",
+    "io-util",
+    "process",
+    "macros",
+    "fs",
+] }
+tracing = "0.1"
+tray-icon = "0.28"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinInet",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Dwm",
+] }
+winresource = "0.1"
+
+nyanq-core = { path = "crates/nyanq-core" }
+nyanq-scripting = { path = "crates/nyanq-scripting" }
+nyanq-lang = { path = "crates/nyanq-lang" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

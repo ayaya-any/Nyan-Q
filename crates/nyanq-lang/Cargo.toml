@@ -1,0 +1,14 @@
+[package]
+name = "nyanq-lang"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nyanq-core.workspace = true
+nyanq-scripting.workspace = true
+regex.workspace = true
+saphyr-parser.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

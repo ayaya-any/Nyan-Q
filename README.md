@@ -4,8 +4,7 @@
   <img src="docs/screenshots/app-icon.png" width="96" alt="Nyan-Q">
 </p>
 
-面向 Windows 的 Clash / Mihomo 桌面客户端，使用 Qt 6 Widgets、C++20 与
-Material 3 风格组件，通过本机 REST API 管理 Mihomo 内核。
+面向 Windows 的 Clash / Mihomo 桌面客户端，使用 **Rust** 与 **GPUI Kit** 构建原生 GPU 加速桌面界面，通过本机 REST API 与独立 Rust Helper 服务管理 Mihomo 内核。
 
 | 深色主题 | 浅色主题 |
 |:---:|:---:|
@@ -35,49 +34,33 @@ Material 3 风格组件，通过本机 REST API 管理 Mihomo 内核。
 环境：
 
 - Windows 10 / 11 x64
-- Qt 6.12.0 `msvc2022_64`
-- Visual Studio 2022（MSVC v143）
-- CMake 3.21+
+- Rust 工具链（`stable`，`x86_64-pc-windows-msvc`）
+- Visual Studio Build Tools / MSVC 链接器
 
 ```powershell
-$QtDir = "D:\Qt\6.12.0\msvc2022_64"
-
 .\scripts\fetch-deps.ps1
 
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DCMAKE_PREFIX_PATH="$QtDir" `
-  -DBUILD_TESTING=ON
-
-cmake --build build --config Release --parallel
-ctest --test-dir build -C Release --output-on-failure
-```
-
-QuickJS-ng 由 CMake FetchContent 按 fixed SHA-256 下载。离线构建时可以先获取源码，
-再配置：
-
-```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64 `
-  -DCMAKE_PREFIX_PATH="$QtDir" `
-  -DFETCHCONTENT_SOURCE_DIR_QUICKJS="D:\deps\quickjs-amalgam"
+cargo test --workspace
+cargo build --release --workspace
 ```
 
 可执行文件：
 
 ```text
-build\Release\Nyan-Q.exe
+target\release\Nyan-Q.exe
+target\release\nyanq-service.exe
 ```
 
-直接运行需要 Qt DLL 在 `PATH` 中。制作完整运行目录：
+不再依赖 Qt 运行时 DLL、`windeployqt` 或 `libyaml` 外部 C 库。制作完整便携包：
 
 ```powershell
-.\scripts\package.ps1 -QtDir "D:\Qt\6.12.0\msvc2022_64"
+.\scripts\package.ps1
 ```
 
-打包脚本会自动从官方来源下载固定版本的 Mihomo、Wintun 和 libyaml，
-制作安装包时还会下载 Nyan Setup 和 VC++ x64 运行库。下载包经过 SHA-256
-校验；Nyan Setup 是静态链接的 Rust 安装器生成器，无需安装 Inno Setup，
-生成的安装包也不依赖 .NET 或外部运行库。QuickJS 由 CMake FetchContent 获取，
-编辑器语言服务为内置模块，不依赖 Node.js、Python 或任何外部 LSP 进程。
+打包脚本会自动从官方来源下载固定版本的 Mihomo 和 Wintun，制作安装包时还会下载
+Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通过 `rquickjs`）、
+顺序保持 YAML 解析器（`saphyr-parser`）与编辑器语言插件均为 Cargo 管理的纯 Rust/静态编译依赖，
+不依赖 Node.js、Python、Qt 或任何外部 LSP 进程。
 `tools/`、`third_party/` 和 `.cache/deps/` 仅作为本地生成目录，不提交到仓库。
 重复构建会复用缓存；需要重新下载时运行 `.\scripts\fetch-deps.ps1 -Installer -Force`。
 
@@ -89,7 +72,7 @@ build\Release\Nyan-Q.exe
 制作简体中文安装包：
 
 ```powershell
-.\scripts\package.ps1 -QtDir "D:\Qt\6.12.0\msvc2022_64" -Installer
+.\scripts\package.ps1 -Installer
 ```
 
 输出：
@@ -102,14 +85,14 @@ build\Release\Nyan-Q.exe
 安装包由 `nyan-setup.exe pack` 生成，可用以下命令无界面校验归档完整性：
 
 ```powershell
-.\dist\Nyan-Q-0.2.9-win64-setup.exe --extract-to .\build\installer-verify
+.\dist\Nyan-Q-0.2.9-win64-setup.exe --extract-to .\dist\installer-verify
 ```
 
 ### 发布
 
 推送 `v*` 标签会触发 GitHub Actions 发布流程：
 
-- 校验标签与 CMake 项目版本一致
+- 校验标签与 `Cargo.toml` 工作区版本一致
 - 构建并测试 Windows x64 版本
 - 生成便携包、简体中文安装包和 SHA-256 校验文件
 - 自动创建 GitHub Release，并附带构建信息、版本亮点和提交记录
@@ -230,42 +213,38 @@ $env:NYANQ_DATA_DIR = "D:\NyanQData"
 演示模式：
 
 ```powershell
-.\build\Release\Nyan-Q.exe --demo
+cargo run -p nyanq-app -- --demo
+# 或指定页面 / 主题：
+cargo run -p nyanq-app -- --demo --page proxies --theme light
 ```
 
-截图：
+冒烟测试（需要本地 `third_party\mihomo\mihomo.exe`）：
 
 ```powershell
-.\build\Release\Nyan-Q.exe --demo --screenshot .\docs\screenshots\dashboard.png --page dashboard
-.\build\Release\Nyan-Q.exe --demo --theme light --screenshot .\docs\screenshots\dashboard-light.png --page dashboard
-.\build\Release\Nyan-Q.exe --screenshot-editor .\docs\screenshots\config-editor.png
-.\build\Release\Nyan-Q.exe --demo --screenshot-script .\docs\screenshots\script-editor.png
-.\build\Release\Nyan-Q.exe --demo --screenshot-script-test .\docs\screenshots\script-test.png
+.\target\release\Nyan-Q.exe --smoke-test
 ```
 
-冒烟测试：
+单元与 UI 集成测试：
 
 ```powershell
-.\build\Release\Nyan-Q.exe --smoke-test
-```
-
-单元测试：
-
-```powershell
-ctest --test-dir build -C Release --output-on-failure
+cargo test --workspace
 ```
 
 ## 语言支持
 
-编辑器不再依赖外部 LSP 进程。语言能力通过内部插件注册表提供：
+编辑器基于 GPUI Kit 内置代码编辑器（tree-sitter 语法高亮）与内部语言插件注册表提供能力，不依赖外部 LSP 进程：
 
-- `yaml`：基于 libyaml 的语法诊断（含重复键、未定义锚点）、Mihomo 配置键和枚举值补全。
-- `javascript`：基于 QuickJS 编译阶段的语法诊断、缺失 `main` 提示、关键字/内建对象/配置字段补全。
+- `yaml`：基于 `saphyr-parser` 的语法诊断（含重复键、未定义锚点、TUN 路由 CIDR 校验）、Mihomo 配置键和枚举值补全。
+- `javascript`：基于 QuickJS-ng 编译阶段的语法诊断、缺失 `main` 提示、关键字/内建对象/配置字段补全。
 
 新增语言只需实现 `LanguageProvider`，在 `LanguageRegistry` 中注册一个插件条目，
-无需修改编辑器或安装外部运行时。插件接口包含诊断、补全、语法高亮和行注释前缀。
-实现位于 [`src/lang/`](src/lang/)，扩展说明见
-[内置语言插件](docs/language-plugins.md)。
+无需修改编辑器或安装外部运行时。实现位于 [`crates/nyanq-lang/`](crates/nyanq-lang/)，工作区结构如下：
+
+- `crates/nyanq-core`：设置（`settings.ini` 兼容）、配置存储、顺序保持 YAML DOM、运行时配置合成、系统代理、Mihomo REST API / 进程管理、网络探针与更新校验
+- `crates/nyanq-scripting`：QuickJS-ng 沙箱引擎、版本化脚本仓库、远程脚本下载器与合成流水线
+- `crates/nyanq-lang`：YAML / JavaScript 诊断、补全与语义校验格式化插件
+- `crates/nyanq-service`：纯 Rust 独立 Windows Helper 服务（`nyanq-service.exe`，零外部运行库依赖）
+- `crates/nyanq-app`：基于 GPUI Kit 的桌面主程序、8 个功能页、全窗口编辑器与系统托盘
 
 ## 已知限制
 

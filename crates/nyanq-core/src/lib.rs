@@ -1,0 +1,246 @@
+pub mod formatters;
+pub mod mihomo_api;
+pub mod mihomo_process;
+pub mod network_probe;
+pub mod paths;
+pub mod profile_store;
+pub mod runtime_config;
+pub mod service_protocol;
+pub mod settings;
+pub mod system_proxy;
+pub mod types;
+pub mod update_checker;
+pub mod yaml_doc;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const REPOSITORY_URL: &str = "https://github.com/ayaya-any/Nyan-Q";
+
+pub fn version() -> &'static str {
+    VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::mihomo_api::{parse_connections, parse_proxy_groups, parse_rules};
+    use crate::profile_store::{ProfileStore, parse_profile_title, parse_subscription_userinfo};
+    use crate::runtime_config::{RuntimeConfig, validate_ip_cidr};
+    use crate::settings::SettingsStore;
+    use crate::types::{AppSettings, ProfileKind};
+    use crate::update_checker::{
+        compare_versions, format_release_notes_markdown, parse_release_json, parse_sha256_sums,
+    };
+    use crate::yaml_doc::{DiffKind, YamlDocument, YamlNode, diff_yaml};
+
+    #[test]
+    fn settings_roundtrip_and_port_collision_fix() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.ini");
+        std::fs::write(
+            &path,
+            "[network]\nmixedPort=9090\ncontrollerPort=9090\nmode=GLOBAL\ntun=true\n[appearance]\ntheme=light\n",
+        )
+        .unwrap();
+
+        let store = SettingsStore::new(&path);
+        let loaded = store.load();
+        assert_eq!(loaded.mixed_port, 9090);
+        assert_eq!(loaded.controller_port, 9091);
+        assert_eq!(loaded.mode, "global");
+        assert!(loaded.tun_enabled);
+        assert_eq!(loaded.theme, "light");
+        assert_eq!(loaded.secret.len(), 48);
+
+        store.save(&loaded).unwrap();
+        let reloaded = store.load();
+        assert_eq!(reloaded, loaded);
+    }
+
+    #[test]
+    fn yaml_order_anchors_and_merge_keys() {
+        let src = r#"
+base: &base
+  a: 1
+  b: "0123"
+child:
+  <<: *base
+  a: 99
+  c: true
+"#;
+        let doc = YamlDocument::parse(src).unwrap();
+        let child = doc.root.get("child").unwrap();
+        assert_eq!(child.get("a").unwrap().as_int(), Some(99));
+        assert_eq!(child.get("b").unwrap().as_str(), Some("0123"));
+        assert_eq!(child.get("c").unwrap().as_bool(), Some(true));
+        let dumped = doc.dump(2);
+        let reparsed = YamlDocument::parse(&dumped).unwrap();
+        assert_eq!(reparsed.root.get("child").unwrap().get("b").unwrap().as_str(), Some("0123"));
+    }
+
+    #[test]
+    fn yaml_diff_lcs_rules() {
+        let before = YamlDocument::parse("rules:\n  - A\n  - B\n  - C\n").unwrap();
+        let after = YamlDocument::parse("rules:\n  - X\n  - A\n  - B\n  - C\n").unwrap();
+        let d = diff_yaml(&before.root, &after.root, 100);
+        assert_eq!(d.total, 1);
+        assert_eq!(d.entries[0].path, "rules");
+        assert_eq!(d.entries[0].kind, DiffKind::Added);
+        assert_eq!(d.entries[0].after, "\"X\"");
+    }
+
+    #[test]
+    fn runtime_config_strips_managed_keys_and_merges_tun() {
+        let raw = r#"
+mixed-port: 1111
+external-controller: 0.0.0.0:9999
+proxies: []
+tun:
+  stack: mixed
+  mtu: 1400
+  strict-route: true
+  inet4-route-exclude-address:
+    - 175.45.34.88/32
+  route-exclude-address:
+    - 222.73.105.170/32
+rules:
+  - MATCH,DIRECT
+...
+"#;
+        let settings = AppSettings {
+            mixed_port: 7890,
+            controller_port: 9090,
+            secret: "abc'def".to_string(),
+            tun_enabled: true,
+            ..Default::default()
+        };
+        let built = RuntimeConfig::build(raw, &settings).unwrap();
+        assert!(!built.yaml.contains("1111"));
+        assert!(!built.yaml.contains("\n...\n"));
+        assert!(built.yaml.contains("secret: 'abc''def'"));
+        assert!(built.yaml.contains("enhanced-mode: fake-ip"));
+        assert!(built.yaml.contains("stack: mixed"));
+        assert!(built.yaml.contains("mtu: 1400"));
+        assert!(built.yaml.contains("222.73.105.170/32"));
+        assert!(built.yaml.contains("175.45.34.88/32"));
+        // Verify resulting YAML parses as a single valid document
+        let doc = YamlDocument::parse(&built.yaml).unwrap();
+        assert!(doc.root.get("tun").is_some());
+        assert!(doc.root.get("dns").is_some());
+    }
+
+    #[test]
+    fn runtime_config_rejects_invalid_cidr() {
+        assert!(validate_ip_cidr("192.168.1.0/24").is_some());
+        assert!(validate_ip_cidr("fe80::/10").is_some());
+        assert!(validate_ip_cidr("example.com/32").is_none());
+        assert!(validate_ip_cidr("192.168.1.1/33").is_none());
+    }
+
+    #[test]
+    fn profile_store_import_headers_and_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::open(dir.path());
+        let yaml = b"mixed-port: 7890\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
+        let ui = parse_subscription_userinfo("upload=100; download=200; total=1000; expire=1900000000");
+        assert_eq!(ui.upload, 100);
+        assert_eq!(ui.download, 200);
+        assert_eq!(ui.total, 1000);
+        assert_eq!(ui.expire_at, 1900000000);
+        assert_eq!(
+            parse_profile_title("base64:5rWL6K+V"),
+            Some("测试".to_string())
+        );
+
+        let p = store
+            .import_raw_content("Sub", yaml, ProfileKind::Remote, "https://example.com/sub", 24, Some(ui))
+            .unwrap();
+        assert!(p.active);
+        let p2 = store
+            .import_raw_content("Sub", yaml, ProfileKind::Local, "", 0, None)
+            .unwrap();
+        assert_eq!(p2.name, "Sub (2)");
+        assert!(!p2.active);
+
+        store.set_active(&p2.id).unwrap();
+        assert_eq!(store.active_id(), p2.id);
+        store.delete_profile(&p2.id).unwrap();
+        assert_eq!(store.active_id(), p.id);
+    }
+
+    #[test]
+    fn mihomo_api_parsers_work() {
+        let proxies_json = serde_json::json!({
+            "proxies": {
+                "GLOBAL": { "type": "Selector", "all": ["DIRECT"], "now": "DIRECT" },
+                "Auto": { "type": "URLTest", "all": ["HK"], "now": "" },
+                "Proxy": { "type": "Selector", "all": ["Auto", "HK"], "now": "HK" },
+                "HK": { "type": "Shadowsocks", "udp": true, "alive": true, "history": [{ "delay": 42 }] }
+            }
+        });
+        let groups = parse_proxy_groups(&proxies_json);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "Proxy");
+        assert_eq!(groups[1].name, "Auto");
+        assert_eq!(groups[1].now, "HK");
+        assert_eq!(groups[0].nodes[1].delay, 42);
+
+        let conns_json = serde_json::json!({
+            "uploadTotal": 123,
+            "downloadTotal": 456,
+            "connections": [{
+                "id": "c1",
+                "metadata": {
+                    "host": "api.github.com",
+                    "destinationIP": "140.82.114.6",
+                    "destinationPort": "443",
+                    "dnsMode": "fake-ip",
+                    "network": "tcp",
+                    "type": "HTTPS"
+                },
+                "rule": "DOMAIN-SUFFIX",
+                "chains": ["HK", "Proxy"],
+                "upload": 10,
+                "download": 20
+            }]
+        });
+        let snap = parse_connections(&conns_json);
+        assert_eq!(snap.connections.len(), 1);
+        assert_eq!(snap.connections[0].host, "api.github.com:443");
+        assert_eq!(snap.connections[0].dns_mode, "fake-ip");
+        assert_eq!(snap.connections[0].chain, "HK → Proxy");
+
+        let rules_json = serde_json::json!({
+            "rules": [
+                { "type": "DOMAIN-SUFFIX", "payload": "github.com", "proxy": "Proxy" },
+                { "type": "", "payload": "bad", "proxy": "DIRECT" }
+            ]
+        });
+        let rules = parse_rules(&rules_json);
+        assert_eq!(rules.len(), 1);
+    }
+
+    #[test]
+    fn update_checker_parsers_and_versions() {
+        assert_eq!(compare_versions("v0.2.10", "0.2.9"), 1);
+        assert_eq!(compare_versions("0.2.9", "0.2.9"), 0);
+        let sums = parse_sha256_sums(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  *./Nyan-Q-0.3.0-win64-setup.exe\n",
+        );
+        assert!(sums.contains_key("nyan-q-0.3.0-win64-setup.exe"));
+        let rel = serde_json::json!({
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/ayaya-any/Nyan-Q/releases/tag/v0.3.0",
+            "published_at": "2026-12-08T00:00:00Z",
+            "body": "See https://github.com/ayaya-any/Nyan-Q/pull/42",
+            "assets": [
+                { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/ayaya-any/Nyan-Q/releases/download/v0.3.0/SHA256SUMS.txt", "size": 100 },
+                { "name": "Nyan-Q-0.3.0-win64-setup.exe", "browser_download_url": "https://github.com/ayaya-any/Nyan-Q/releases/download/v0.3.0/Nyan-Q-0.3.0-win64-setup.exe", "size": 5000 }
+            ]
+        });
+        let info = parse_release_json(&rel, false).unwrap();
+        assert_eq!(info.version, "0.3.0");
+        assert!(info.asset.unwrap().is_installer);
+        assert!(info.notes_markdown.contains("[#42]("));
+        assert!(format_release_notes_markdown("`https://github.com/a/b/pull/1`").contains('`'));
+        let _ = YamlNode::null();
+    }
+}

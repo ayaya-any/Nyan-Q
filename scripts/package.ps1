@@ -1,15 +1,17 @@
 ﻿#requires -Version 5.1
 <#
 .SYNOPSIS
-    Builds, tests and packages Nyan-Q for Windows x64.
+    Builds, tests and packages Nyan-Q (Rust + GPUI Kit) for Windows x64.
 
 .EXAMPLE
-    .\scripts\package.ps1 -QtDir "D:\Qt\6.12.0\msvc2022_64"
+    .\scripts\package.ps1
+
+.EXAMPLE
+    .\scripts\package.ps1 -Installer
 #>
 [CmdletBinding()]
 param(
-    [string]$QtDir = $(if ($env:QT_ROOT) { $env:QT_ROOT } else { "D:\Qt\6.12.0\msvc2022_64" }),
-    [string]$BuildDir = "",
+    [string]$TargetDir = "",
     [switch]$SkipTests,
     [switch]$Installer
 )
@@ -17,39 +19,32 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-if ([string]::IsNullOrWhiteSpace($BuildDir)) {
-    $BuildDir = Join-Path $Root "build"
-}
-$BuildDir = [System.IO.Path]::GetFullPath($BuildDir)
 $DistRoot = Join-Path $Root "dist"
 $OutDir = Join-Path $DistRoot "Nyan-Q"
-$versionMatch = Select-String -Path (Join-Path $Root "CMakeLists.txt") `
-    -Pattern "project\(Nyan-Q VERSION ([0-9]+\.[0-9]+\.[0-9]+)"
-if (-not $versionMatch) { throw "Could not determine project version from CMakeLists.txt." }
-$Version = $versionMatch.Matches[0].Groups[1].Value
+
+$cargoToml = Get-Content -LiteralPath (Join-Path $Root "Cargo.toml") -Raw
+if ($cargoToml -notmatch '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') {
+    throw "Could not determine workspace version from Cargo.toml."
+}
+$Version = $Matches[1]
 $ZipPath = Join-Path $DistRoot "Nyan-Q-$Version-win64.zip"
 
-if (-not (Test-Path (Join-Path $QtDir "bin\windeployqt.exe"))) {
-    throw "Qt 6.12.0 not found at '$QtDir'. Pass -QtDir <path-to-msvc2022_64>."
+$cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
+if (-not $cargo) {
+    throw "cargo.exe not found. Install the Rust toolchain (MSVC x86_64)."
 }
-$QtDir = (Resolve-Path $QtDir).Path
+
+if ([string]::IsNullOrWhiteSpace($TargetDir)) {
+    if ($env:CARGO_TARGET_DIR) {
+        $TargetDir = $env:CARGO_TARGET_DIR
+    } else {
+        $TargetDir = Join-Path $Root "target"
+    }
+}
+$TargetDir = [System.IO.Path]::GetFullPath($TargetDir)
+$env:CARGO_TARGET_DIR = $TargetDir
 
 & (Join-Path $PSScriptRoot "fetch-deps.ps1") -Installer:$Installer
-
-function Resolve-CMake {
-    $command = Get-Command cmake.exe -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-    $candidates = @(
-        "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe",
-        "C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe",
-        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe",
-        "C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path $candidate) { return $candidate }
-    }
-    throw "cmake.exe not found. Install CMake or Visual Studio's CMake tools."
-}
 
 function Resolve-NyanSetup {
     $candidate = Join-Path $Root "tools\nyan-setup\nyan-setup.exe"
@@ -57,69 +52,29 @@ function Resolve-NyanSetup {
     throw "nyan-setup.exe not found. Run scripts\fetch-deps.ps1 -Installer."
 }
 
-function Find-VisualStudio {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) {
-        # Prefer an installation that actually carries the MSVC redistributable
-        # CRT files; vswhere -latest can point at a newer VS without them.
-        $installations = & $vswhere -all -products * `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-            -property installationPath
-        foreach ($path in $installations) {
-            $trimmed = $path.Trim()
-            if (Test-Path (Join-Path $trimmed "VC\Redist\MSVC")) {
-                return $trimmed
-            }
-        }
-        $latest = & $vswhere -latest -products * `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
-            -property installationPath
-        if ($latest) { return $latest.Trim() }
+Push-Location $Root
+try {
+    if (-not $SkipTests) {
+        Write-Host ""
+        Write-Host "== Nyan-Q / test ==" -ForegroundColor Cyan
+        & cargo test --workspace --locked
+        if ($LASTEXITCODE -ne 0) { throw "Cargo workspace tests failed." }
     }
-    $fallbacks = @(
-        "C:\Program Files\Microsoft Visual Studio\2022\Community",
-        "C:\Program Files\Microsoft Visual Studio\2022\Professional",
-        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise",
-        "C:\Program Files\Microsoft Visual Studio\18\Community"
-    )
-    foreach ($candidate in $fallbacks) {
-        if (Test-Path (Join-Path $candidate "VC\Auxiliary\Build\vcvars64.bat")) {
-            return $candidate
-        }
-    }
-    return $null
-}
 
-$CMake = Resolve-CMake
-$CTest = Join-Path (Split-Path $CMake -Parent) "ctest.exe"
-$BuildApp = Join-Path $BuildDir "Release\Nyan-Q.exe"
-$VSInstall = Find-VisualStudio
-if ($VSInstall) {
-    $env:VCINSTALLDIR = Join-Path $VSInstall "VC\"
-} else {
-    Write-Warning "Visual Studio installation not found; MSVC runtime may not be bundled."
-}
-
-Write-Host ""
-Write-Host "== Nyan-Q / configure ==" -ForegroundColor Cyan
-& $CMake -S $Root -B $BuildDir -G "Visual Studio 17 2022" -A x64 `
-    -DCMAKE_PREFIX_PATH="$QtDir" -DBUILD_TESTING=ON
-if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
-
-Write-Host ""
-Write-Host "== Nyan-Q / build ==" -ForegroundColor Cyan
-$jobs = if ($env:NUMBER_OF_PROCESSORS) { [int]$env:NUMBER_OF_PROCESSORS } else { 8 }
-& $CMake --build $BuildDir --config Release --parallel $jobs
-if ($LASTEXITCODE -ne 0) { throw "Build failed." }
-
-if (-not $SkipTests) {
     Write-Host ""
-    Write-Host "== Nyan-Q / tests ==" -ForegroundColor Cyan
-    & $CTest --test-dir $BuildDir -C Release --output-on-failure
-    if ($LASTEXITCODE -ne 0) { throw "Tests failed." }
+    Write-Host "== Nyan-Q / build (release) ==" -ForegroundColor Cyan
+    & cargo build --release --workspace --locked
+    if ($LASTEXITCODE -ne 0) { throw "Cargo release build failed." }
+}
+finally {
+    Pop-Location
 }
 
-if (-not (Test-Path $BuildApp)) { throw "Build output not found: $BuildApp" }
+$ReleaseDir = Join-Path $TargetDir "release"
+$BuildApp = Join-Path $ReleaseDir "Nyan-Q.exe"
+$BuildService = Join-Path $ReleaseDir "nyanq-service.exe"
+if (-not (Test-Path -LiteralPath $BuildApp)) { throw "Build output not found: $BuildApp" }
+if (-not (Test-Path -LiteralPath $BuildService)) { throw "Build output not found: $BuildService" }
 
 Write-Host ""
 Write-Host "== Nyan-Q / package ==" -ForegroundColor Cyan
@@ -127,96 +82,37 @@ if (-not $OutDir.StartsWith($DistRoot + [System.IO.Path]::DirectorySeparatorChar
         [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Refusing to clean an unexpected path: $OutDir"
 }
-if (Test-Path $OutDir) { Remove-Item -LiteralPath $OutDir -Recurse -Force }
+if (Test-Path -LiteralPath $OutDir) { Remove-Item -LiteralPath $OutDir -Recurse -Force }
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
-Copy-Item $BuildApp (Join-Path $OutDir "Nyan-Q.exe") -Force
-Copy-Item (Join-Path $BuildDir "Release\nyanq-service.exe") $OutDir -Force
-Copy-Item (Join-Path $Root "third_party\mihomo\mihomo.exe") $OutDir -Force
-Copy-Item (Join-Path $Root "third_party\mihomo\wintun.dll") $OutDir -Force
-Copy-Item (Join-Path $Root "README.md") $OutDir -Force
-Copy-Item (Join-Path $Root "THIRD_PARTY_NOTICES.md") $OutDir -Force
-Copy-Item (Join-Path $Root "LICENSE") $OutDir -Force
-Copy-Item (Join-Path $Root "licenses") $OutDir -Recurse -Force
-if (Test-Path (Join-Path $Root "docs")) {
-    Copy-Item (Join-Path $Root "docs") $OutDir -Recurse -Force
+Copy-Item -LiteralPath $BuildApp -Destination (Join-Path $OutDir "Nyan-Q.exe") -Force
+Copy-Item -LiteralPath $BuildService -Destination (Join-Path $OutDir "nyanq-service.exe") -Force
+Copy-Item -LiteralPath (Join-Path $Root "third_party\mihomo\mihomo.exe") -Destination $OutDir -Force
+Copy-Item -LiteralPath (Join-Path $Root "third_party\mihomo\wintun.dll") -Destination $OutDir -Force
+Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination $OutDir -Force
+Copy-Item -LiteralPath (Join-Path $Root "THIRD_PARTY_NOTICES.md") -Destination $OutDir -Force
+Copy-Item -LiteralPath (Join-Path $Root "LICENSE") -Destination $OutDir -Force
+Copy-Item -LiteralPath (Join-Path $Root "licenses") -Destination $OutDir -Recurse -Force
+if (Test-Path -LiteralPath (Join-Path $Root "docs")) {
+    Copy-Item -LiteralPath (Join-Path $Root "docs") -Destination $OutDir -Recurse -Force
 }
-if (Test-Path (Join-Path $Root "examples")) {
-    Copy-Item (Join-Path $Root "examples") $OutDir -Recurse -Force
-}
-
-$WinDeployQt = Join-Path $QtDir "bin\windeployqt.exe"
-Write-Host "Deploying Qt runtime from $QtDir" -ForegroundColor DarkGray
-& $WinDeployQt --release --no-translations --no-opengl-sw --compiler-runtime `
-    --dir $OutDir (Join-Path $OutDir "Nyan-Q.exe")
-if ($LASTEXITCODE -ne 0) { throw "windeployqt failed." }
-
-# windeployqt only finds the VC redist when VCINSTALLDIR is available. Copy
-# the x64 CRT explicitly as a fallback so the package stays self-contained.
-if ($VSInstall) {
-    $redistRoot = Join-Path $VSInstall "VC\Redist\MSVC"
-    if (Test-Path $redistRoot) {
-        $versionDir = Get-ChildItem $redistRoot -Directory |
-            Where-Object { Test-Path (Join-Path $_.FullName "x64\Microsoft.VC143.CRT") } |
-            Sort-Object Name -Descending | Select-Object -First 1
-        if ($versionDir) {
-            $crtDir = Join-Path $versionDir.FullName "x64\Microsoft.VC143.CRT"
-            Copy-Item (Join-Path $crtDir "*.dll") $OutDir -Force
-            $stagedVCRedist = Join-Path $OutDir "vc_redist.x64.exe"
-            if (Test-Path $stagedVCRedist) {
-                Remove-Item -LiteralPath $stagedVCRedist -Force
-            }
-        }
-    }
-}
-$missingCrt = @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll") |
-    Where-Object { -not (Test-Path (Join-Path $OutDir $_)) }
-if ($missingCrt.Count -gt 0) {
-    throw "MSVC runtime DLLs were not bundled: $($missingCrt -join ', ')."
+if (Test-Path -LiteralPath (Join-Path $Root "examples")) {
+    Copy-Item -LiteralPath (Join-Path $Root "examples") -Destination $OutDir -Recurse -Force
 }
 
-# Smoke-run the packaged binary with no Qt bin directory on PATH. Local DLLs
-# must satisfy the runtime dependencies for the package to be considered good.
-Write-Host "Verifying packaged executable..." -ForegroundColor DarkGray
-$savedPath = $env:Path
-$preview = Join-Path $OutDir "package-check.png"
-try {
-    if (Test-Path $preview) { Remove-Item -LiteralPath $preview -Force }
-    $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
-    $process = Start-Process -FilePath (Join-Path $OutDir "Nyan-Q.exe") `
-        -ArgumentList @("--demo", "--screenshot", "`"$preview`"", "--page", "dashboard") `
-        -WindowStyle Hidden -Wait -PassThru
-    if ($process.ExitCode -ne 0 -or -not (Test-Path $preview)) {
-        throw "Packaged executable failed to render a screenshot (exit $($process.ExitCode))."
-    }
-
-    $editorPreview = Join-Path $OutDir "package-editor-check.png"
-    $editorProcess = Start-Process -FilePath (Join-Path $OutDir "Nyan-Q.exe") `
-        -ArgumentList @("--demo", "--screenshot-editor", "`"$editorPreview`"") `
-        -WindowStyle Hidden -Wait -PassThru
-    if ($editorProcess.ExitCode -ne 0 -or -not (Test-Path $editorPreview)) {
-        throw "Packaged editor check failed (exit $($editorProcess.ExitCode))."
-    }
-    Remove-Item -LiteralPath $editorPreview -Force -ErrorAction SilentlyContinue
-
-    $scriptPreview = Join-Path $OutDir "package-script-check.png"
-    $scriptProcess = Start-Process -FilePath (Join-Path $OutDir "Nyan-Q.exe") `
-        -ArgumentList @("--demo", "--screenshot-script", "`"$scriptPreview`"") `
-        -WindowStyle Hidden -Wait -PassThru
-    if ($scriptProcess.ExitCode -ne 0 -or -not (Test-Path $scriptPreview)) {
-        throw "Packaged script editor check failed (exit $($scriptProcess.ExitCode))."
-    }
-    Remove-Item -LiteralPath $scriptPreview -Force -ErrorAction SilentlyContinue
-}
-finally {
-    $env:Path = $savedPath
-    if (Test-Path $preview) { Remove-Item -LiteralPath $preview -Force }
+Write-Host "Running packaged headless smoke-test..." -ForegroundColor DarkGray
+$smokeProcess = Start-Process -FilePath (Join-Path $OutDir "Nyan-Q.exe") `
+    -ArgumentList @("--smoke-test") `
+    -WorkingDirectory $OutDir `
+    -NoNewWindow -Wait -PassThru
+if ($smokeProcess.ExitCode -ne 0) {
+    throw "Packaged executable failed --smoke-test (exit $($smokeProcess.ExitCode))."
 }
 
-if (Test-Path $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
 Compress-Archive -Path $OutDir -DestinationPath $ZipPath -CompressionLevel Optimal
 
-$sizeMb = [math]::Round((Get-Item $ZipPath).Length / 1MB, 1)
+$sizeMb = [math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1MB, 1)
 Write-Host ""
 Write-Host "Package ready:" -ForegroundColor Green
 Write-Host "  $OutDir"
@@ -227,7 +123,7 @@ if ($Installer) {
     Write-Host "== Nyan-Q / installer ==" -ForegroundColor Cyan
     $NyanSetup = Resolve-NyanSetup
     $VCRedist = Join-Path $Root "third_party\vcredist\vc_redist.x64.exe"
-    if (-not (Test-Path $VCRedist)) {
+    if (-not (Test-Path -LiteralPath $VCRedist)) {
         throw "VC++ redistributable not found: $VCRedist"
     }
 
@@ -245,25 +141,13 @@ if ($Installer) {
         }
     }
 
-    # Build a clean installer payload. The portable zip keeps docs/examples;
-    # the installer only needs the runtime files plus notices.
-    Copy-Item $OutDir $SetupPayload -Recurse -Force
+    Copy-Item -LiteralPath $OutDir -Destination $SetupPayload -Recurse -Force
     $runtimeDocs = Join-Path $SetupPayload "docs"
     if (Test-Path -LiteralPath $runtimeDocs) {
         Remove-Item -LiteralPath $runtimeDocs -Recurse -Force
     }
-    # windeployqt may copy the redistributable into the portable directory.
-    # The installer bundles it once through the prerequisite action instead.
-    $payloadRedist = Join-Path $SetupPayload "vc_redist.x64.exe"
-    if (Test-Path -LiteralPath $payloadRedist) {
-        Remove-Item -LiteralPath $payloadRedist -Force
-    }
-    # -Include is ineffective for a literal directory path under Windows
-    # PowerShell 5.1 (it would match every file); filter explicitly so the
-    # installer payload keeps all runtime files under both PS 5.1 and PS 7.
     Get-ChildItem -LiteralPath $SetupPayload -Recurse -File |
-        Where-Object { $_.Name -like '*.log' -or $_.Name -like '*.pdb' -or
-                       $_.Name -like 'package-*.png' } |
+        Where-Object { $_.Name -like '*.log' -or $_.Name -like '*.pdb' } |
         Remove-Item -Force -ErrorAction SilentlyContinue
 
     $licenseText = Get-Content -LiteralPath (Join-Path $Root "LICENSE") -Raw
@@ -326,7 +210,6 @@ if ($Installer) {
         throw "Nyan Setup packaging failed (exit $($packProcess.ExitCode))."
     }
 
-    # Validate the produced self-extracting installer without running the GUI.
     $verifyDir = Join-Path $env:TEMP ("nyan-q-installer-verify-" + [guid]::NewGuid().ToString("N"))
     try {
         $verifyProcess = Start-Process -FilePath $SetupPath `
@@ -349,6 +232,6 @@ if ($Installer) {
         }
     }
 
-    $setupSizeMb = [math]::Round((Get-Item $SetupPath).Length / 1MB, 1)
+    $setupSizeMb = [math]::Round((Get-Item -LiteralPath $SetupPath).Length / 1MB, 1)
     Write-Host "  $SetupPath ($setupSizeMb MB)" -ForegroundColor Green
 }

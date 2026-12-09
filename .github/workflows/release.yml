@@ -31,27 +31,26 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.tag || github.ref }}
 
-      - name: Validate tag and project version
+      - name: Validate tag and workspace version
         shell: pwsh
         env:
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
           $tag = $env:RELEASE_TAG
-          $cmake = Get-Content CMakeLists.txt -Raw
-          if ($cmake -notmatch 'project\(Nyan-Q VERSION ([0-9]+\.[0-9]+\.[0-9]+)') {
-              throw "Unable to read the project version from CMakeLists.txt."
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"') {
+              throw "Unable to read workspace version from Cargo.toml."
           }
           $version = $Matches[1]
           if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' -or $tag -ne "v$version") {
-              throw "Tag $tag does not match project version v$version."
+              throw "Tag $tag does not match workspace version v$version."
           }
           $tagCommit = & git rev-parse --verify "refs/tags/$tag^{commit}"
           if ($LASTEXITCODE -ne 0 -or $tagCommit -ne (& git rev-parse HEAD)) {
               throw "The checked out commit does not match release tag $tag."
           }
 
-          $previous = ""
           $previousTags = @(& git tag --merged "$tag^" --sort=-version:refname)
           if ($LASTEXITCODE -ne 0) {
               throw "Unable to determine the previous release tag."
@@ -65,58 +64,19 @@ jobs:
           Write-Host "Version: $version"
           Write-Host "Previous tag: $previous"
 
-      - name: Install Qt
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $qtRoot = "C:\Qt\6.12.0\msvc2022_64"
-          New-Item -ItemType Directory -Path $qtRoot -Force | Out-Null
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
 
-          $repo = "https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6120/qt6_6120_msvc2022_64"
-          $packageName = "qt.qt6.6120.win64_msvc2022_64"
-          [xml]$updates = (Invoke-WebRequest -Uri "$repo/Updates.xml" -UseBasicParsing).Content
-          $package = $updates.Updates.PackageUpdate |
-              Where-Object { $_.Name -eq $packageName } |
-              Select-Object -First 1
-          if (-not $package) {
-              throw "Qt package metadata not found for $packageName."
-          }
-
-          $archive = (($package.DownloadableArchives -split ",") | Select-Object -First 1).Trim()
-          $url = "$repo/$packageName/$($package.Version)$archive"
-          $archivePath = Join-Path $env:RUNNER_TEMP $archive
-          Write-Host "Downloading $url"
-          Invoke-WebRequest -Uri $url -OutFile $archivePath -UseBasicParsing
-          $expectedHash = ((Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content -split '\s+')[0]
-          if ((Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash -ne $expectedHash) {
-              throw "Qt base archive SHA256 verification failed."
-          }
-
-          $sevenZip = @(
-              "C:\Program Files\7-Zip\7z.exe",
-              "C:\Program Files (x86)\7-Zip\7z.exe",
-              (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
-          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-          if (-not $sevenZip) {
-              throw "7-Zip was not found on the runner."
-          }
-
-          & $sevenZip x $archivePath "-o$qtRoot" -y
-          if ($LASTEXITCODE -ne 0) {
-              throw "Failed to extract the Qt base archive."
-          }
-          if (-not (Test-Path (Join-Path $qtRoot "bin\windeployqt.exe"))) {
-              throw "Qt base files were not installed correctly."
-          }
-
-          "QT_DIR=$qtRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "Qt directory: $qtRoot"
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
 
       - name: Build, test and package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          .\scripts\package.ps1 -QtDir $env:QT_DIR -Installer
+          .\scripts\package.ps1 -Installer
 
       - name: Generate checksums and release notes
         shell: pwsh

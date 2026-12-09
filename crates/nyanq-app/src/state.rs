@@ -1,0 +1,2437 @@
+use crate::assets::STARTER_YAML;
+use chrono::{Local, Utc};
+use gpui_kit::{AppContext as _, AsyncApp, Context, EventEmitter, Task};
+use nyanq_core::formatters::{format_rate, local_lan_ip};
+use nyanq_core::mihomo_api::MihomoApi;
+use nyanq_core::mihomo_process::{
+    MihomoProcess, ProcessExitReason, current_process_working_set_bytes,
+};
+use nyanq_core::network_probe::{NetworkProbe, initial_site_latencies};
+use nyanq_core::paths::AppPaths;
+use nyanq_core::profile_store::{ProfileStore, download_subscription};
+use nyanq_core::runtime_config::RuntimeConfig;
+use nyanq_core::service_protocol::{ServiceClient, ServiceInstaller, token_path};
+use nyanq_core::settings::SettingsStore;
+use nyanq_core::system_proxy::SystemProxy;
+use nyanq_core::types::{
+    AppSettings, ConnectionItem, ConnectionsSnapshot, CoreState, ExitInfo, LogEntry, LogLevel,
+    MemorySample, Profile, ProfileKind, ProxyGroup, ProxyNode, RuleItem, SiteLatency,
+    TrafficSample, TrayStatus, UpdateDownloadState, UpdateInfo,
+};
+use nyanq_core::update_checker::{UpdateCheckOutcome, UpdateChecker};
+use nyanq_scripting::downloader::download_script;
+use nyanq_scripting::pipeline::{ConfigComposer, PipelineRequest};
+use nyanq_scripting::repository::ScriptRepository;
+use nyanq_scripting::types::{
+    ScriptExecutionLimits, ScriptLogLevel, ScriptMetadata, ScriptSettings, ScriptSourceKind,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+const MAX_TRAFFIC_SAMPLES: usize = 60;
+const MAX_MEMORY_SAMPLES: usize = 24;
+const MAX_LOG_ENTRIES: usize = 3000;
+const APP_LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    Notify {
+        level: LogLevel,
+        message: String,
+    },
+    ThemeChanged(String),
+    UpdateAvailable(UpdateInfo),
+    ScriptRemoteUpdated {
+        script_name: String,
+        before_sha: String,
+        after_sha: String,
+        before_code: String,
+        after_code: String,
+    },
+    RequestOpenEditorConfig(String),
+    RequestOpenEditorScript(String),
+}
+
+pub struct AppState {
+    pub demo: bool,
+    pub window_visible: bool,
+    pub settings: AppSettings,
+    pub core_state: CoreState,
+    pub core_version: String,
+    pub started_at: Option<Instant>,
+    pub connected_secs: u64,
+    pub last_traffic_at: Option<Instant>,
+
+    pub profiles: ProfileStore,
+    pub profile_busy: bool,
+    pub scripts: ScriptRepository,
+    pub script_busy: bool,
+
+    pub groups: Vec<ProxyGroup>,
+    pub selected_group: Option<String>,
+    pub testing_group: bool,
+    pub connections: ConnectionsSnapshot,
+    pub rules: Vec<RuleItem>,
+
+    pub traffic_history: VecDeque<TrafficSample>,
+    pub latest_traffic: TrafficSample,
+    pub memory_history: VecDeque<MemorySample>,
+    pub latest_memory: MemorySample,
+
+    pub exit_info: ExitInfo,
+    pub site_latencies: Vec<SiteLatency>,
+    pub lan_ip: String,
+
+    pub logs: VecDeque<LogEntry>,
+    next_log_id: u64,
+
+    pub latest_update: Option<UpdateInfo>,
+    pub update_checking: bool,
+    pub update_status_text: String,
+    pub update_download_state: UpdateDownloadState,
+
+    rt: Arc<tokio::runtime::Runtime>,
+    system_proxy: Arc<SystemProxy>,
+    process: Arc<MihomoProcess>,
+    traffic_shutdown: Option<watch::Sender<bool>>,
+    incoming_logs: Arc<Mutex<Vec<(LogLevel, String)>>>,
+    incoming_exit: Arc<Mutex<Option<ProcessExitReason>>>,
+    incoming_traffic: Arc<Mutex<Vec<TrafficSample>>>,
+
+    last_probe_at: Option<Instant>,
+    pending_probe_refresh: bool,
+    last_sub_attempt: HashMap<String, Instant>,
+    pending_script_rollback: HashMap<String, String>,
+    reload_generation: Arc<AtomicU64>,
+    shutting_down: bool,
+
+    _tasks: Vec<Task<()>>,
+}
+
+impl EventEmitter<AppEvent> for AppState {}
+
+impl AppState {
+    pub fn new(demo: bool, smoke_test: bool, cx: &mut Context<Self>) -> Self {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .thread_name("nyanq-tokio")
+                .build()
+                .expect("build tokio runtime"),
+        );
+
+        let settings = SettingsStore::default_store().load();
+        if !demo && !smoke_test {
+            let _ = SettingsStore::apply_launch_at_login(settings.auto_launch);
+        }
+
+        let profiles = ProfileStore::open_default();
+        let scripts = ScriptRepository::open_default();
+        let lan_ip = if demo {
+            "192.168.1.24".to_string()
+        } else {
+            local_lan_ip()
+        };
+
+        let incoming_logs: Arc<Mutex<Vec<(LogLevel, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let incoming_exit: Arc<Mutex<Option<ProcessExitReason>>> = Arc::new(Mutex::new(None));
+        let incoming_traffic: Arc<Mutex<Vec<TrafficSample>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let process = Arc::new(MihomoProcess::new());
+        {
+            let log_q = incoming_logs.clone();
+            let exit_q = incoming_exit.clone();
+            process.set_callbacks(
+                Arc::new(move |line| {
+                    let level = infer_core_log_level(&line);
+                    if let Ok(mut g) = log_q.lock() {
+                        g.push((level, line));
+                    }
+                }),
+                Arc::new(move |reason| {
+                    if let Ok(mut g) = exit_q.lock() {
+                        *g = Some(reason);
+                    }
+                }),
+            );
+        }
+
+        let mut state = Self {
+            demo,
+            window_visible: true,
+            settings,
+            core_state: CoreState::Stopped,
+            core_version: String::new(),
+            started_at: None,
+            connected_secs: 0,
+            last_traffic_at: None,
+            profiles,
+            profile_busy: false,
+            scripts,
+            script_busy: false,
+            groups: Vec::new(),
+            selected_group: None,
+            testing_group: false,
+            connections: ConnectionsSnapshot::default(),
+            rules: Vec::new(),
+            traffic_history: VecDeque::with_capacity(MAX_TRAFFIC_SAMPLES),
+            latest_traffic: TrafficSample::default(),
+            memory_history: VecDeque::with_capacity(MAX_MEMORY_SAMPLES),
+            latest_memory: MemorySample::default(),
+            exit_info: ExitInfo::default(),
+            site_latencies: initial_site_latencies(),
+            lan_ip,
+            logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+            next_log_id: 1,
+            latest_update: None,
+            update_checking: false,
+            update_status_text: String::new(),
+            update_download_state: UpdateDownloadState::Idle,
+            rt,
+            system_proxy: Arc::new(SystemProxy::new()),
+            process,
+            traffic_shutdown: None,
+            incoming_logs,
+            incoming_exit,
+            incoming_traffic,
+            last_probe_at: None,
+            pending_probe_refresh: false,
+            last_sub_attempt: HashMap::new(),
+            pending_script_rollback: HashMap::new(),
+            reload_generation: Arc::new(AtomicU64::new(0)),
+            shutting_down: false,
+            _tasks: Vec::new(),
+        };
+
+        if demo {
+            state.populate_demo_data();
+        } else {
+            state.append_log(
+                LogLevel::Info,
+                format!("Nyan-Q {} 已就绪（GPUI Kit）", nyanq_core::VERSION),
+            );
+        }
+
+        state.start_background_loops(cx);
+        state
+    }
+
+    pub fn tokio(&self) -> Arc<tokio::runtime::Runtime> {
+        self.rt.clone()
+    }
+
+    pub fn tray_status(&self) -> TrayStatus {
+        TrayStatus::from_state(
+            self.core_state,
+            self.settings.tun_enabled,
+            self.settings.system_proxy_enabled,
+            &self.settings.mode,
+        )
+    }
+
+    pub fn tray_tooltip(&self) -> String {
+        if self.core_state == CoreState::Running {
+            let active_name = self
+                .profiles
+                .active_profile()
+                .map(|p| p.name.as_str())
+                .unwrap_or("未选择配置");
+            format!(
+                "Nyan-Q · {}\n{}  ·  下载 {}  上传 {}",
+                self.core_state.label_zh(),
+                active_name,
+                format_rate(self.latest_traffic.down_bps),
+                format_rate(self.latest_traffic.up_bps)
+            )
+        } else {
+            format!("Nyan-Q · {}", self.core_state.label_zh())
+        }
+    }
+
+    pub fn api(&self) -> MihomoApi {
+        MihomoApi::new(self.settings.controller_port, self.settings.secret.clone())
+    }
+
+    pub fn has_visible_update(&self) -> Option<&UpdateInfo> {
+        let info = self.latest_update.as_ref()?;
+        if !self.settings.skipped_update_version.is_empty()
+            && info
+                .version
+                .eq_ignore_ascii_case(&self.settings.skipped_update_version)
+        {
+            return None;
+        }
+        Some(info)
+    }
+
+    pub fn append_log(&mut self, level: LogLevel, message: impl Into<String>) {
+        let msg = message.into();
+        let min_lvl = LogLevel::from_config_str(&self.settings.app_log_level);
+        if level >= min_lvl && self.settings.app_log_to_file && !self.demo {
+            write_app_log_line(level, &msg);
+        }
+        let id = self.next_log_id;
+        self.next_log_id = self.next_log_id.wrapping_add(1);
+        if self.logs.len() >= MAX_LOG_ENTRIES {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(LogEntry {
+            id,
+            timestamp: Local::now(),
+            level,
+            message: msg,
+        });
+    }
+
+    pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        self.logs.clear();
+        cx.notify();
+    }
+
+    pub fn set_window_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.window_visible == visible {
+            return;
+        }
+        self.window_visible = visible;
+        if visible && !self.demo && self.core_state == CoreState::Running {
+            // Immediate API refresh on foreground restore
+            self.refresh_api_snapshot(cx);
+            // Respect 45-second cooldown before refreshing external exit IP / site probes
+            let cooldown_ok = self.pending_probe_refresh
+                || self
+                    .last_probe_at
+                    .map(|t| t.elapsed() >= Duration::from_secs(45))
+                    .unwrap_or(true);
+            if cooldown_ok {
+                self.pending_probe_refresh = false;
+                self.refresh_network_probes(cx);
+            }
+            self.sample_memory();
+            cx.notify();
+        }
+    }
+
+    // =========================================================================
+    // Core Lifecycle: Start / Stop / Restart / Hot-Reload
+    // =========================================================================
+
+    pub fn start_core(&mut self, cx: &mut Context<Self>) {
+        if self.demo {
+            self.core_state = CoreState::Running;
+            cx.notify();
+            return;
+        }
+        if matches!(
+            self.core_state,
+            CoreState::Running | CoreState::Starting | CoreState::Stopping
+        ) {
+            return;
+        }
+
+        let Some(active) = self.profiles.active_profile().cloned() else {
+            self.emit_notify(
+                LogLevel::Warning,
+                "请先在「配置」页导入 Clash / Mihomo 订阅或本地 YAML 文件",
+                cx,
+            );
+            return;
+        };
+
+        let Some(core_path) = AppPaths::resolve_core_path(&self.settings.core_path) else {
+            self.core_state = CoreState::Failed;
+            self.emit_notify(
+                LogLevel::Error,
+                "未找到 mihomo.exe，请在「设置 → 内核」中指定路径",
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+
+        let raw_yaml = match self.profiles.read_config_content(&active.id) {
+            Ok(c) => c,
+            Err(e) => {
+                self.core_state = CoreState::Failed;
+                self.emit_notify(LogLevel::Error, e, cx);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.core_state = CoreState::Starting;
+        self.append_log(
+            LogLevel::Info,
+            format!("正在为配置「{}」构建运行时配置并启动 Mihomo…", active.name),
+        );
+        cx.notify();
+
+        let steps = self.scripts.resolve_steps(&active.id);
+        let script_settings = self.scripts.settings().clone();
+        let settings = self.settings.clone();
+        let data_dir = AppPaths::data_dir();
+        let runtime_cfg = AppPaths::runtime_config_file();
+        let candidate_cfg = AppPaths::candidate_config_file();
+        let process = self.process.clone();
+        let profile_name = active.name.clone();
+        let tun = settings.tun_enabled;
+        let controller_port = settings.controller_port;
+        let secret = settings.secret.clone();
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let build_res: Result<(Vec<String>, bool), (String, Option<String>)> = cx
+                .background_spawn(async move {
+                    let warnings = if !steps.is_empty() {
+                        let req = PipelineRequest {
+                            raw_yaml,
+                            profile_name,
+                            settings: settings.clone(),
+                            steps,
+                            limits: ScriptExecutionLimits::from(&script_settings),
+                            stop_on_error: script_settings.stop_on_error,
+                            apply_client_settings: true,
+                            compute_diff: false,
+                        };
+                        let res = ConfigComposer::compose_and_commit(
+                            req,
+                            &candidate_cfg,
+                            &runtime_cfg,
+                            Some((&core_path, &data_dir, 20_000)),
+                            None,
+                        );
+                        if !res.ok {
+                            return Err((res.error, res.failing_script_id));
+                        }
+                        res.warnings
+                    } else {
+                        match RuntimeConfig::write(&raw_yaml, &settings, &runtime_cfg) {
+                            Ok(built) => built.warnings,
+                            Err(e) => return Err((e, None)),
+                        }
+                    };
+
+                    // Launch via Helper Service when TUN is enabled and available; else direct
+                    let use_service = tun && ServiceClient::is_available();
+                    if use_service {
+                        process
+                            .start_via_service(&data_dir, &runtime_cfg, controller_port, &secret)
+                            .map_err(|e| (e, None))?;
+                    } else {
+                        process
+                            .start_direct(
+                                &core_path,
+                                &data_dir,
+                                &runtime_cfg,
+                                controller_port,
+                                &secret,
+                            )
+                            .map_err(|e| (e, None))?;
+                    }
+                    Ok((warnings, use_service))
+                })
+                .await;
+
+            match build_res {
+                Ok((warnings, use_service)) => {
+                    let _ = this.update(cx, |state, cx| {
+                        for w in warnings {
+                            state.append_log(LogLevel::Warning, w);
+                        }
+                        state.pending_script_rollback.clear();
+                        state.append_log(
+                            LogLevel::Info,
+                            if use_service {
+                                "Mihomo 已通过 NyanQHelperService（TUN 权限服务）启动，正在等待控制器就绪…"
+                            } else {
+                                "Mihomo 进程已启动，正在等待控制器就绪…"
+                            },
+                        );
+                        state.poll_until_core_ready(cx);
+                        cx.notify();
+                    });
+                }
+                Err((err, failing_sid)) => {
+                    let _ = this.update(cx, |state, cx| {
+                        state.core_state = CoreState::Failed;
+                        if let Some(sid) = failing_sid {
+                            state.try_auto_rollback_script(&sid);
+                        }
+                        state.emit_notify(LogLevel::Error, format!("启动失败：{err}"), cx);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll_until_core_ready(&mut self, cx: &mut Context<Self>) {
+        let api = self.api();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let deadline = Instant::now() + Duration::from_secs(35);
+            while Instant::now() < deadline {
+                let version_res = cx
+                    .background_spawn({
+                        let api = api.clone();
+                        let rt = rt.clone();
+                        async move { rt.block_on(api.get_version()) }
+                    })
+                    .await;
+
+                if let Ok((ver, _meta)) = version_res {
+                    let _ = this.update(cx, |state, cx| {
+                        if state.core_state != CoreState::Starting {
+                            return;
+                        }
+                        state.on_core_ready(ver, cx);
+                    });
+                    return;
+                }
+
+                let still_starting = this
+                    .read_with(cx, |s, _| {
+                        s.core_state == CoreState::Starting && s.process.is_running()
+                    })
+                    .unwrap_or(false);
+                if !still_starting {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+            }
+
+            let _ = this.update(cx, |state, cx| {
+                if state.core_state == CoreState::Starting {
+                    state.core_state = CoreState::Failed;
+                    state.process.stop_and_wait(2500);
+                    state.emit_notify(
+                        LogLevel::Error,
+                        "等待 Mihomo 控制器就绪超时（35 秒），请检查日志或端口占用",
+                        cx,
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_core_ready(&mut self, version: String, cx: &mut Context<Self>) {
+        self.core_state = CoreState::Running;
+        self.core_version = version.clone();
+        self.started_at = Some(Instant::now());
+        self.connected_secs = 0;
+        self.traffic_history.clear();
+        self.append_log(LogLevel::Info, format!("Mihomo {version} 已就绪并进入保护状态"));
+
+        if self.settings.system_proxy_enabled
+            && let Err(e) = self.system_proxy.enable(self.settings.mixed_port)
+        {
+            self.settings.system_proxy_enabled = false;
+            let _ = SettingsStore::default_store().save(&self.settings);
+            self.emit_notify(LogLevel::Warning, format!("开启系统代理失败：{e}"), cx);
+        }
+
+        self.start_traffic_stream();
+        self.refresh_api_snapshot(cx);
+        self.refresh_rules(cx);
+        if self.window_visible {
+            self.refresh_network_probes(cx);
+        } else {
+            self.pending_probe_refresh = true;
+        }
+        cx.notify();
+    }
+
+    fn start_traffic_stream(&mut self) {
+        self.stop_traffic_stream();
+        let (tx, rx) = watch::channel(false);
+        self.traffic_shutdown = Some(tx);
+        let api = self.api();
+        let q = self.incoming_traffic.clone();
+        self.rt.spawn(async move {
+            api.run_traffic_stream(rx, move |sample| {
+                if let Ok(mut g) = q.lock() {
+                    g.push(sample);
+                }
+            })
+            .await;
+        });
+    }
+
+    fn stop_traffic_stream(&mut self) {
+        if let Some(tx) = self.traffic_shutdown.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    pub fn stop_core(&mut self, restart_after: bool, cx: &mut Context<Self>) {
+        if self.demo {
+            self.core_state = if restart_after {
+                CoreState::Running
+            } else {
+                CoreState::Stopped
+            };
+            cx.notify();
+            return;
+        }
+        if self.core_state == CoreState::Stopped {
+            if restart_after {
+                self.start_core(cx);
+            }
+            return;
+        }
+
+        self.core_state = CoreState::Stopping;
+        self.stop_traffic_stream();
+        if self.system_proxy.applied_by_us() {
+            let _ = self.system_proxy.disable();
+        }
+        cx.notify();
+
+        let process = self.process.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let ok = cx
+                .background_spawn(async move { process.stop_and_wait(4000) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                if ok {
+                    state.core_state = CoreState::Stopped;
+                    state.started_at = None;
+                    state.connected_secs = 0;
+                    state.latest_traffic = TrafficSample::default();
+                    state.traffic_history.clear();
+                    state.connections = ConnectionsSnapshot::default();
+                    state.append_log(LogLevel::Info, "Mihomo 内核已停止");
+                } else {
+                    state.core_state = CoreState::Running;
+                    state.emit_notify(
+                        LogLevel::Warning,
+                        "停止 Helper 托管的内核未获确认，仍保持监控",
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+            if ok && restart_after {
+                cx.background_executor()
+                    .timer(Duration::from_millis(220))
+                    .await;
+                let _ = this.update(cx, |state, cx| state.start_core(cx));
+            }
+        })
+        .detach();
+    }
+
+    pub fn restart_core(&mut self, cx: &mut Context<Self>) {
+        self.stop_core(true, cx);
+    }
+
+    pub fn schedule_config_reload(&mut self, cx: &mut Context<Self>) {
+        if self.demo || self.core_state != CoreState::Running {
+            return;
+        }
+        let reload_gen = self.reload_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let gen_ref = self.reload_generation.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            if gen_ref.load(Ordering::SeqCst) != reload_gen {
+                return;
+            }
+            let _ = this.update(cx, |state, cx| state.perform_config_reload(cx));
+        })
+        .detach();
+    }
+
+    fn perform_config_reload(&mut self, cx: &mut Context<Self>) {
+        if self.core_state != CoreState::Running {
+            return;
+        }
+        let Some(active) = self.profiles.active_profile().cloned() else {
+            return;
+        };
+        let Ok(raw_yaml) = self.profiles.read_config_content(&active.id) else {
+            return;
+        };
+        let steps = self.scripts.resolve_steps(&active.id);
+        let script_settings = self.scripts.settings().clone();
+        let settings = self.settings.clone();
+        let data_dir = AppPaths::data_dir();
+        let runtime_cfg = AppPaths::runtime_config_file();
+        let candidate_cfg = AppPaths::candidate_config_file();
+        let core_path = AppPaths::resolve_core_path(&settings.core_path);
+        let api = self.api();
+        let rt = self.rt.clone();
+        let profile_name = active.name.clone();
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let outcome: Result<Vec<String>, (String, Option<String>)> = cx
+                .background_spawn(async move {
+                    let warnings = if !steps.is_empty() {
+                        let req = PipelineRequest {
+                            raw_yaml,
+                            profile_name,
+                            settings: settings.clone(),
+                            steps,
+                            limits: ScriptExecutionLimits::from(&script_settings),
+                            stop_on_error: script_settings.stop_on_error,
+                            apply_client_settings: true,
+                            compute_diff: false,
+                        };
+                        let validator = core_path.as_deref().map(|p| (p, data_dir.as_path(), 20_000));
+                        let res = ConfigComposer::compose_and_commit(
+                            req,
+                            &candidate_cfg,
+                            &runtime_cfg,
+                            validator,
+                            None,
+                        );
+                        if !res.ok {
+                            return Err((res.error, res.failing_script_id));
+                        }
+                        res.warnings
+                    } else {
+                        match RuntimeConfig::write(&raw_yaml, &settings, &runtime_cfg) {
+                            Ok(built) => built.warnings,
+                            Err(e) => return Err((e, None)),
+                        }
+                    };
+
+                    rt.block_on(api.reload_config(&runtime_cfg))
+                        .map_err(|e| (e, None))?;
+                    Ok(warnings)
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| match outcome {
+                Ok(warnings) => {
+                    for w in warnings {
+                        state.append_log(LogLevel::Warning, w);
+                    }
+                    state.pending_script_rollback.clear();
+                    state.append_log(LogLevel::Info, "运行时配置已热重载");
+                    if state.settings.system_proxy_enabled && state.system_proxy.applied_by_us() {
+                        let _ = state.system_proxy.enable(state.settings.mixed_port);
+                    }
+                    state.refresh_api_snapshot(cx);
+                    state.refresh_rules(cx);
+                    if state.window_visible {
+                        state.refresh_network_probes(cx);
+                    }
+                    cx.notify();
+                }
+                Err((err, failing_sid)) => {
+                    if let Some(sid) = failing_sid {
+                        state.try_auto_rollback_script(&sid);
+                    }
+                    state.emit_notify(LogLevel::Error, format!("热重载配置失败：{err}"), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn try_auto_rollback_script(&mut self, script_id: &str) {
+        if let Some(prev_vid) = self.pending_script_rollback.remove(script_id)
+            && self.scripts.restore_version(script_id, &prev_vid).is_ok()
+        {
+            self.append_log(
+                LogLevel::Warning,
+                format!("远程脚本更新导致配置生成失败，已自动回滚到版本 {prev_vid}"),
+            );
+        }
+    }
+
+    // =========================================================================
+    // Mode / System Proxy / TUN / Settings
+    // =========================================================================
+
+    pub fn set_mode(&mut self, mode: &str, cx: &mut Context<Self>) {
+        let normalized = nyanq_core::settings::normalize_mode(mode);
+        if self.settings.mode == normalized {
+            return;
+        }
+        self.settings.mode = normalized.clone();
+        if !self.demo {
+            let _ = SettingsStore::default_store().save(&self.settings);
+        }
+        let label = match normalized.as_str() {
+            "global" => "全局模式",
+            "direct" => "直连模式",
+            _ => "规则模式",
+        };
+        self.append_log(LogLevel::Info, format!("已切换为{label}"));
+        cx.notify();
+
+        if !self.demo && self.core_state == CoreState::Running {
+            let api = self.api();
+            let rt = self.rt.clone();
+            cx.spawn(async move |this, cx: &mut AsyncApp| {
+                let res = cx
+                    .background_spawn(async move { rt.block_on(api.patch_mode(&normalized)) })
+                    .await;
+                if let Err(e) = res {
+                    let _ = this.update(cx, |s, cx| {
+                        s.emit_notify(LogLevel::Error, e, cx);
+                    });
+                } else {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    let _ = this.update(cx, |s, cx| {
+                        if s.window_visible {
+                            s.refresh_network_probes(cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub fn set_system_proxy(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.system_proxy_enabled = enabled;
+        if self.demo {
+            cx.notify();
+            return;
+        }
+        let _ = SettingsStore::default_store().save(&self.settings);
+        if self.core_state == CoreState::Running {
+            let res = if enabled {
+                self.system_proxy.enable(self.settings.mixed_port)
+            } else {
+                self.system_proxy.disable()
+            };
+            if let Err(e) = res {
+                self.settings.system_proxy_enabled = !enabled;
+                let _ = SettingsStore::default_store().save(&self.settings);
+                self.emit_notify(LogLevel::Error, e, cx);
+            } else {
+                self.append_log(
+                    LogLevel::Info,
+                    if enabled {
+                        format!("已开启 Windows 系统代理（127.0.0.1:{}）", self.settings.mixed_port)
+                    } else {
+                        "已关闭 Windows 系统代理".to_string()
+                    },
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_allow_lan(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.allow_lan == enabled {
+            return;
+        }
+        self.settings.allow_lan = enabled;
+        if !self.demo {
+            let _ = SettingsStore::default_store().save(&self.settings);
+            self.schedule_config_reload(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_tun_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.tun_enabled == enabled {
+            return;
+        }
+        if self.demo {
+            self.settings.tun_enabled = enabled;
+            cx.notify();
+            return;
+        }
+        if !enabled {
+            self.settings.tun_enabled = false;
+            let _ = SettingsStore::default_store().save(&self.settings);
+            self.append_log(LogLevel::Info, "已关闭 TUN 模式，正在切回普通权限内核…");
+            if self.core_state == CoreState::Running {
+                self.restart_core(cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        // Enabling TUN: check elevation or Helper service; install Helper via single UAC if needed
+        let already_elevated = SettingsStore::is_elevated();
+        if already_elevated {
+            self.settings.tun_enabled = true;
+            let _ = SettingsStore::default_store().save(&self.settings);
+            if self.core_state == CoreState::Running {
+                self.restart_core(cx);
+            }
+            cx.notify();
+            return;
+        }
+
+        self.append_log(LogLevel::Info, "正在检查或安装 NyanQHelperService…");
+        cx.notify();
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let ready = cx
+                .background_spawn(async move {
+                    if token_path().is_file() && ServiceClient::wait_until_available(1200) {
+                        return Ok(());
+                    }
+                    ServiceInstaller::install()
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| match ready {
+                Ok(()) => {
+                    state.settings.tun_enabled = true;
+                    let _ = SettingsStore::default_store().save(&state.settings);
+                    state.append_log(LogLevel::Info, "Helper 服务已就绪，正在启用 TUN 模式");
+                    if state.core_state == CoreState::Running {
+                        state.restart_core(cx);
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    state.settings.tun_enabled = false;
+                    let _ = SettingsStore::default_store().save(&state.settings);
+                    state.emit_notify(LogLevel::Error, format!("启用 TUN 失败：{e}"), cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
+        let normalized = nyanq_core::settings::normalize_theme(theme);
+        if self.settings.theme == normalized {
+            return;
+        }
+        self.settings.theme = normalized.clone();
+        if !self.demo {
+            let _ = SettingsStore::default_store().save(&self.settings);
+        }
+        crate::theme::apply_app_theme(&normalized, None, cx);
+        cx.emit(AppEvent::ThemeChanged(normalized));
+        cx.notify();
+    }
+
+    pub fn update_settings(&mut self, mut next: AppSettings, cx: &mut Context<Self>) {
+        if next.delay_test_url.trim().is_empty() {
+            next.delay_test_url = nyanq_core::types::DEFAULT_DELAY_TEST_URL.to_string();
+        }
+        if next.controller_port == next.mixed_port {
+            next.controller_port = if next.mixed_port == 9090 { 9091 } else { 9090 };
+        }
+        let prev = self.settings.clone();
+        let tun_toggled = next.tun_enabled != prev.tun_enabled;
+        let needs_restart = next.controller_port != prev.controller_port
+            || next.secret != prev.secret
+            || next.core_path != prev.core_path;
+        let needs_reload = next.mixed_port != prev.mixed_port
+            || next.allow_lan != prev.allow_lan
+            || next.ipv6 != prev.ipv6
+            || next.log_level != prev.log_level;
+
+        if next.auto_launch != prev.auto_launch
+            && !self.demo
+            && let Err(e) = SettingsStore::apply_launch_at_login(next.auto_launch)
+        {
+            self.emit_notify(LogLevel::Warning, e, cx);
+            next.auto_launch = prev.auto_launch;
+        }
+
+        // Preserve TUN transition through dedicated helper-installer path
+        let desired_tun = next.tun_enabled;
+        if tun_toggled {
+            next.tun_enabled = prev.tun_enabled;
+        }
+
+        self.settings = next;
+        if !self.demo {
+            let _ = SettingsStore::default_store().save(&self.settings);
+        }
+
+        if tun_toggled {
+            self.set_tun_enabled(desired_tun, cx);
+        } else if !self.demo && self.core_state == CoreState::Running {
+            if needs_restart {
+                self.restart_core(cx);
+            } else if needs_reload {
+                self.schedule_config_reload(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    // =========================================================================
+    // Proxies & Connections
+    // =========================================================================
+
+    pub fn select_proxy(&mut self, group: String, proxy: String, cx: &mut Context<Self>) {
+        if let Some(g) = self.groups.iter_mut().find(|g| g.name == group) {
+            g.now = proxy.clone();
+        }
+        cx.notify();
+
+        if self.demo || self.core_state != CoreState::Running {
+            return;
+        }
+        let api = self.api();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { rt.block_on(api.select_proxy(&group, &proxy)) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |s, cx| s.emit_notify(LogLevel::Error, e, cx));
+            } else {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1000))
+                    .await;
+                let _ = this.update(cx, |s, cx| {
+                    if s.window_visible {
+                        s.refresh_network_probes(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn test_group_delays(&mut self, group_name: String, cx: &mut Context<Self>) {
+        let Some(group) = self.groups.iter().find(|g| g.name == group_name) else {
+            return;
+        };
+        let nodes: Vec<String> = group
+            .nodes
+            .iter()
+            .filter(|n| {
+                !n.name.eq_ignore_ascii_case("DIRECT") && !n.name.eq_ignore_ascii_case("REJECT")
+            })
+            .map(|n| n.name.clone())
+            .collect();
+        if nodes.is_empty() {
+            return;
+        }
+
+        if self.demo {
+            let seed = Local::now().timestamp_subsec_millis() as i32;
+            if let Some(g) = self.groups.iter_mut().find(|g| g.name == group_name) {
+                for (i, n) in g.nodes.iter_mut().enumerate() {
+                    if !n.name.eq_ignore_ascii_case("DIRECT") && !n.name.eq_ignore_ascii_case("REJECT") {
+                        n.delay = 28 + ((seed + (i as i32) * 37) % 165).abs();
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if self.core_state != CoreState::Running {
+            return;
+        }
+        self.testing_group = true;
+        cx.notify();
+
+        let api = self.api();
+        let rt = self.rt.clone();
+        let test_url = self.settings.delay_test_url.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let results = cx
+                .background_spawn(async move {
+                    rt.block_on(async {
+                        let futs = nodes.into_iter().map(|node| {
+                            let api = api.clone();
+                            let url = test_url.clone();
+                            async move {
+                                let d = api.test_delay(&node, &url).await;
+                                (node, d)
+                            }
+                        });
+                        futures_util::future::join_all(futs).await
+                    })
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                state.testing_group = false;
+                for (node_name, delay) in results {
+                    for g in &mut state.groups {
+                        for n in &mut g.nodes {
+                            if n.name == node_name {
+                                n.delay = delay;
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn test_single_node_delay(&mut self, node_name: String, cx: &mut Context<Self>) {
+        if node_name.eq_ignore_ascii_case("DIRECT") || node_name.eq_ignore_ascii_case("REJECT") {
+            return;
+        }
+        if self.demo {
+            let delay = 25 + (Local::now().timestamp_subsec_millis() as i32 % 140);
+            for g in &mut self.groups {
+                for n in &mut g.nodes {
+                    if n.name == node_name {
+                        n.delay = delay;
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.core_state != CoreState::Running {
+            return;
+        }
+        let api = self.api();
+        let rt = self.rt.clone();
+        let test_url = self.settings.delay_test_url.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let delay = cx
+                .background_spawn({
+                    let node = node_name.clone();
+                    async move { rt.block_on(api.test_delay(&node, &test_url)) }
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                for g in &mut state.groups {
+                    for n in &mut g.nodes {
+                        if n.name == node_name {
+                            n.delay = delay;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        self.connections.connections.retain(|c| c.id != id);
+        cx.notify();
+        if self.demo || self.core_state != CoreState::Running {
+            return;
+        }
+        let api = self.api();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { rt.block_on(api.close_connection(&id)) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |s, cx| s.emit_notify(LogLevel::Error, e, cx));
+            }
+        })
+        .detach();
+    }
+
+    pub fn close_all_connections(&mut self, cx: &mut Context<Self>) {
+        self.connections.connections.clear();
+        cx.notify();
+        if self.demo || self.core_state != CoreState::Running {
+            return;
+        }
+        let api = self.api();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { rt.block_on(api.close_all_connections()) })
+                .await;
+            if let Err(e) = res {
+                let _ = this.update(cx, |s, cx| s.emit_notify(LogLevel::Error, e, cx));
+            }
+        })
+        .detach();
+    }
+
+    // =========================================================================
+    // Profiles CRUD & Subscription Download
+    // =========================================================================
+
+    pub fn import_profile_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let had_active = self.profiles.active_profile().is_some();
+        match self.profiles.import_local_file(&path, None) {
+            Ok(p) => {
+                self.emit_notify(LogLevel::Info, format!("已导入配置「{}」", p.name), cx);
+                if !had_active && !self.demo {
+                    self.start_core(cx);
+                }
+                cx.notify();
+            }
+            Err(e) => {
+                self.emit_notify(LogLevel::Error, e, cx);
+            }
+        }
+    }
+
+    pub fn import_profile_url(
+        &mut self,
+        name: String,
+        url: String,
+        interval_hours: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.profile_busy {
+            return;
+        }
+        self.profile_busy = true;
+        cx.notify();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let dl = cx
+                .background_spawn({
+                    let u = url.clone();
+                    async move { rt.block_on(download_subscription(&u)) }
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                state.profile_busy = false;
+                match dl {
+                    Ok(sub) => {
+                        let had_active = state.profiles.active_profile().is_some();
+                        let desired_name = if !name.trim().is_empty() {
+                            name
+                        } else if let Some(t) = sub.title {
+                            t
+                        } else {
+                            nyanq_core::formatters::url_host_display(&url)
+                        };
+                        match state.profiles.import_raw_content(
+                            &desired_name,
+                            &sub.bytes,
+                            ProfileKind::Remote,
+                            &url,
+                            interval_hours,
+                            sub.user_info,
+                        ) {
+                            Ok(p) => {
+                                state.emit_notify(
+                                    LogLevel::Info,
+                                    format!("已导入订阅「{}」", p.name),
+                                    cx,
+                                );
+                                if !had_active && !state.demo {
+                                    state.start_core(cx);
+                                }
+                            }
+                            Err(e) => state.emit_notify(LogLevel::Error, e, cx),
+                        }
+                    }
+                    Err(e) => state.emit_notify(LogLevel::Error, e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_profile(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.profile_busy {
+            return;
+        }
+        let Some(profile) = self.profiles.find(&id).cloned() else {
+            return;
+        };
+        if !profile.is_remote() || profile.url.is_empty() {
+            return;
+        }
+        if self.demo {
+            self.emit_notify(LogLevel::Info, format!("演示模式：订阅「{}」已是最新", profile.name), cx);
+            return;
+        }
+        self.profile_busy = true;
+        self.last_sub_attempt.insert(id.clone(), Instant::now());
+        cx.notify();
+
+        let rt = self.rt.clone();
+        let url = profile.url.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let dl = cx
+                .background_spawn(async move { rt.block_on(download_subscription(&url)) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.profile_busy = false;
+                match dl {
+                    Ok(sub) => match state
+                        .profiles
+                        .apply_remote_download(&id, &sub.bytes, sub.user_info)
+                    {
+                        Ok(updated) => {
+                            state.emit_notify(
+                                LogLevel::Info,
+                                format!("订阅「{}」已更新", updated.name),
+                                cx,
+                            );
+                            if updated.active {
+                                state.schedule_config_reload(cx);
+                            }
+                        }
+                        Err(e) => state.emit_notify(LogLevel::Error, e, cx),
+                    },
+                    Err(e) => state.emit_notify(LogLevel::Error, e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn activate_profile(&mut self, id: String, cx: &mut Context<Self>) {
+        match self.profiles.set_active(&id) {
+            Ok(p) => {
+                self.pending_script_rollback.clear();
+                self.append_log(LogLevel::Info, format!("已切换配置为「{}」", p.name));
+                if !self.demo {
+                    if self.core_state == CoreState::Running {
+                        self.schedule_config_reload(cx);
+                    } else if self.core_state == CoreState::Stopped {
+                        self.start_core(cx);
+                    }
+                }
+                cx.notify();
+            }
+            Err(e) => self.emit_notify(LogLevel::Error, e, cx),
+        }
+    }
+
+    pub fn delete_profile(&mut self, id: String, cx: &mut Context<Self>) {
+        let was_active = self.profiles.active_id() == id;
+        match self.profiles.delete_profile(&id) {
+            Ok(()) => {
+                self.last_sub_attempt.remove(&id);
+                let known: HashSet<String> = self
+                    .profiles
+                    .profiles()
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect();
+                let _ = self.scripts.retain_profiles(&known);
+                if was_active && !self.demo {
+                    if self.profiles.active_profile().is_some() {
+                        self.schedule_config_reload(cx);
+                    } else if self.core_state == CoreState::Running {
+                        self.stop_core(false, cx);
+                    }
+                }
+                cx.notify();
+            }
+            Err(e) => self.emit_notify(LogLevel::Error, e, cx),
+        }
+    }
+
+    pub fn save_profile_content(
+        &mut self,
+        id: &str,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let saved = self.profiles.save_config_content(id, content)?;
+        let is_active = saved.active;
+        if is_active && !self.demo && self.core_state == CoreState::Running {
+            self.schedule_config_reload(cx);
+        }
+        cx.notify();
+        Ok(is_active)
+    }
+
+    pub fn rename_profile(&mut self, id: &str, name: &str, cx: &mut Context<Self>) -> Result<Profile, String> {
+        let p = self.profiles.rename_profile(id, name)?;
+        cx.notify();
+        Ok(p)
+    }
+
+    pub fn update_profile_remote(
+        &mut self,
+        id: &str,
+        name: &str,
+        url: &str,
+        interval_hours: u32,
+        cx: &mut Context<Self>,
+    ) -> Result<Profile, String> {
+        let p = self
+            .profiles
+            .update_remote_settings(id, name, url, interval_hours)?;
+        self.last_sub_attempt.remove(id);
+        cx.notify();
+        Ok(p)
+    }
+
+    pub fn set_profile_update_interval(
+        &mut self,
+        id: &str,
+        hours: u32,
+        cx: &mut Context<Self>,
+    ) -> Result<Profile, String> {
+        let p = self.profiles.set_update_interval(id, hours)?;
+        self.last_sub_attempt.remove(id);
+        cx.notify();
+        Ok(p)
+    }
+
+    // =========================================================================
+    // Scripts CRUD, Bindings, Rollback, Remote Check
+    // =========================================================================
+
+    pub fn create_local_script(
+        &mut self,
+        name: &str,
+        bind_only_profile_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<ScriptMetadata, String> {
+        let meta = self.scripts.create_script(
+            name,
+            nyanq_scripting::DEFAULT_NEW_SCRIPT_TEMPLATE,
+            ScriptSourceKind::Local,
+            "",
+            "",
+            true,
+            "",
+            "",
+        )?;
+        if let Some(pid) = bind_only_profile_id {
+            let all_ids: Vec<String> = self
+                .profiles
+                .profiles()
+                .iter()
+                .map(|p| p.id.clone())
+                .collect();
+            self.scripts
+                .set_bindings(&meta.id, false, &[pid.to_string()], &all_ids)?;
+        }
+        self.scripts
+            .append_log(ScriptLogLevel::Info, &meta.id, &meta.name, "新建本地脚本");
+        cx.notify();
+        Ok(meta)
+    }
+
+    pub fn import_script_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.emit_notify(LogLevel::Error, format!("读取脚本文件失败：{e}"), cx);
+                return;
+            }
+        };
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("导入脚本");
+        match self.scripts.create_script(
+            name,
+            &content,
+            ScriptSourceKind::Local,
+            &path.to_string_lossy(),
+            "",
+            true,
+            "",
+            "",
+        ) {
+            Ok(meta) => {
+                self.scripts
+                    .append_log(ScriptLogLevel::Info, &meta.id, &meta.name, "从本地文件导入");
+                self.schedule_config_reload(cx);
+                cx.emit(AppEvent::RequestOpenEditorScript(meta.id));
+                cx.notify();
+            }
+            Err(e) => self.emit_notify(LogLevel::Error, e, cx),
+        }
+    }
+
+    pub fn import_script_url(&mut self, name: String, url: String, cx: &mut Context<Self>) {
+        if self.script_busy {
+            return;
+        }
+        self.script_busy = true;
+        cx.notify();
+        let rt = self.rt.clone();
+        let proxy_port = if self.core_state == CoreState::Running {
+            Some(self.settings.mixed_port)
+        } else {
+            None
+        };
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let dl = cx
+                .background_spawn({
+                    let u = url.clone();
+                    async move { rt.block_on(download_script(&u, None, None, proxy_port, 30_000)) }
+                })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.script_busy = false;
+                match dl {
+                    Ok(out) => {
+                        let desired = if name.trim().is_empty() {
+                            nyanq_core::formatters::url_host_display(&url)
+                        } else {
+                            name
+                        };
+                        match state.scripts.create_script(
+                            &desired,
+                            &out.content,
+                            ScriptSourceKind::Remote,
+                            "",
+                            &url,
+                            true,
+                            out.etag.as_deref().unwrap_or(""),
+                            out.last_modified.as_deref().unwrap_or(""),
+                        ) {
+                            Ok(meta) => {
+                                state.scripts.append_log(
+                                    ScriptLogLevel::Info,
+                                    &meta.id,
+                                    &meta.name,
+                                    "从远程 URL 导入并确认信任",
+                                );
+                                state.schedule_config_reload(cx);
+                                state.emit_notify(
+                                    LogLevel::Info,
+                                    format!("已导入远程脚本「{}」", meta.name),
+                                    cx,
+                                );
+                            }
+                            Err(e) => state.emit_notify(LogLevel::Error, e, cx),
+                        }
+                    }
+                    Err(e) => state.emit_notify(LogLevel::Error, e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn check_script_remote_update(&mut self, id: String, manual: bool, cx: &mut Context<Self>) {
+        if self.script_busy {
+            return;
+        }
+        let Some(meta) = self.scripts.find(&id).cloned() else {
+            return;
+        };
+        if !meta.is_remote() || meta.url.is_empty() {
+            return;
+        }
+        let before_code = self.scripts.read_content(&id).unwrap_or_default();
+        let before_sha = meta.client_sha256.clone();
+        let prev_vid = meta.current_version().map(|v| v.id.clone());
+
+        self.script_busy = true;
+        cx.notify();
+        let rt = self.rt.clone();
+        let proxy_port = if self.core_state == CoreState::Running {
+            Some(self.settings.mixed_port)
+        } else {
+            None
+        };
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let dl = cx
+                .background_spawn({
+                    let u = meta.url.clone();
+                    let etag = meta.etag.clone();
+                    let lm = meta.last_modified.clone();
+                    async move {
+                        rt.block_on(download_script(
+                            &u,
+                            Some(&etag),
+                            Some(&lm),
+                            proxy_port,
+                            30_000,
+                        ))
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                state.script_busy = false;
+                match dl {
+                    Ok(out) => {
+                        let _ = state.scripts.set_remote_check_meta(
+                            &id,
+                            out.etag,
+                            out.last_modified,
+                            Some(String::new()),
+                        );
+                        if out.not_modified {
+                            if manual {
+                                state.emit_notify(
+                                    LogLevel::Info,
+                                    format!("脚本「{}」已是最新版本", meta.name),
+                                    cx,
+                                );
+                            }
+                        } else {
+                            let new_sha = nyanq_core::formatters::sha256_hex(out.content.as_bytes());
+                            let note = format!("远程更新 {}", &new_sha[..12]);
+                            match state.scripts.update_content(&id, &out.content, &note, false) {
+                                Ok((updated, changed)) => {
+                                    if changed {
+                                        if let Some(pv) = prev_vid {
+                                            state.pending_script_rollback.insert(id.clone(), pv);
+                                        }
+                                        state.scripts.append_log(
+                                            ScriptLogLevel::Info,
+                                            &id,
+                                            &updated.name,
+                                            &note,
+                                        );
+                                        state.schedule_config_reload(cx);
+                                        if manual {
+                                            cx.emit(AppEvent::ScriptRemoteUpdated {
+                                                script_name: updated.name.clone(),
+                                                before_sha,
+                                                after_sha: updated.client_sha256.clone(),
+                                                before_code,
+                                                after_code: out.content,
+                                            });
+                                        }
+                                    } else if manual {
+                                        state.emit_notify(
+                                            LogLevel::Info,
+                                            format!("脚本「{}」内容无变化", meta.name),
+                                            cx,
+                                        );
+                                    }
+                                }
+                                Err(e) => state.emit_notify(LogLevel::Error, e, cx),
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = state
+                            .scripts
+                            .set_remote_check_meta(&id, None, None, Some(e.clone()));
+                        if manual {
+                            state.emit_notify(LogLevel::Error, e, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_script_content(
+        &mut self,
+        id: &str,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<ScriptMetadata, String> {
+        if let Err(diag) = nyanq_scripting::engine::ScriptEngine::validate_syntax(content) {
+            return Err(format!(
+                "JavaScript 语法错误（第 {} 行第 {} 列）：{}",
+                diag.line + 1,
+                diag.column + 1,
+                diag.message
+            ));
+        }
+        let (meta, changed) = self.scripts.update_content(id, content, "手动保存", true)?;
+        if changed {
+            self.scripts
+                .append_log(ScriptLogLevel::Info, &meta.id, &meta.name, "手动保存");
+            self.schedule_config_reload(cx);
+        }
+        cx.notify();
+        Ok(meta)
+    }
+
+    pub fn rollback_script(
+        &mut self,
+        id: &str,
+        version_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<ScriptMetadata, String> {
+        let meta = self.scripts.restore_version(id, version_id)?;
+        self.scripts.append_log(
+            ScriptLogLevel::Info,
+            &meta.id,
+            &meta.name,
+            format!("回滚到版本 {version_id}"),
+        );
+        self.schedule_config_reload(cx);
+        cx.notify();
+        Ok(meta)
+    }
+
+    pub fn set_script_enabled(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
+        if self.scripts.set_enabled(id, enabled).is_ok() {
+            self.schedule_config_reload(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn move_script(&mut self, id: &str, delta: i32, cx: &mut Context<Self>) {
+        if let Ok(true) = self.scripts.move_script(id, delta) {
+            self.schedule_config_reload(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn delete_script(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Err(e) = self.scripts.remove_script(id) {
+            self.emit_notify(LogLevel::Error, e, cx);
+        } else {
+            self.schedule_config_reload(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_script_bindings(
+        &mut self,
+        script_id: &str,
+        global: bool,
+        enabled_profiles: &[String],
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let all_ids: Vec<String> = self
+            .profiles
+            .profiles()
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        self.scripts
+            .set_bindings(script_id, global, enabled_profiles, &all_ids)?;
+        self.schedule_config_reload(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn update_script_settings(
+        &mut self,
+        settings: ScriptSettings,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.scripts.update_settings(settings)?;
+        cx.notify();
+        Ok(())
+    }
+
+    // =========================================================================
+    // Network Probes & App Update Checker
+    // =========================================================================
+
+    pub fn refresh_exit_ip(&mut self, cx: &mut Context<Self>) {
+        if self.demo || self.core_state != CoreState::Running {
+            return;
+        }
+        self.exit_info.probing = true;
+        cx.notify();
+        let rt = self.rt.clone();
+        let port = Some(self.settings.mixed_port);
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let info = cx
+                .background_spawn(async move { rt.block_on(NetworkProbe::probe_exit_ip(port)) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.exit_info = info;
+                state.last_probe_at = Some(Instant::now());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_site_latencies(&mut self, cx: &mut Context<Self>) {
+        if self.demo || self.core_state != CoreState::Running {
+            return;
+        }
+        for s in &mut self.site_latencies {
+            s.probing = true;
+        }
+        cx.notify();
+        let rt = self.rt.clone();
+        let port = Some(self.settings.mixed_port);
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let results = cx
+                .background_spawn(async move { rt.block_on(NetworkProbe::probe_all_sites(port)) })
+                .await;
+            let _ = this.update(cx, |state, cx| {
+                state.site_latencies = results;
+                state.last_probe_at = Some(Instant::now());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_network_probes(&mut self, cx: &mut Context<Self>) {
+        self.refresh_exit_ip(cx);
+        self.refresh_site_latencies(cx);
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.update_checking || self.demo {
+            return;
+        }
+        self.update_checking = true;
+        if manual {
+            self.update_status_text = "正在检查更新…".to_string();
+        }
+        cx.notify();
+
+        let rt = self.rt.clone();
+        let proxy_port = if self.core_state == CoreState::Running {
+            Some(self.settings.mixed_port)
+        } else {
+            None
+        };
+        let etag = self.settings.update_etag.clone();
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let checker = UpdateChecker::default_checker();
+                    rt.block_on(checker.check_for_updates(proxy_port, &etag))
+                })
+                .await;
+
+            let _ = this.update(cx, |state, cx| {
+                state.update_checking = false;
+                state.settings.last_update_check_at = Utc::now().timestamp();
+                match outcome {
+                    Ok(UpdateCheckOutcome::UpdateAvailable { info, etag }) => {
+                        state.settings.update_etag = etag;
+                        let _ = SettingsStore::default_store().save(&state.settings);
+                        state.update_status_text = format!("发现新版本 v{}", info.version);
+                        state.latest_update = Some(info.clone());
+                        if manual || state.has_visible_update().is_some() {
+                            cx.emit(AppEvent::UpdateAvailable(info));
+                        }
+                    }
+                    Ok(UpdateCheckOutcome::UpToDate { etag }) => {
+                        state.settings.update_etag = etag;
+                        let _ = SettingsStore::default_store().save(&state.settings);
+                        state.update_status_text = format!("当前已是最新版本 v{}", nyanq_core::VERSION);
+                        if manual {
+                            state.emit_notify(
+                                LogLevel::Info,
+                                format!("当前已是最新版本 v{}", nyanq_core::VERSION),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        state.update_status_text = format!("检查更新失败：{e}");
+                        if manual {
+                            state.emit_notify(LogLevel::Warning, format!("检查更新失败：{e}"), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn skip_update_version(&mut self, version: String, cx: &mut Context<Self>) {
+        self.settings.skipped_update_version = version;
+        if !self.demo {
+            let _ = SettingsStore::default_store().save(&self.settings);
+        }
+        cx.notify();
+    }
+
+    pub fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        let Some(info) = self.latest_update.clone() else {
+            return;
+        };
+        let is_installer = info.asset.as_ref().is_some_and(|a| a.is_installer);
+        self.update_download_state = UpdateDownloadState::FetchingChecksums;
+        cx.notify();
+
+        let rt = self.rt.clone();
+        let proxy_port = if self.core_state == CoreState::Running {
+            Some(self.settings.mixed_port)
+        } else {
+            None
+        };
+        let progress_shared: Arc<Mutex<(u64, u64)>> = Arc::new(Mutex::new((0, 0)));
+        let prog_c = progress_shared.clone();
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let dl_task = cx.background_spawn(async move {
+                let checker = UpdateChecker::default_checker();
+                rt.block_on(checker.download_and_verify(&info, proxy_port, move |r, t| {
+                    if let Ok(mut g) = prog_c.lock() {
+                        *g = (r, t);
+                    }
+                }))
+            });
+
+            // Poll progress while download runs
+            let mut dl_task = Some(dl_task);
+            let result = loop {
+                if let Some(t) = dl_task.take() {
+                    break t.await;
+                }
+            };
+            let _ = progress_shared;
+
+            let _ = this.update(cx, |state, cx| match result {
+                Ok((path, sha256)) => {
+                    state.update_download_state = UpdateDownloadState::Ready {
+                        file_path: path.to_string_lossy().into_owned(),
+                        sha256,
+                        is_installer,
+                    };
+                    cx.notify();
+                }
+                Err(message) => {
+                    state.update_download_state = UpdateDownloadState::Failed { message };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // =========================================================================
+    // Background Polling Loops & Power Saving
+    // =========================================================================
+
+    fn start_background_loops(&mut self, cx: &mut Context<Self>) {
+        // 1-second tick: drains incoming process logs/exits/traffic, updates uptime, demo simulation
+        let t1 = cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let mut tick_count: u64 = 0;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(1))
+                    .await;
+                tick_count = tick_count.wrapping_add(1);
+
+                let alive = this
+                    .update(cx, |state, cx| {
+                        if state.shutting_down {
+                            return;
+                        }
+                        let mut changed = false;
+
+                        // Drain process logs
+                        let drained_logs: Vec<(LogLevel, String)> = state
+                            .incoming_logs
+                            .lock()
+                            .map(|mut q| q.drain(..).collect())
+                            .unwrap_or_default();
+                        if !drained_logs.is_empty() {
+                            for (lvl, line) in drained_logs {
+                                state.append_log(lvl, line);
+                            }
+                            changed = true;
+                        }
+
+                        // Drain process unexpected exit
+                        let exit_reason = state
+                            .incoming_exit
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.take());
+                        if let Some(reason) = exit_reason
+                            && state.core_state == CoreState::Running
+                        {
+                            state.stop_traffic_stream();
+                            if state.system_proxy.applied_by_us() {
+                                let _ = state.system_proxy.disable();
+                            }
+                            state.core_state = CoreState::Failed;
+                            state.started_at = None;
+                            if let ProcessExitReason::Crashed(msg) = reason {
+                                state.emit_notify(LogLevel::Error, msg, cx);
+                            }
+                            changed = true;
+                        }
+
+                        // Drain /traffic samples
+                        let drained_traffic: Vec<TrafficSample> = state
+                            .incoming_traffic
+                            .lock()
+                            .map(|mut q| q.drain(..).collect())
+                            .unwrap_or_default();
+                        if !drained_traffic.is_empty() {
+                            for s in drained_traffic {
+                                state.push_traffic_sample(s);
+                            }
+                            state.last_traffic_at = Some(Instant::now());
+                            changed = true;
+                        } else if !state.demo
+                            && state.core_state == CoreState::Running
+                            && state
+                                .last_traffic_at
+                                .map(|t| t.elapsed() >= Duration::from_secs(3))
+                                .unwrap_or(false)
+                        {
+                            state.push_traffic_sample(TrafficSample::default());
+                            changed = true;
+                        }
+
+                        // Update uptime
+                        if state.core_state == CoreState::Running {
+                            if state.demo {
+                                state.connected_secs += 1;
+                                if state.window_visible {
+                                    state.tick_demo_metrics();
+                                }
+                            } else if let Some(started) = state.started_at {
+                                state.connected_secs = started.elapsed().as_secs();
+                            }
+                            changed = true;
+                        }
+
+                        // Memory sampling every 3s when window visible
+                        if !state.demo && state.window_visible && tick_count.is_multiple_of(3) {
+                            state.sample_memory();
+                            changed = true;
+                        }
+
+                        // Foreground API polling: connections (2s), proxies (3s), configs (10s)
+                        if !state.demo
+                            && state.window_visible
+                            && state.core_state == CoreState::Running
+                        {
+                            if tick_count.is_multiple_of(2) {
+                                state.refresh_connections(cx);
+                            }
+                            if tick_count.is_multiple_of(3) {
+                                state.refresh_proxies(cx);
+                            }
+                            if tick_count.is_multiple_of(10) {
+                                state.refresh_config_mode(cx);
+                            }
+                            if tick_count.is_multiple_of(60) {
+                                state.refresh_site_latencies(cx);
+                            }
+                            if tick_count.is_multiple_of(300) {
+                                state.refresh_exit_ip(cx);
+                            }
+                        }
+
+                        // Startup old installer cleanup at +5s
+                        if !state.demo && tick_count == 5 {
+                            UpdateChecker::default_checker().cleanup_old_installers(None);
+                        }
+
+                        // Auto update check at +20s and every 6h (throttled to 24h)
+                        if !state.demo
+                            && state.settings.auto_check_update
+                            && (tick_count == 20 || tick_count.is_multiple_of(6 * 3600))
+                        {
+                            let now_ts = Utc::now().timestamp();
+                            if now_ts - state.settings.last_update_check_at >= 24 * 3600 {
+                                state.check_for_updates(false, cx);
+                            }
+                        }
+
+                        // Auto subscription update check at +60s and every 15m
+                        if !state.demo
+                            && (tick_count == 60 || tick_count.is_multiple_of(15 * 60))
+                        {
+                            state.maybe_auto_update_subscription(cx);
+                        }
+
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+
+                if !alive {
+                    break;
+                }
+            }
+        });
+        self._tasks.push(t1);
+
+        // Helper service status poll loop (only active when running in service mode)
+        let proc_c = self.process.clone();
+        let t2 = cx.spawn(async move |this, cx: &mut AsyncApp| loop {
+            let sleep_ms = if proc_c.is_running() && proc_c.is_service_mode() {
+                let p = proc_c.clone();
+                cx.background_spawn(async move { p.poll_service_tick() }).await
+            } else {
+                1000
+            };
+            if this.upgrade().is_none() {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(sleep_ms))
+                .await;
+        });
+        self._tasks.push(t2);
+    }
+
+    fn maybe_auto_update_subscription(&mut self, cx: &mut Context<Self>) {
+        if self.profile_busy {
+            return;
+        }
+        let now = Utc::now();
+        let sorted = self.profiles.sorted_profiles(); // active first
+        for p in sorted {
+            if !p.is_remote() || p.url.is_empty() || p.update_interval_hours == 0 {
+                continue;
+            }
+            if self
+                .last_sub_attempt
+                .get(&p.id)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(30 * 60))
+            {
+                continue;
+            }
+            let due = match p.updated_at {
+                None => true,
+                Some(dt) => {
+                    now.signed_duration_since(dt).num_seconds()
+                        >= (p.update_interval_hours as i64) * 3600
+                }
+            };
+            if due {
+                self.refresh_profile(p.id, cx);
+                break;
+            }
+        }
+    }
+
+    fn push_traffic_sample(&mut self, s: TrafficSample) {
+        self.latest_traffic = s;
+        if self.traffic_history.len() >= MAX_TRAFFIC_SAMPLES {
+            self.traffic_history.pop_front();
+        }
+        self.traffic_history.push_back(s);
+    }
+
+    fn sample_memory(&mut self) {
+        let app_bytes = current_process_working_set_bytes();
+        let core_bytes = self.process.working_set_bytes();
+        let sample = MemorySample {
+            app_bytes,
+            core_bytes,
+        };
+        self.latest_memory = sample;
+        if self.memory_history.len() >= MAX_MEMORY_SAMPLES {
+            self.memory_history.pop_front();
+        }
+        self.memory_history.push_back(sample);
+    }
+
+    fn refresh_api_snapshot(&mut self, cx: &mut Context<Self>) {
+        self.refresh_config_mode(cx);
+        self.refresh_proxies(cx);
+        self.refresh_connections(cx);
+    }
+
+    fn refresh_config_mode(&mut self, cx: &mut Context<Self>) {
+        let api = self.api();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { rt.block_on(api.get_configs()) })
+                .await;
+            if let Ok(val) = res
+                && let Some(mode) = val.get("mode").and_then(|v| v.as_str())
+            {
+                let norm = nyanq_core::settings::normalize_mode(mode);
+                let _ = this.update(cx, |s, cx| {
+                    if s.settings.mode != norm {
+                        s.settings.mode = norm;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_proxies(&mut self, cx: &mut Context<Self>) {
+        let api = self.api();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { rt.block_on(api.get_proxies()) })
+                .await;
+            if let Ok(groups) = res {
+                let _ = this.update(cx, |s, cx| {
+                    if s.selected_group
+                        .as_ref()
+                        .is_none_or(|cur| !groups.iter().any(|g| &g.name == cur))
+                    {
+                        s.selected_group = groups.first().map(|g| g.name.clone());
+                    }
+                    s.groups = groups;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh_connections(&mut self, cx: &mut Context<Self>) {
+        let api = self.api();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { rt.block_on(api.get_connections()) })
+                .await;
+            if let Ok(snap) = res {
+                let _ = this.update(cx, |s, cx| {
+                    s.connections = snap;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn refresh_rules(&mut self, cx: &mut Context<Self>) {
+        let api = self.api();
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { rt.block_on(api.get_rules()) })
+                .await;
+            if let Ok(rules) = res {
+                let _ = this.update(cx, |s, cx| {
+                    s.rules = rules;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn emit_notify(&mut self, level: LogLevel, msg: impl Into<String>, cx: &mut Context<Self>) {
+        let message = msg.into();
+        self.append_log(level, message.clone());
+        cx.emit(AppEvent::Notify { level, message });
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
+        self.stop_traffic_stream();
+        if !self.demo {
+            if self.system_proxy.applied_by_us() {
+                let _ = self.system_proxy.disable();
+            }
+            if self.process.is_running() {
+                self.process.stop_and_wait(4000);
+            }
+        }
+    }
+
+    // =========================================================================
+    // Demo Data (rich interactive showcase matching Nyan-Q screenshots)
+    // =========================================================================
+
+    fn populate_demo_data(&mut self) {
+        self.core_state = CoreState::Running;
+        self.core_version = "v1.19.33".to_string();
+        self.connected_secs = 2 * 3600 + 37 * 60 + 13;
+
+        let _ = self.profiles.import_raw_content(
+            "Aurora · 流媒体",
+            STARTER_YAML.as_bytes(),
+            ProfileKind::Remote,
+            "https://example.com/sub/aurora",
+            24,
+            Some(nyanq_core::profile_store::SubscriptionUserInfo {
+                upload: 4 * 1024 * 1024 * 1024,
+                download: 28 * 1024 * 1024 * 1024,
+                total: 100 * 1024 * 1024 * 1024,
+                expire_at: Utc::now().timestamp() + 62 * 86400,
+            }),
+        );
+        let _ = self.profiles.import_raw_content(
+            "Nebula · 游戏专线",
+            STARTER_YAML.as_bytes(),
+            ProfileKind::Remote,
+            "https://example.com/sub/nebula",
+            24,
+            Some(nyanq_core::profile_store::SubscriptionUserInfo {
+                upload: 34 * 1024 * 1024 * 1024,
+                download: 150 * 1024 * 1024 * 1024,
+                total: 500 * 1024 * 1024 * 1024,
+                expire_at: Utc::now().timestamp() + 20 * 86400,
+            }),
+        );
+
+        let _ = self.scripts.create_script(
+            "示例 · 规则整理",
+            "// 演示：为订阅补充一条本地直连规则，并输出执行日志\nfunction main(config, profileName) {\n  console.log(`正在处理订阅: ${profileName}`);\n  const rules = Array.isArray(config.rules) ? config.rules : [];\n  const localRule = \"DOMAIN-SUFFIX,demo.nyanq,DIRECT\";\n  if (!rules.includes(localRule))\n    rules.unshift(localRule);\n  config.rules = rules;\n  return config;\n}\n",
+            ScriptSourceKind::Local,
+            "",
+            "",
+            true,
+            "",
+            "",
+        );
+
+        let demo_nodes = vec![
+            ProxyNode { name: "DIRECT".into(), node_type: "Direct".into(), delay: -1, udp: true, alive: true },
+            ProxyNode { name: "香港 · 01".into(), node_type: "Shadowsocks".into(), delay: 58, udp: true, alive: true },
+            ProxyNode { name: "香港 · 02".into(), node_type: "Shadowsocks".into(), delay: 29, udp: true, alive: true },
+            ProxyNode { name: "东京 · Hikari".into(), node_type: "Hysteria2".into(), delay: 49, udp: true, alive: true },
+            ProxyNode { name: "东京 · Sakura".into(), node_type: "Hysteria2".into(), delay: 67, udp: true, alive: true },
+            ProxyNode { name: "新加坡 · Merlion".into(), node_type: "VLESS".into(), delay: 119, udp: true, alive: true },
+            ProxyNode { name: "台北 · 101".into(), node_type: "VMess".into(), delay: 73, udp: true, alive: true },
+            ProxyNode { name: "洛杉矶 · Apex".into(), node_type: "Trojan".into(), delay: 195, udp: true, alive: true },
+        ];
+        self.groups = vec![
+            ProxyGroup { name: "节点选择".into(), group_type: "Selector".into(), now: "东京 · Hikari".into(), nodes: demo_nodes.clone() },
+            ProxyGroup { name: "自动选择".into(), group_type: "URLTest".into(), now: "香港 · 02".into(), nodes: demo_nodes[1..].to_vec() },
+            ProxyGroup { name: "流媒体".into(), group_type: "Selector".into(), now: "香港 · 02".into(), nodes: demo_nodes[1..6].to_vec() },
+            ProxyGroup { name: "AI 服务".into(), group_type: "Selector".into(), now: "洛杉矶 · Apex".into(), nodes: demo_nodes[3..].to_vec() },
+            ProxyGroup { name: "游戏专线".into(), group_type: "Selector".into(), now: "东京 · Hikari".into(), nodes: demo_nodes[1..5].to_vec() },
+        ];
+        self.selected_group = Some("节点选择".to_string());
+
+        self.exit_info = ExitInfo {
+            valid: true,
+            probing: false,
+            ip: "203.0.113.42".into(),
+            country_code: "JP".into(),
+            country: "日本".into(),
+            region: "东京都".into(),
+            city: "东京".into(),
+            organization: "Demo Transit · AS64500".into(),
+            error: String::new(),
+            updated_at: Some(Utc::now()),
+        };
+
+        for (i, ms) in [58, 43, 52].into_iter().enumerate() {
+            if let Some(s) = self.site_latencies.get_mut(i) {
+                s.ok = true;
+                s.delay_ms = ms;
+                s.updated_at = Some(Utc::now());
+            }
+        }
+
+        for i in 0..36 {
+            let phase = i as f64 * 0.35;
+            let down = (1_800_000.0 + (phase.sin() * 900_000.0)) as u64;
+            let up = (110_000.0 + (phase.cos() * 32_000.0)) as u64;
+            self.push_traffic_sample(TrafficSample { down_bps: down, up_bps: up });
+        }
+        for i in 0..20 {
+            let p = i as f64 * 0.4;
+            let app = (68_000_000.0 + p.sin() * 4_000_000.0) as u64;
+            let core = (46_000_000.0 + p.cos() * 3_000_000.0) as u64;
+            self.memory_history.push_back(MemorySample { app_bytes: app, core_bytes: Some(core) });
+        }
+        self.latest_memory = *self.memory_history.back().unwrap();
+
+        self.connections = ConnectionsSnapshot {
+            upload_total: 417 * 1024 * 1024,
+            download_total: 3_510_000_000,
+            connections: vec![
+                ConnectionItem { id: "d1".into(), host: "api.github.com:443".into(), destination_ip: "140.82.114.6".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "Nyan-Q.exe".into(), rule: "DOMAIN-SUFFIX".into(), chain: "节点选择 → 东京 · Hikari".into(), upload: 610_000, download: 2_800_000, started_at: Some(Utc::now()) },
+                ConnectionItem { id: "d2".into(), host: "www.youtube.com:443".into(), destination_ip: "142.250.196.110".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "msedge.exe".into(), rule: "RULE-SET".into(), chain: "流媒体 → 香港 · 02".into(), upload: 298_000, download: 7_500_000, started_at: Some(Utc::now()) },
+                ConnectionItem { id: "d3".into(), host: "api.openai.com:443".into(), destination_ip: "104.18.7.192".into(), dns_mode: "redir-host".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "code.exe".into(), rule: "DOMAIN-SUFFIX".into(), chain: "AI 服务 → 洛杉矶 · Apex".into(), upload: 894_000, download: 6_800_000, started_at: Some(Utc::now()) },
+                ConnectionItem { id: "d4".into(), host: "cdn.jsdelivr.net:443".into(), destination_ip: "104.16.85.20".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "msedge.exe".into(), rule: "GEOIP".into(), chain: "节点选择 → 东京 · Sakura".into(), upload: 295_000, download: 7_100_000, started_at: Some(Utc::now()) },
+                ConnectionItem { id: "d5".into(), host: "store.steampowered.com:443".into(), destination_ip: "23.208.163.48".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "steam.exe".into(), rule: "RULE-SET".into(), chain: "游戏专线 → 东京 · Hikari".into(), upload: 49_000, download: 2_800_000, started_at: Some(Utc::now()) },
+                ConnectionItem { id: "d6".into(), host: "1.1.1.1:53".into(), destination_ip: "1.1.1.1".into(), dns_mode: "".into(), network: "UDP".into(), conn_type: "DNS".into(), process: "mihomo.exe".into(), rule: "MATCH".into(), chain: "节点选择 → 东京 · Hikari".into(), upload: 887_000, download: 8_600_000, started_at: Some(Utc::now()) },
+                ConnectionItem { id: "d7".into(), host: "music.163.com:443".into(), destination_ip: "59.111.181.38".into(), dns_mode: "".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "cloudmusic.exe".into(), rule: "GEOIP".into(), chain: "DIRECT".into(), upload: 174_000, download: 7_600_000, started_at: Some(Utc::now()) },
+                ConnectionItem { id: "d8".into(), host: "discord.com:443".into(), destination_ip: "162.159.135.232".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "Discord.exe".into(), rule: "DOMAIN".into(), chain: "节点选择 → 新加坡 · Merlion".into(), upload: 266_000, download: 8_400_000, started_at: Some(Utc::now()) },
+            ],
+        };
+
+        self.rules = vec![
+            ("DOMAIN-SUFFIX", "github.com", "节点选择"),
+            ("DOMAIN-SUFFIX", "githubusercontent.com", "节点选择"),
+            ("DOMAIN-KEYWORD", "youtube", "流媒体"),
+            ("DOMAIN-SUFFIX", "netflix.com", "流媒体"),
+            ("DOMAIN-SUFFIX", "openai.com", "AI 服务"),
+            ("DOMAIN-SUFFIX", "anthropic.com", "AI 服务"),
+            ("RULE-SET", "private", "DIRECT"),
+            ("RULE-SET", "cn-domain", "DIRECT"),
+            ("GEOIP", "CN", "DIRECT"),
+            ("RULE-SET", "streaming", "流媒体"),
+            ("PROCESS-NAME", "Discord.exe", "节点选择"),
+            ("PROCESS-NAME", "Steam.exe", "游戏专线"),
+            ("IP-CIDR", "127.0.0.0/8", "DIRECT"),
+            ("IP-CIDR", "10.0.0.0/8", "DIRECT"),
+            ("IP-CIDR", "172.16.0.0/12", "DIRECT"),
+            ("IP-CIDR", "192.168.0.0/16", "DIRECT"),
+            ("MATCH", "", "节点选择"),
+        ]
+        .into_iter()
+        .map(|(t, p, pr)| RuleItem {
+            rule_type: t.into(),
+            payload: p.into(),
+            proxy: pr.into(),
+        })
+        .collect();
+
+        for msg in [
+            "Mihomo Meta v1.19.33 windows/amd64 已启动",
+            "mixed listener started at 127.0.0.1:7890",
+            "DNS server listening at 127.0.0.1:1053",
+            "已应用规则模式，流量将根据分流规则路由",
+            "订阅「Aurora · 流媒体」将在 24 小时后自动更新",
+        ] {
+            self.append_log(LogLevel::Info, msg);
+        }
+    }
+
+    fn tick_demo_metrics(&mut self) {
+        let phase = (self.connected_secs as f64) * 0.45;
+        let down = (2_200_000.0 + phase.sin() * 750_000.0 + (phase * 0.3).cos() * 350_000.0).max(120_000.0) as u64;
+        let up = (115_000.0 + phase.cos() * 28_000.0).max(12_000.0) as u64;
+        self.push_traffic_sample(TrafficSample { down_bps: down, up_bps: up });
+        self.connections.download_total = self.connections.download_total.saturating_add(down);
+        self.connections.upload_total = self.connections.upload_total.saturating_add(up);
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn infer_core_log_level(line: &str) -> LogLevel {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("level=error") || lower.contains("level=fatal") || lower.contains("error:") {
+        LogLevel::Error
+    } else if lower.contains("level=warning") || lower.contains("level=warn") {
+        LogLevel::Warning
+    } else if lower.contains("level=debug") || lower.contains("level=trace") {
+        LogLevel::Debug
+    } else {
+        LogLevel::Info
+    }
+}
+
+fn write_app_log_line(level: LogLevel, msg: &str) {
+    let path = AppPaths::log_file();
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() >= APP_LOG_ROTATE_BYTES
+    {
+        let rotated = path.with_file_name("nyan-q.log.1");
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(&path, &rotated);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(file, "{ts} [{}] {msg}", level.as_tag());
+    }
+}
