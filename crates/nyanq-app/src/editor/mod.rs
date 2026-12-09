@@ -3,26 +3,26 @@ use crate::scripts::dialogs::{
     open_script_test_dialog,
 };
 use crate::state::AppState;
-use crate::ui::hairline;
+use crate::theme::nyan_palette;
+use crate::ui::{PillTone, hairline, m3_icon_btn, m3_pill, m3_text_btn};
 use anyhow::Result;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{Diagnostic as BaseDiagnostic, DiagnosticSeverity as BaseSeverity};
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::{
-    CompletionProvider, Editor, EditorState, Input, InputEvent, InputState, Position, Rope,
-    RopeExt as _, Search, TabSize,
+    CompletionProvider, Editor, EditorState, GutterStyle, Input, InputEvent, InputState, Position,
+    Rope, RopeExt as _, Search, TabSize,
 };
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
-    Subscription, Task, Window, actions, div, prelude::FluentBuilder as _, rems,
+    Subscription, Task, Window, actions, div, prelude::FluentBuilder as _, px, rems,
 };
 use lsp_types::{
     CompletionContext, CompletionItem as LspCompletionItem, CompletionItemKind, CompletionResponse,
@@ -215,6 +215,7 @@ fn render_status_bar(
     lang_display: &'static str,
     cx: &App,
 ) -> impl IntoElement {
+    let p = nyan_palette(cx);
     let st = editor.read(cx);
     let pos = st.cursor_position();
     let rope = st.text();
@@ -229,51 +230,48 @@ fn render_status_bar(
         .iter()
         .filter(|d| d.severity == DiagnosticSeverity::Warning)
         .count();
-    let first_msg = diagnostics.first().map(|d| {
-        format!(
-            "第 {} 行：{}",
-            d.line + 1,
-            d.message
-        )
-    });
+    let (diag_text, diag_color) = if errors > 0 && warnings > 0 {
+        (format!("{errors} 错误 · {warnings} 警告"), p.error)
+    } else if errors > 0 {
+        (format!("{errors} 错误"), p.error)
+    } else if warnings > 0 {
+        (format!("{warnings} 警告"), p.warning)
+    } else {
+        ("无诊断".to_string(), p.on_surface_variant)
+    };
+    let first_msg = diagnostics
+        .first()
+        .map(|d| format!("第 {} 行：{}", d.line + 1, d.message));
 
+    // Qt EditorChrome(None): 28px surfaceContainer status bar, clean micro text
     h_flex()
         .w_full()
+        .h(px(28.))
+        .flex_shrink_0()
         .items_center()
         .justify_between()
         .gap_4()
         .px_4()
-        .py_1p5()
-        .bg(cx.theme().sidebar)
+        .bg(p.surface_container)
         .border_t_1()
-        .border_color(cx.theme().border)
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
+        .border_color(p.outline_variant)
+        .text_size(rems(0.6875))
+        .text_color(p.on_surface_variant)
         .child(
             h_flex()
                 .items_center()
-                .gap_3()
+                .gap_3p5()
                 .min_w_0()
                 .child(format!("行 {}，列 {}", pos.line + 1, pos.character + 1))
                 .child(format!("{line_count} 行 · {char_count} 字符"))
-                .child(if errors > 0 {
-                    Tag::danger().small().child(format!("{errors} 错误"))
-                } else if warnings > 0 {
-                    Tag::warning().small().child(format!("{warnings} 警告"))
-                } else {
-                    Tag::success().small().child("无语法问题")
-                })
+                .child(div().font_semibold().text_color(diag_color).child(diag_text))
                 .when_some(first_msg, |el, msg| {
                     el.child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(if errors > 0 {
-                                cx.theme().danger
-                            } else {
-                                cx.theme().warning
-                            })
+                            .text_color(if errors > 0 { p.error } else { p.warning })
                             .child(msg),
                     )
                 }),
@@ -534,219 +532,250 @@ impl ConfigEditorView {
 
 impl Render for ConfigEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = nyan_palette(cx);
         let profile = self.app.read(cx).profiles.find(&self.profile_id).cloned();
         let file_name = profile
             .as_ref()
-            .map(|p| p.file_name.clone())
+            .map(|pr| pr.file_name.clone())
             .unwrap_or_else(|| "config.yaml".to_string());
-        let is_remote = profile.as_ref().is_some_and(|p| p.is_remote());
-        let is_active = profile.as_ref().is_some_and(|p| p.active);
+        let is_remote = profile.as_ref().is_some_and(|pr| pr.is_remote());
+        let is_active = profile.as_ref().is_some_and(|pr| pr.active);
 
         let left_panel = v_flex()
-            .id("config-editor-sidebar")
-            .w(rems(17.5))
+            .w(rems(17.125))
             .flex_shrink_0()
             .h_full()
-            .overflow_y_scrollbar()
-            .bg(cx.theme().sidebar)
+            .bg(p.surface_container)
             .border_r_1()
-            .border_color(cx.theme().sidebar_border)
-            .p_4()
-            .gap_4()
-            .child(
-                Button::new("cfg-ed-back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .label("返回配置")
-                    .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
-            )
+            .border_color(p.outline_variant)
             .child(
                 v_flex()
-                    .gap_2()
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("配置名称"))
+                    .id("config-editor-sidebar")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px_4()
+                    .py_3p5()
+                    .gap_3p5()
                     .child(
                         h_flex()
-                            .gap_1p5()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.name_input).small()))
+                            .items_center()
+                            .gap_2()
                             .child(
-                                Button::new("cfg-ed-rename")
-                                    .secondary()
-                                    .small()
-                                    .label("改名")
-                                    .on_click(cx.listener(|this, _, _, cx| this.rename_now(cx))),
+                                m3_icon_btn("cfg-ed-back", IconName::ArrowLeft, "返回配置")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.request_close(window, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.6875))
+                                    .font_medium()
+                                    .text_color(p.on_surface_variant)
+                                    .child("配置编辑器"),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .child(Tag::secondary().small().child(if is_remote {
-                                "远程订阅"
-                            } else {
-                                "本地配置"
-                            }))
-                            .when(is_active, |el| el.child(Tag::success().small().child("使用中"))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .truncate()
-                            .child(file_name.clone()),
-                    ),
-            )
-            .when(is_remote, |el| {
-                el.child(hairline(cx)).child(
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(div().text_xs().font_medium().child("定时自动更新"))
-                                .child(
-                                    Switch::new("cfg-ed-auto-update")
-                                        .small()
-                                        .checked(self.auto_update_enabled)
-                                        .on_change(cx.listener(|this, c: &bool, _, cx| {
-                                            this.apply_auto_update(*c, cx);
-                                        })),
-                                ),
-                        )
-                        .when(self.auto_update_enabled, |el2| {
-                            el2.child(
+                        v_flex()
+                            .gap_2()
+                            .child(
                                 h_flex()
-                                    .items_center()
                                     .gap_1p5()
-                                    .child(div().w_20().child(Input::new(&self.interval_input).small()))
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.name_input)))
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("小时"),
-                                    )
-                                    .child(
-                                        Button::new("cfg-ed-apply-interval")
-                                            .secondary()
-                                            .xsmall()
-                                            .label("应用")
+                                        m3_icon_btn("cfg-ed-rename", IconName::Check, "保存名称")
+                                            .small()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.apply_auto_update(true, cx);
+                                                this.rename_now(cx)
                                             })),
                                     ),
                             )
-                        }),
-                )
-            })
-            .child(hairline(cx))
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("cfg-ed-save")
-                            .primary()
-                            .small()
-                            .w_full()
-                            .icon(IconName::Save)
-                            .label("保存配置")
-                            .disabled(!self.dirty)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save(cx);
-                            })),
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(m3_pill(
+                                        if is_remote { "订阅" } else { "本地" },
+                                        if is_remote {
+                                            PillTone::Info
+                                        } else {
+                                            PillTone::Neutral
+                                        },
+                                        false,
+                                        cx,
+                                    ))
+                                    .when(is_active, |el| {
+                                        el.child(m3_pill("使用中", PillTone::Primary, true, cx))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.6875))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_color(p.on_surface_variant)
+                                    .truncate()
+                                    .child(file_name.clone()),
+                            ),
                     )
+                    .when(is_remote, |el| {
+                        el.child(hairline(cx)).child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(p.on_surface)
+                                                .child("定时自动更新"),
+                                        )
+                                        .child(
+                                            Switch::new("cfg-ed-auto-update")
+                                                .checked(self.auto_update_enabled)
+                                                .on_change(cx.listener(|this, c: &bool, _, cx| {
+                                                    this.apply_auto_update(*c, cx);
+                                                })),
+                                        ),
+                                )
+                                .when(self.auto_update_enabled, |el2| {
+                                    el2.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w_20()
+                                                    .child(Input::new(&self.interval_input).small()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(p.on_surface_variant)
+                                                    .child("小时"),
+                                            )
+                                            .child(
+                                                Button::new("cfg-ed-apply-interval")
+                                                    .secondary()
+                                                    .small()
+                                                    .label("应用")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.apply_auto_update(true, cx);
+                                                    })),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(hairline(cx))
                     .child(
-                        Button::new("cfg-ed-revert")
-                            .secondary()
-                            .small()
-                            .w_full()
-                            .icon(IconName::Undo2)
-                            .label("还原修改")
-                            .disabled(!self.dirty)
-                            .on_click(cx.listener(|this, _, window, cx| this.revert(window, cx))),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                Button::new("cfg-ed-save")
+                                    .primary()
+                                    .h_9()
+                                    .w_full()
+                                    .icon(IconName::Save)
+                                    .label("保存配置")
+                                    .disabled(!self.dirty)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save(cx);
+                                    })),
+                            )
+                            .child(
+                                m3_text_btn("cfg-ed-revert", cx)
+                                    .h_8()
+                                    .w_full()
+                                    .icon(IconName::Undo2)
+                                    .label("还原修改")
+                                    .disabled(!self.dirty)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.revert(window, cx)
+                                    })),
+                            ),
                     ),
             )
-            .when_some(self.feedback.clone(), |el, (ok, msg)| {
-                el.child(
-                    div()
-                        .p_2p5()
-                        .rounded(cx.theme().radius)
-                        .bg(if ok {
-                            cx.theme().success.opacity(0.14)
-                        } else {
-                            cx.theme().danger.opacity(0.14)
-                        })
-                        .text_xs()
-                        .text_color(if ok {
-                            cx.theme().success
-                        } else {
-                            cx.theme().danger
-                        })
-                        .child(msg),
-                )
-            })
-            .child(div().flex_1())
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Ctrl+S 保存 · Shift+Alt+F 格式化 · Ctrl+F 查找替换 · Ctrl+/ 注释 · Ctrl+Space 补全"),
+                v_flex()
+                    .flex_shrink_0()
+                    .px_4()
+                    .pb_3p5()
+                    .pt_2()
+                    .gap_1p5()
+                    .when_some(self.feedback.clone(), |el, (ok, msg)| {
+                        el.child(
+                            div()
+                                .text_size(rems(0.6875))
+                                .text_color(if ok { p.primary } else { p.error })
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(rems(0.6875))
+                            .text_color(p.on_surface_variant)
+                            .child("Ctrl+S 保存 · Shift+Alt+F 格式化 · Ctrl+F 查找 · Ctrl+/ 注释"),
+                    ),
             );
 
         let top_bar = h_flex()
             .w_full()
+            .h(px(44.))
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .px_4()
-            .py_2()
-            .bg(cx.theme().sidebar)
+            .bg(p.surface_container)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(p.outline_variant)
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
                     .child(
+                        Icon::new(IconName::FileText)
+                            .size(rems(1.1))
+                            .text_color(p.primary),
+                    )
+                    .child(
                         div()
-                            .text_sm()
-                            .font_medium()
-                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(rems(0.8125))
+                            .font_semibold()
+                            .text_color(p.on_surface)
                             .child(file_name),
                     )
-                    .when(self.dirty, |el| el.child(Tag::warning().small().child("未保存"))),
+                    .when(self.dirty, |el| {
+                        el.child(m3_pill("未保存", PillTone::Warning, true, cx))
+                    }),
             )
             .child(
                 h_flex()
                     .items_center()
                     .gap_1()
                     .child(
-                        Button::new("cfg-ed-search-btn")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Search)
-                            .tooltip("查找替换 (Ctrl+F)")
+                        m3_icon_btn("cfg-ed-search-btn", IconName::Search, "查找替换 (Ctrl+F)")
+                            .small()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.editor.focus_handle(cx).focus(window, cx);
                                 window.dispatch_action(Box::new(Search), cx);
                             })),
                     )
                     .child(
-                        Button::new("cfg-ed-format-btn")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::WandSparkles)
-                            .tooltip("格式化 YAML (Shift+Alt+F)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.format_doc(window, cx)
-                            })),
+                        m3_icon_btn(
+                            "cfg-ed-format-btn",
+                            IconName::WandSparkles,
+                            "格式化 YAML (Shift+Alt+F)",
+                        )
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.format_doc(window, cx))),
                     )
                     .child(
-                        Button::new("cfg-ed-save-top")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Save)
-                            .label("保存")
+                        m3_icon_btn("cfg-ed-save-top", IconName::Save, "保存配置 (Ctrl+S)")
+                            .small()
                             .disabled(!self.dirty)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save(cx);
@@ -754,9 +783,14 @@ impl Render for ConfigEditorView {
                     ),
             );
 
+        let gutter_style = GutterStyle::default()
+            .with_line_number_color(p.on_surface_variant)
+            .with_active_line_number_color(p.primary);
+
         h_flex()
             .size_full()
             .items_stretch()
+            .bg(p.background)
             .key_context("NyanEditor")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &SaveDocument, _, cx| {
@@ -787,7 +821,13 @@ impl Render for ConfigEditorView {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .child(Editor::new(&self.editor).bordered(false).h_full()),
+                            .bg(p.background)
+                            .child(
+                                Editor::new(&self.editor)
+                                    .gutter_style(gutter_style)
+                                    .bordered(false)
+                                    .h_full(),
+                            ),
                     )
                     .child(render_status_bar(&self.editor, &self.diagnostics, "YAML", cx)),
             )
@@ -1052,6 +1092,7 @@ impl ScriptEditorView {
 
 impl Render for ScriptEditorView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = nyan_palette(cx);
         let meta = self.app.read(cx).scripts.find(&self.script_id).cloned();
         let is_remote = meta.as_ref().is_some_and(|m| m.is_remote());
         let enabled = meta.as_ref().is_some_and(|m| m.enabled);
@@ -1075,13 +1116,12 @@ impl Render for ScriptEditorView {
             .unwrap_or_else(|| "脚本".to_string());
         let busy = self.app.read(cx).script_busy;
 
-        let trust_tag = match trust {
-            ScriptTrustState::Local => Tag::secondary().small().child(trust.label_zh()),
-            ScriptTrustState::Trusted | ScriptTrustState::Pinned => {
-                Tag::success().small().child(trust.label_zh())
-            }
-            ScriptTrustState::Untrusted => Tag::warning().small().child(trust.label_zh()),
-            ScriptTrustState::PinMismatch => Tag::danger().small().child(trust.label_zh()),
+        let trust_pill = match trust {
+            ScriptTrustState::Local => m3_pill(trust.label_zh(), PillTone::Neutral, false, cx),
+            ScriptTrustState::Trusted => m3_pill(trust.label_zh(), PillTone::Primary, false, cx),
+            ScriptTrustState::Pinned => m3_pill(trust.label_zh(), PillTone::Success, false, cx),
+            ScriptTrustState::Untrusted => m3_pill(trust.label_zh(), PillTone::Warning, true, cx),
+            ScriptTrustState::PinMismatch => m3_pill(trust.label_zh(), PillTone::Danger, true, cx),
         };
 
         let sid = self.script_id.clone();
@@ -1095,183 +1135,231 @@ impl Render for ScriptEditorView {
         let view_weak = cx.entity().downgrade();
 
         let left_panel = v_flex()
-            .id("script-editor-sidebar")
-            .w(rems(18.5))
+            .w(rems(18.25))
             .flex_shrink_0()
             .h_full()
-            .overflow_y_scrollbar()
-            .bg(cx.theme().sidebar)
+            .bg(p.surface_container)
             .border_r_1()
-            .border_color(cx.theme().sidebar_border)
-            .p_4()
-            .gap_3p5()
-            .child(
-                Button::new("scr-ed-back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .label("返回脚本")
-                    .on_click(cx.listener(|this, _, window, cx| this.request_close(window, cx))),
-            )
+            .border_color(p.outline_variant)
             .child(
                 v_flex()
-                    .gap_2()
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("脚本名称"))
+                    .id("script-editor-sidebar")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .px_4()
+                    .py_3p5()
+                    .gap_3()
                     .child(
                         h_flex()
-                            .gap_1p5()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.name_input).small()))
+                            .items_center()
+                            .gap_2()
                             .child(
-                                Button::new("scr-ed-rename")
-                                    .secondary()
-                                    .small()
-                                    .label("改名")
-                                    .on_click(cx.listener(|this, _, _, cx| this.rename_now(cx))),
+                                m3_icon_btn("scr-ed-back", IconName::ArrowLeft, "返回脚本")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.request_close(window, cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.6875))
+                                    .font_medium()
+                                    .text_color(p.on_surface_variant)
+                                    .child("脚本编辑器"),
                             ),
                     )
                     .child(
-                        h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .child(Tag::secondary().small().child(if is_remote {
-                                "远程脚本"
-                            } else {
-                                "本地脚本"
-                            }))
-                            .child(trust_tag),
-                    )
-                    .child(
                         v_flex()
-                            .gap_0p5()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("SHA-256：{sha_short}"))
-                            .child(format!("更新于：{updated_str}"))
-                            .when_some(url_masked, |el, u| el.child(div().truncate().child(u))),
-                    ),
-            )
-            .child(hairline(cx))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(div().text_xs().font_medium().child("启用脚本"))
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .child(div().flex_1().min_w_0().child(Input::new(&self.name_input)))
+                                    .child(
+                                        m3_icon_btn("scr-ed-rename", IconName::Check, "保存名称")
+                                            .small()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rename_now(cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .child(m3_pill(
+                                        if is_remote { "远程" } else { "本地" },
+                                        if is_remote {
+                                            PillTone::Info
+                                        } else {
+                                            PillTone::Neutral
+                                        },
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(trust_pill),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .text_size(rems(0.6875))
+                                    .text_color(p.on_surface_variant)
+                                    .child(format!("SHA-256：{sha_short}"))
+                                    .child(format!("更新于：{updated_str}"))
+                                    .when_some(url_masked, |el, u| el.child(div().truncate().child(u))),
+                            ),
+                    )
+                    .child(hairline(cx))
                     .child(
-                        Switch::new("scr-ed-enable")
-                            .small()
-                            .checked(enabled)
-                            .on_change({
-                                let sid_c = sid.clone();
-                                move |c, _, cx| {
-                                    app_enable.update(cx, |s, cx| {
-                                        s.set_script_enabled(&sid_c, *c, cx)
-                                    });
-                                }
-                            }),
-                    ),
-            )
-            .when(is_remote, |el| {
-                let sid_a = sid.clone();
-                el.child(hairline(cx)).child(
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(div().text_xs().font_medium().child("自动检查更新"))
-                                .child(
-                                    Switch::new("scr-ed-auto-upd")
-                                        .small()
-                                        .checked(auto_update)
-                                        .on_change(move |c, _, cx| {
-                                            app_auto.update(cx, |s, cx| {
-                                                let _ = s.scripts.set_auto_update(&sid_a, *c);
-                                                cx.notify();
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(p.on_surface)
+                                    .child("启用脚本"),
+                            )
+                            .child(
+                                Switch::new("scr-ed-enable")
+                                    .checked(enabled)
+                                    .on_change({
+                                        let sid_c = sid.clone();
+                                        move |c, _, cx| {
+                                            app_enable.update(cx, |s, cx| {
+                                                s.set_script_enabled(&sid_c, *c, cx)
                                             });
-                                        }),
+                                        }
+                                    }),
+                            ),
+                    )
+                    .when(is_remote, |el| {
+                        let sid_a = sid.clone();
+                        el.child(hairline(cx)).child(
+                            v_flex()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(p.on_surface)
+                                                .child("自动检查更新"),
+                                        )
+                                        .child(
+                                            Switch::new("scr-ed-auto-upd")
+                                                .checked(auto_update)
+                                                .on_change(move |c, _, cx| {
+                                                    app_auto.update(cx, |s, cx| {
+                                                        let _ = s.scripts.set_auto_update(&sid_a, *c);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.on_surface_variant)
+                                                .child("间隔"),
+                                        )
+                                        .child(
+                                            div().w_16().child(Input::new(&self.interval_input).small()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(p.on_surface_variant)
+                                                .child("小时"),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(rems(0.6875))
+                                                .text_color(p.on_surface_variant)
+                                                .child("预期 SHA-256（可选固定）"),
+                                        )
+                                        .child(Input::new(&self.sha_input).small()),
+                                )
+                                .child(
+                                    Button::new("scr-ed-apply-remote")
+                                        .secondary()
+                                        .small()
+                                        .label("应用远程设置")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.apply_remote_meta(cx)
+                                        })),
                                 ),
                         )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("间隔"))
-                                .child(div().w_16().child(Input::new(&self.interval_input).small()))
-                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("小时")),
-                        )
-                        .child(
-                            v_flex()
-                                .gap_1()
-                                .child(div().text_xs().text_color(cx.theme().muted_foreground).child("预期 SHA-256（可选固定）"))
-                                .child(Input::new(&self.sha_input).small()),
-                        )
-                        .child(
-                            Button::new("scr-ed-apply-remote")
-                                .secondary()
-                                .xsmall()
-                                .label("应用远程设置")
-                                .on_click(cx.listener(|this, _, _, cx| this.apply_remote_meta(cx))),
-                        ),
-                )
-            })
-            .child(hairline(cx))
-            .child(
-                v_flex()
-                    .gap_2()
+                    })
+                    .child(hairline(cx))
                     .child(
-                        Button::new("scr-ed-save")
-                            .primary()
-                            .small()
-                            .w_full()
-                            .icon(IconName::Save)
-                            .label("保存脚本")
-                            .disabled(!self.dirty)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("scr-ed-revert")
-                            .secondary()
-                            .small()
-                            .w_full()
-                            .icon(IconName::Undo2)
-                            .label("还原修改")
-                            .disabled(!self.dirty)
-                            .on_click(cx.listener(|this, _, window, cx| this.revert(window, cx))),
-                    )
-                    .child(
-                        Button::new("scr-ed-test")
-                            .secondary()
-                            .small()
-                            .w_full()
-                            .icon(IconName::Play)
-                            .label("测试当前缓冲区…")
-                            .on_click({
-                                let sid_c = sid.clone();
-                                let name_c = script_name.clone();
-                                let ed = self.editor.clone();
-                                move |_, window, cx| {
-                                    let live = ed.read(cx).value().to_string();
-                                    open_script_test_dialog(
-                                        app_test.clone(),
-                                        Some((sid_c.clone(), name_c.clone(), live)),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }),
-                    )
-                    .child(
-                        h_flex()
+                        // Qt ScriptEditor: full-width vertical button stack (Filled, Text, Tonal, Text...)
+                        v_flex()
                             .gap_1p5()
                             .child(
-                                Button::new("scr-ed-bind")
+                                Button::new("scr-ed-save")
+                                    .primary()
+                                    .h_9()
+                                    .w_full()
+                                    .icon(IconName::Save)
+                                    .label("保存脚本")
+                                    .disabled(!self.dirty)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save(cx);
+                                    })),
+                            )
+                            .child(
+                                m3_text_btn("scr-ed-revert", cx)
+                                    .h_8()
+                                    .w_full()
+                                    .icon(IconName::Undo2)
+                                    .label("还原修改")
+                                    .disabled(!self.dirty)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.revert(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("scr-ed-test")
                                     .secondary()
-                                    .xsmall()
-                                    .flex_1()
-                                    .label("关联订阅…")
+                                    .h_8()
+                                    .w_full()
+                                    .icon(IconName::Play)
+                                    .label("测试脚本")
+                                    .on_click({
+                                        let sid_c = sid.clone();
+                                        let name_c = script_name.clone();
+                                        let ed = self.editor.clone();
+                                        move |_, window, cx| {
+                                            let live = ed.read(cx).value().to_string();
+                                            open_script_test_dialog(
+                                                app_test.clone(),
+                                                Some((sid_c.clone(), name_c.clone(), live)),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }),
+                            )
+                            .child(
+                                m3_text_btn("scr-ed-bind", cx)
+                                    .h_8()
+                                    .w_full()
+                                    .icon(IconName::Layers)
+                                    .label("关联订阅")
                                     .on_click({
                                         let sid_c = sid.clone();
                                         move |_, window, cx| {
@@ -1285,11 +1373,11 @@ impl Render for ScriptEditorView {
                                     }),
                             )
                             .child(
-                                Button::new("scr-ed-history")
-                                    .secondary()
-                                    .xsmall()
-                                    .flex_1()
-                                    .label("历史版本…")
+                                m3_text_btn("scr-ed-history", cx)
+                                    .h_8()
+                                    .w_full()
+                                    .icon(IconName::RotateCcw)
+                                    .label("历史版本")
                                     .on_click({
                                         let sid_c = sid.clone();
                                         let vw = view_weak.clone();
@@ -1308,17 +1396,13 @@ impl Render for ScriptEditorView {
                                             );
                                         }
                                     }),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
+                            )
                             .child(
-                                Button::new("scr-ed-logs")
-                                    .secondary()
-                                    .xsmall()
-                                    .flex_1()
-                                    .label("运行日志…")
+                                m3_text_btn("scr-ed-logs", cx)
+                                    .h_8()
+                                    .w_full()
+                                    .icon(IconName::Terminal)
+                                    .label("运行日志")
                                     .on_click({
                                         let sid_c = sid.clone();
                                         let name_c = script_name.clone();
@@ -1336,10 +1420,10 @@ impl Render for ScriptEditorView {
                             .when(is_remote, |el| {
                                 let sid_r = sid.clone();
                                 el.child(
-                                    Button::new("scr-ed-check-remote")
-                                        .secondary()
-                                        .xsmall()
-                                        .flex_1()
+                                    m3_text_btn("scr-ed-check-remote", cx)
+                                        .h_8()
+                                        .w_full()
+                                        .icon(IconName::RefreshCw)
                                         .label("检查更新")
                                         .disabled(busy)
                                         .on_click(move |_, _, cx| {
@@ -1355,108 +1439,79 @@ impl Render for ScriptEditorView {
                             }),
                     ),
             )
-            .when_some(self.feedback.clone(), |el, (ok, msg)| {
-                el.child(
-                    div()
-                        .p_2p5()
-                        .rounded(cx.theme().radius)
-                        .bg(if ok {
-                            cx.theme().success.opacity(0.14)
-                        } else {
-                            cx.theme().danger.opacity(0.14)
-                        })
-                        .text_xs()
-                        .text_color(if ok {
-                            cx.theme().success
-                        } else {
-                            cx.theme().danger
-                        })
-                        .child(msg),
-                )
-            })
-            .child(div().flex_1())
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Ctrl+S 保存 · Shift+Alt+F 格式化 · Ctrl+F 查找替换 · Ctrl+/ 注释 · Ctrl+Space 补全"),
+                v_flex()
+                    .flex_shrink_0()
+                    .px_4()
+                    .pb_3p5()
+                    .pt_2()
+                    .gap_1p5()
+                    .when_some(self.feedback.clone(), |el, (ok, msg)| {
+                        el.child(
+                            div()
+                                .text_size(rems(0.6875))
+                                .text_color(if ok { p.primary } else { p.error })
+                                .child(msg),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(rems(0.6875))
+                            .text_color(p.on_surface_variant)
+                            .child("Ctrl+S 保存 · Shift+Alt+F 格式化 · Ctrl+F 查找 · Ctrl+/ 注释"),
+                    ),
             );
 
-        let app_test_top = self.app.clone();
         let top_bar = h_flex()
             .w_full()
+            .h(px(44.))
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .px_4()
-            .py_2()
-            .bg(cx.theme().sidebar)
+            .bg(p.surface_container)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(p.outline_variant)
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
+                    .child(Icon::new(IconName::Code).size(rems(1.1)).text_color(p.primary))
                     .child(
                         div()
-                            .text_sm()
-                            .font_medium()
-                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(rems(0.8125))
+                            .font_semibold()
+                            .text_color(p.on_surface)
                             .child("main(config, profileName)"),
                     )
-                    .when(self.dirty, |el| el.child(Tag::warning().small().child("未保存"))),
+                    .when(self.dirty, |el| {
+                        el.child(m3_pill("未保存", PillTone::Warning, true, cx))
+                    }),
             )
             .child(
                 h_flex()
                     .items_center()
                     .gap_1()
                     .child(
-                        Button::new("scr-ed-test-top")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Play)
-                            .tooltip("测试脚本…")
-                            .on_click({
-                                let sid_c = sid.clone();
-                                let name_c = script_name;
-                                let ed = self.editor.clone();
-                                move |_, window, cx| {
-                                    let live = ed.read(cx).value().to_string();
-                                    open_script_test_dialog(
-                                        app_test_top.clone(),
-                                        Some((sid_c.clone(), name_c.clone(), live)),
-                                        window,
-                                        cx,
-                                    );
-                                }
-                            }),
-                    )
-                    .child(
-                        Button::new("scr-ed-search-top")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Search)
-                            .tooltip("查找替换 (Ctrl+F)")
+                        m3_icon_btn("scr-ed-search-top", IconName::Search, "查找替换 (Ctrl+F)")
+                            .small()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.editor.focus_handle(cx).focus(window, cx);
                                 window.dispatch_action(Box::new(Search), cx);
                             })),
                     )
                     .child(
-                        Button::new("scr-ed-format-top")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::WandSparkles)
-                            .tooltip("格式化 JavaScript (Shift+Alt+F)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.format_doc(window, cx)
-                            })),
+                        m3_icon_btn(
+                            "scr-ed-format-top",
+                            IconName::WandSparkles,
+                            "格式化 JavaScript (Shift+Alt+F)",
+                        )
+                        .small()
+                        .on_click(cx.listener(|this, _, window, cx| this.format_doc(window, cx))),
                     )
                     .child(
-                        Button::new("scr-ed-save-top")
-                            .primary()
-                            .xsmall()
-                            .icon(IconName::Save)
-                            .label("保存")
+                        m3_icon_btn("scr-ed-save-top", IconName::Save, "保存脚本 (Ctrl+S)")
+                            .small()
                             .disabled(!self.dirty)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save(cx);
@@ -1464,9 +1519,14 @@ impl Render for ScriptEditorView {
                     ),
             );
 
+        let gutter_style = GutterStyle::default()
+            .with_line_number_color(p.on_surface_variant)
+            .with_active_line_number_color(p.primary);
+
         h_flex()
             .size_full()
             .items_stretch()
+            .bg(p.background)
             .key_context("NyanEditor")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &SaveDocument, _, cx| {
@@ -1497,7 +1557,13 @@ impl Render for ScriptEditorView {
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .child(Editor::new(&self.editor).bordered(false).h_full()),
+                            .bg(p.background)
+                            .child(
+                                Editor::new(&self.editor)
+                                    .gutter_style(gutter_style)
+                                    .bordered(false)
+                                    .h_full(),
+                            ),
                     )
                     .child(render_status_bar(
                         &self.editor,

@@ -1,17 +1,18 @@
 use crate::state::AppState;
-use crate::ui::{card, empty_state, page_header};
+use crate::theme::nyan_palette;
+use crate::ui::{
+    PillTone, card, empty_state, hairline, m3_icon_btn, m3_pill, m3_search_input, page_header,
+};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, VirtualListScrollHandle, h_flex, v_flex,
+    Disableable as _, Sizable as _, StyledExt as _, VirtualListScrollHandle, h_flex, v_flex,
     v_virtual_list,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Size, Styled as _,
-    Subscription, Window, div, px,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Size, Styled as _, Subscription, Window, div, px, rems,
 };
 use nyanq_core::types::{CoreState, RuleItem};
 use std::rc::Rc;
@@ -46,7 +47,13 @@ impl RulesView {
 
 impl Render for RulesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.search_input.read(cx).value().trim().to_ascii_lowercase();
+        let p = nyan_palette(cx);
+        let query = self
+            .search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_ascii_lowercase();
         let state = self.app.read(cx);
         let core_running = state.core_state == CoreState::Running;
         let total = state.rules.len();
@@ -66,49 +73,62 @@ impl Render for RulesView {
             .collect();
 
         let matched = self.filtered.len();
+        let subtitle = if core_running {
+            format!("当前配置共 {total} 条规则，已由 Mihomo 加载并生效。")
+        } else {
+            "内核未运行，启动 Mihomo 后将自动加载分流规则。".to_string()
+        };
+
         let app_refresh = self.app.clone();
-        let header_actions = vec![
-            Button::new("rules-refresh")
-                .secondary()
-                .small()
-                .icon(IconName::RefreshCw)
-                .label("刷新规则")
-                .disabled(!core_running)
-                .on_click(move |_, _, cx| {
-                    app_refresh.update(cx, |s, cx| s.refresh_rules(cx));
-                })
-                .into_any_element(),
-        ];
+        let count_pill = m3_pill(
+            if query.is_empty() {
+                format!("{total} 条规则")
+            } else {
+                format!("匹配 {matched} / {total}")
+            },
+            PillTone::Neutral,
+            false,
+            cx,
+        );
 
         let toolbar = h_flex()
             .w_full()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .gap_3()
             .child(
-                div()
-                    .flex_1()
-                    .max_w_96()
-                    .child(Input::new(&self.search_input).small().cleanable(true)),
+                h_flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .w(rems(20.625))
+                            .child(m3_search_input(&self.search_input, cx)),
+                    )
+                    .child(count_pill),
             )
             .child(
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(Tag::secondary().small().child(if query.is_empty() {
-                        format!("共 {total} 条")
-                    } else {
-                        format!("{matched} / {total} 条")
-                    }))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_size(rems(0.6875))
+                            .text_color(p.on_surface_variant)
                             .child("规则按从上到下的顺序匹配"),
+                    )
+                    .child(
+                        m3_icon_btn("rules-refresh", IconName::RefreshCw, "刷新规则")
+                            .small()
+                            .disabled(!core_running)
+                            .on_click(move |_, _, cx| {
+                                app_refresh.update(cx, |s, cx| s.refresh_rules(cx));
+                            }),
                     ),
             );
 
-        let list_area = if self.filtered.is_empty() {
+        let list_body = if self.filtered.is_empty() {
             let (title, desc) = if !core_running {
                 ("内核未运行", "启动 Mihomo 后将自动加载分流规则列表")
             } else if !query.is_empty() {
@@ -116,60 +136,75 @@ impl Render for RulesView {
             } else {
                 ("暂无分流规则", "当前配置未定义规则，流量将按默认模式处理")
             };
-            card(cx)
+            div()
                 .flex_1()
+                .flex()
+                .items_center()
                 .justify_center()
-                .child(empty_state(IconName::ListFilter, title, desc, None))
+                .child(empty_state(IconName::ListFilter, title, desc, None, cx))
         } else {
-            let item_sizes = Rc::new(vec![Size::new(px(0.), px(46.)); self.filtered.len()]);
+            let item_sizes = Rc::new(vec![Size::new(px(0.), px(52.)); self.filtered.len()]);
             let scroll_handle = self.scroll_handle.clone();
             let list = v_virtual_list(
                 cx.entity(),
                 "rules-virtual-list",
                 item_sizes,
                 |view, visible_range, _window, cx| {
+                    let p = nyan_palette(cx);
                     visible_range
                         .map(|ix| {
                             let r = &view.filtered[ix];
-                            let proxy_tag = if r.proxy.eq_ignore_ascii_case("DIRECT") {
-                                Tag::success().small().child(r.proxy.clone())
-                            } else if r.proxy.eq_ignore_ascii_case("REJECT") {
-                                Tag::danger().small().child(r.proxy.clone())
+                            let is_direct = r.proxy.eq_ignore_ascii_case("DIRECT");
+                            // Qt RuleDelegate: DIRECT uses surfaceContainerHighest neutral; all other proxies use secondary tint
+                            let (proxy_bg, proxy_fg) = if is_direct {
+                                (p.surface_container_highest, p.on_surface_variant)
                             } else {
-                                Tag::primary().small().child(r.proxy.clone())
+                                (p.secondary.opacity(0.12), p.secondary)
                             };
-                            div()
+
+                            v_flex()
                                 .w_full()
-                                .pb_1p5()
+                                .h(px(52.))
+                                .justify_between()
                                 .child(
                                     h_flex()
+                                        .flex_1()
                                         .w_full()
                                         .items_center()
                                         .justify_between()
                                         .gap_3()
                                         .px_3p5()
-                                        .py_2()
-                                        .rounded(cx.theme().radius)
-                                        .bg(cx.theme().group_box)
-                                        .border_1()
-                                        .border_color(cx.theme().border)
+                                        .rounded(px(10.))
+                                        .hover(move |s| s.bg(p.surface_container_high))
                                         .child(
                                             h_flex()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .items_center()
-                                                .gap_2p5()
+                                                .gap_3()
                                                 .child(
-                                                    Tag::secondary()
-                                                        .small()
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .h(px(22.))
+                                                        .max_w(px(138.))
+                                                        .px_2()
+                                                        .flex()
+                                                        .items_center()
+                                                        .rounded(px(7.))
+                                                        .bg(p.surface_container_high)
+                                                        .text_size(rems(0.625))
+                                                        .font_semibold()
+                                                        .text_color(p.on_surface_variant)
+                                                        .truncate()
                                                         .child(r.rule_type.clone()),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .text_sm()
-                                                        .text_color(cx.theme().foreground)
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(p.on_surface)
                                                         .truncate()
                                                         .child(if r.payload.is_empty() {
                                                             "全部剩余流量".to_string()
@@ -178,8 +213,24 @@ impl Render for RulesView {
                                                         }),
                                                 ),
                                         )
-                                        .child(proxy_tag),
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .h(px(22.))
+                                                .max_w(px(190.))
+                                                .px_2p5()
+                                                .flex()
+                                                .items_center()
+                                                .rounded(px(7.))
+                                                .bg(proxy_bg)
+                                                .text_size(rems(0.625))
+                                                .font_semibold()
+                                                .text_color(proxy_fg)
+                                                .truncate()
+                                                .child(r.proxy.clone()),
+                                        ),
                                 )
+                                .child(div().mx_4().h_px().bg(p.outline_variant.opacity(0.65)))
                         })
                         .collect()
                 },
@@ -195,17 +246,25 @@ impl Render for RulesView {
                 .vertical_scrollbar(&scroll_handle)
         };
 
+        // Single outer 20px M3Card containing search bar + divider + flat rule list
         v_flex()
             .size_full()
-            .p_6()
-            .gap_4()
-            .child(page_header(
-                "规则",
-                "查看 Mihomo 当前生效的分流规则与目标策略",
-                header_actions,
-                cx,
-            ))
-            .child(toolbar)
-            .child(list_area)
+            .px_8()
+            .pt_4()
+            .pb_5()
+            .gap_3p5()
+            .child(page_header("规则", subtitle, [], cx))
+            .child(
+                card(cx)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px_5()
+                    .py_3p5()
+                    .gap_2p5()
+                    .child(toolbar)
+                    .child(hairline(cx))
+                    .child(list_body),
+            )
     }
 }

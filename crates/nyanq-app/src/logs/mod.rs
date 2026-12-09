@@ -1,21 +1,18 @@
 use crate::state::AppState;
-use crate::ui::{card, empty_state, hairline, page_header};
+use crate::theme::nyan_palette;
+use crate::ui::{card, empty_state, hairline, m3_icon_btn, m3_segmented, page_header};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, VirtualListScrollHandle, h_flex, v_flex,
-    v_virtual_list,
+    ActiveTheme as _, StyledExt as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::{
     Context, Entity, IntoElement, ParentElement as _, Render, ScrollStrategy, Size, Styled as _,
-    Window, div, px,
+    Window, div, px, rems,
 };
 use nyanq_core::paths::AppPaths;
-use nyanq_core::types::{LogEntry, LogLevel};
+use nyanq_core::types::{CoreState, LogEntry, LogLevel};
 use std::rc::Rc;
 
 pub struct LogsView {
@@ -43,7 +40,10 @@ impl LogsView {
 
 impl Render for LogsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = nyan_palette(cx);
         let state = self.app.read(cx);
+        let core_running = state.core_state == CoreState::Running;
+        let total_logs = state.logs.len();
         let min_lvl = self.min_level;
         self.filtered = state
             .logs
@@ -66,9 +66,17 @@ impl Render for LogsView {
             LogLevel::Error => 3,
         };
 
+        let subtitle = if core_running {
+            "日志通过标准输出实时捕获，最多保留 3000 条。".to_string()
+        } else {
+            "内核未运行，将显示 Nyan-Q 应用日志及历史输出。".to_string()
+        };
+
+        let view_ent = cx.entity();
         let app_clear = self.app.clone();
         let toolbar = h_flex()
             .w_full()
+            .flex_shrink_0()
             .items_center()
             .justify_between()
             .gap_3()
@@ -78,29 +86,30 @@ impl Render for LogsView {
                     .gap_3()
                     .child(
                         div()
-                            .text_base()
+                            .text_size(rems(0.9375))
                             .font_semibold()
-                            .text_color(cx.theme().foreground)
+                            .text_color(p.on_surface)
                             .child("运行日志"),
                     )
                     .child(
-                        TabBar::new("logs-level-filter")
-                            .segmented()
-                            .small()
-                            .selected_index(filter_ix)
-                            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                                this.min_level = match *ix {
-                                    1 => LogLevel::Info,
-                                    2 => LogLevel::Warning,
-                                    3 => LogLevel::Error,
-                                    _ => LogLevel::Debug,
-                                };
-                                cx.notify();
-                            }))
-                            .child(Tab::new().label("全部"))
-                            .child(Tab::new().label("信息"))
-                            .child(Tab::new().label("警告"))
-                            .child(Tab::new().label("错误")),
+                        div().w(rems(15.5)).child(m3_segmented(
+                            "logs-level-filter",
+                            &["全部", "信息", "警告", "错误"],
+                            filter_ix,
+                            true,
+                            move |ix, _, cx| {
+                                view_ent.update(cx, |this, cx| {
+                                    this.min_level = match ix {
+                                        1 => LogLevel::Info,
+                                        2 => LogLevel::Warning,
+                                        3 => LogLevel::Error,
+                                        _ => LogLevel::Debug,
+                                    };
+                                    cx.notify();
+                                });
+                            },
+                            cx,
+                        )),
                     ),
             )
             .child(
@@ -108,32 +117,34 @@ impl Render for LogsView {
                     .items_center()
                     .gap_2p5()
                     .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.on_surface_variant)
+                            .child("自动滚动"),
+                    )
+                    .child(
                         Switch::new("logs-auto-scroll")
-                            .small()
                             .checked(self.auto_scroll)
-                            .label("自动滚动")
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.auto_scroll = *checked;
                                 cx.notify();
                             })),
                     )
-                    .child(Tag::secondary().small().child(format!("{count} 条")))
                     .child(
-                        Button::new("logs-clear")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Trash)
-                            .tooltip("清空视图日志")
-                            .on_click(move |_, _, cx| {
-                                app_clear.update(cx, |s, cx| s.clear_logs(cx));
-                            }),
+                        div()
+                            .text_size(rems(0.6875))
+                            .text_color(p.on_surface_variant)
+                            .child(format!("{count} / {total_logs} 条")),
                     )
                     .child(
-                        Button::new("logs-open-file")
-                            .secondary()
-                            .small()
-                            .icon(IconName::FolderOpen)
-                            .label("日志文件")
+                        m3_icon_btn("logs-clear", IconName::Trash, "清空视图日志").on_click(
+                            move |_, _, cx| {
+                                app_clear.update(cx, |s, cx| s.clear_logs(cx));
+                            },
+                        ),
+                    )
+                    .child(
+                        m3_icon_btn("logs-open-file", IconName::FolderOpen, "打开日志文件")
                             .on_click(|_, _, _| {
                                 let log_file = AppPaths::log_file();
                                 let target = if log_file.is_file() {
@@ -148,48 +159,61 @@ impl Render for LogsView {
                     ),
             );
 
+        // Qt LogsPage embeds a rounded 14px bordered log console area
         let log_body = if self.filtered.is_empty() {
             div()
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(px(14.))
+                .bg(p.background)
+                .border_1()
+                .border_color(p.outline_variant)
                 .child(empty_state(
                     IconName::Terminal,
                     "暂无日志输出",
                     "应用事件与 Mihomo 内核日志将实时显示在此",
                     None,
+                    cx,
                 ))
         } else {
-            let item_sizes = Rc::new(vec![Size::new(px(0.), px(28.)); self.filtered.len()]);
+            let item_sizes = Rc::new(vec![Size::new(px(0.), px(26.)); self.filtered.len()]);
             let scroll_handle = self.scroll_handle.clone();
             let list = v_virtual_list(
                 cx.entity(),
                 "logs-virtual-list",
                 item_sizes,
                 |view, visible_range, _window, cx| {
+                    let p = nyan_palette(cx);
                     visible_range
                         .map(|ix| {
                             let entry = &view.filtered[ix];
                             let ts = entry.timestamp.format("%H:%M:%S").to_string();
-                            let (lvl_text, lvl_color) = match entry.level {
-                                LogLevel::Debug => ("DEBUG", cx.theme().muted_foreground),
-                                LogLevel::Info => ("INFO ", cx.theme().info),
-                                LogLevel::Warning => ("WARN ", cx.theme().warning),
-                                LogLevel::Error => ("ERROR", cx.theme().danger),
+                            // Qt log colors: INFO uses primary (purple in Light / blue in Dark);
+                            // ERROR tints the entire message line in p.error.
+                            let (lvl_text, lvl_color, msg_color) = match entry.level {
+                                LogLevel::Debug => (
+                                    "DEBUG",
+                                    p.on_surface_variant.opacity(0.75),
+                                    p.on_surface_variant,
+                                ),
+                                LogLevel::Info => ("INFO ", p.primary, p.on_surface),
+                                LogLevel::Warning => ("WARN ", p.warning, p.on_surface),
+                                LogLevel::Error => ("ERROR", p.error, p.error),
                             };
                             h_flex()
                                 .w_full()
+                                .h(px(26.))
                                 .items_center()
                                 .gap_2p5()
                                 .px_2()
-                                .py_0p5()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_xs()
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_color(cx.theme().muted_foreground)
+                                        .text_color(p.on_surface_variant.opacity(0.65))
                                         .child(ts),
                                 )
                                 .child(
@@ -203,7 +227,7 @@ impl Render for LogsView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_color(cx.theme().foreground)
+                                        .text_color(msg_color)
                                         .truncate()
                                         .child(entry.message.clone()),
                                 )
@@ -218,24 +242,31 @@ impl Render for LogsView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .p_2p5()
+                .rounded(px(14.))
+                .bg(p.background)
+                .border_1()
+                .border_color(p.outline_variant)
+                .overflow_hidden()
                 .child(list)
                 .vertical_scrollbar(&scroll_handle)
         };
 
         v_flex()
             .size_full()
-            .p_6()
-            .gap_4()
-            .child(page_header(
-                "日志",
-                "查看 Nyan-Q 应用与 Mihomo 内核实时输出（最多保留 3000 条）",
-                [],
-                cx,
-            ))
+            .px_8()
+            .pt_4()
+            .pb_5()
+            .gap_3p5()
+            .child(page_header("日志", subtitle, [], cx))
             .child(
                 card(cx)
                     .flex_1()
                     .min_h_0()
+                    .w_full()
+                    .px_5()
+                    .py_3p5()
+                    .gap_2p5()
                     .child(toolbar)
                     .child(hairline(cx))
                     .child(log_body),

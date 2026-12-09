@@ -1,14 +1,15 @@
 use crate::state::AppState;
+use crate::theme::nyan_palette;
+use crate::ui::{PillTone, m3_pill, m3_progress_bar, m3_text_btn};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
-use gpui_kit::component::link::Link;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
     App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window,
@@ -19,7 +20,12 @@ use nyanq_core::types::{LogLevel, UpdateDownloadState, UpdateInfo};
 use nyanq_core::update_checker::{UpdateChecker, format_release_notes_markdown};
 use std::path::Path;
 
-pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut Window, cx: &mut App) {
+pub fn open_update_dialog(
+    app: Entity<AppState>,
+    info: UpdateInfo,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let notes_md = format_release_notes_markdown(&info.notes_markdown);
     let version = info.version.clone();
     let release_url = info.release_url.clone();
@@ -30,14 +36,26 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
         .map(|a| {
             format!(
                 "{} · {}",
-                if a.is_installer { "安装程序" } else { "便携压缩包" },
+                if a.is_installer {
+                    "安装程序"
+                } else {
+                    "便携压缩包"
+                },
                 format_bytes(a.size)
             )
         })
         .unwrap_or_else(|| "仅发布页手动下载".to_string());
 
     window.open_dialog(cx, move |dialog, _, cx| {
+        let p = nyan_palette(cx);
         let dl_state = app.read(cx).update_download_state.clone();
+        let is_busy_or_ready = matches!(
+            dl_state,
+            UpdateDownloadState::FetchingChecksums
+                | UpdateDownloadState::Downloading { .. }
+                | UpdateDownloadState::Verifying
+                | UpdateDownloadState::Ready { .. }
+        );
         let app_skip = app.clone();
         let app_dl = app.clone();
         let ver_skip = version.clone();
@@ -48,7 +66,7 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
             UpdateDownloadState::Idle | UpdateDownloadState::Failed { .. } => {
                 Button::new("update-start-download")
                     .primary()
-                    .small()
+                    .px_4()
                     .icon(IconName::Download)
                     .label("下载并校验更新")
                     .disabled(info.asset.is_none())
@@ -61,7 +79,7 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
             | UpdateDownloadState::Downloading { .. }
             | UpdateDownloadState::Verifying => Button::new("update-downloading")
                 .primary()
-                .small()
+                .px_4()
                 .loading(true)
                 .disabled(true)
                 .label("正在下载…")
@@ -76,19 +94,23 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
                 let app_launch = app.clone();
                 Button::new("update-launch-ready")
                     .primary()
-                    .small()
+                    .px_4()
                     .icon(if inst {
                         IconName::Download
                     } else {
                         IconName::FolderOpen
                     })
-                    .label(if inst { "立即安装并退出" } else { "打开所在文件夹" })
+                    .label(if inst {
+                        "立即安装并退出"
+                    } else {
+                        "打开所在文件夹"
+                    })
                     .on_click(move |_, _, cx| {
-                        let p = Path::new(&fp);
+                        let path = Path::new(&fp);
                         let res = if inst {
-                            UpdateChecker::launch_installer(p)
+                            UpdateChecker::launch_installer(path)
                         } else {
-                            UpdateChecker::reveal_in_explorer(p)
+                            UpdateChecker::reveal_in_explorer(path)
                         };
                         match res {
                             Ok(()) => {
@@ -116,10 +138,10 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
                     .child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_color(p.on_surface_variant)
                             .child("正在获取 SHA256SUMS.txt 校验清单…"),
                     )
-                    .child(Progress::new("update-dl-prog").loading(true).xsmall())
+                    .child(Progress::new("update-dl-prog").loading(true).small())
                     .into_any_element(),
             ),
             UpdateDownloadState::Downloading { received, total } => {
@@ -132,23 +154,32 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
                     v_flex()
                         .gap_1p5()
                         .child(
-                            div()
+                            h_flex()
+                                .w_full()
+                                .justify_between()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!(
-                                    "正在下载更新：{} / {}",
-                                    format_bytes(*received),
-                                    format_bytes(*total)
-                                )),
+                                .child(
+                                    div().text_color(p.on_surface_variant).child(format!(
+                                        "正在下载更新：{} / {}",
+                                        format_bytes(*received),
+                                        format_bytes(*total)
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(p.primary)
+                                        .child(format!("{pct:.0}%")),
+                                ),
                         )
-                        .child(Progress::new("update-dl-prog").value(pct).xsmall())
+                        .child(m3_progress_bar(pct, 6.0, cx))
                         .into_any_element(),
                 )
             }
             UpdateDownloadState::Verifying => Some(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().info)
+                    .text_color(p.primary)
                     .child("正在验证 SHA-256 完整性…")
                     .into_any_element(),
             ),
@@ -156,12 +187,12 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(Tag::success().small().child("SHA-256 校验通过"))
+                    .child(m3_pill("SHA-256 校验通过", PillTone::Success, true, cx))
                     .child(
                         div()
                             .text_xs()
                             .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
+                            .text_color(p.success)
                             .child(sha256.chars().take(16).collect::<String>()),
                     )
                     .into_any_element(),
@@ -169,15 +200,15 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
             UpdateDownloadState::Failed { message } => Some(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger)
+                    .text_color(p.error)
                     .child(format!("下载或校验失败：{message}"))
                     .into_any_element(),
             ),
         };
 
         dialog
-            .title(format!("发现新版本 v{}", version))
-            .width(px(580.))
+            .title("发现新版本")
+            .width(px(620.))
             .child(
                 v_flex()
                     .gap_3()
@@ -191,17 +222,28 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(Tag::secondary().small().child(format!(
-                                        "当前 v{}",
-                                        nyanq_core::VERSION
-                                    )))
-                                    .child("→")
-                                    .child(Tag::primary().small().child(format!("新版本 v{version}"))),
+                                    .child(m3_pill(
+                                        format!("当前 v{}", nyanq_core::VERSION),
+                                        PillTone::Neutral,
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(
+                                        Icon::new(IconName::ArrowRight)
+                                            .small()
+                                            .text_color(p.on_surface_variant),
+                                    )
+                                    .child(m3_pill(
+                                        format!("新版本 v{version}"),
+                                        PillTone::Primary,
+                                        true,
+                                        cx,
+                                    )),
                             )
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(p.on_surface_variant)
                                     .child(format!(
                                         "{asset_desc}{}",
                                         if published.is_empty() {
@@ -213,49 +255,68 @@ pub fn open_update_dialog(app: Entity<AppState>, info: UpdateInfo, window: &mut 
                             ),
                     )
                     .child(
+                        div()
+                            .text_size(rems(0.8125))
+                            .font_semibold()
+                            .text_color(p.on_surface)
+                            .child("更新说明"),
+                    )
+                    .child(
                         v_flex()
                             .id("update-notes-scroll")
                             .h(rems(16.0))
                             .overflow_y_scrollbar()
-                            .p_3()
-                            .rounded(cx.theme().radius)
-                            .bg(cx.theme().background)
+                            .p_3p5()
+                            .rounded(px(14.))
+                            .bg(p.surface_container)
                             .border_1()
-                            .border_color(cx.theme().border)
+                            .border_color(p.outline_variant)
                             .child(TextView::markdown("update-release-notes", notes)),
                     )
-                    .when_some(progress_block, |el, pb| el.child(pb))
-                    .when(!rel_url.is_empty(), |el| {
-                        el.child(
-                            Link::new("update-release-link")
-                                .href(rel_url)
-                                .text_xs()
-                                .child("在 GitHub Release 页面查看详情"),
-                        )
-                    }),
+                    .when_some(progress_block, |el, pb| el.child(pb)),
             )
             .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new("update-skip-ver")
-                            .ghost()
-                            .small()
-                            .label("跳过此版本")
-                            .on_click(move |_, window, cx| {
-                                app_skip.update(cx, |s, cx| {
-                                    s.skip_update_version(ver_skip.clone(), cx)
-                                });
-                                window.close_dialog(cx);
+                DialogFooter::new().justify_between().child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div().when(!rel_url.is_empty(), |el| {
+                                let url_c = rel_url.clone();
+                                el.child(
+                                    m3_text_btn("update-release-link", cx)
+                                        .icon(IconName::ExternalLink)
+                                        .label("GitHub 发布页")
+                                        .on_click(move |_, _, cx| cx.open_url(&url_c)),
+                                )
                             }),
-                    )
-                    .child(
-                        Button::new("update-later")
-                            .secondary()
-                            .small()
-                            .label("稍后再说")
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(primary_btn),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .when(!is_busy_or_ready, |el| {
+                                    el.child(
+                                        m3_text_btn("update-skip-ver", cx)
+                                            .label("跳过此版本")
+                                            .on_click(move |_, window, cx| {
+                                                app_skip.update(cx, |s, cx| {
+                                                    s.skip_update_version(ver_skip.clone(), cx)
+                                                });
+                                                window.close_dialog(cx);
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    m3_text_btn("update-later", cx)
+                                        .label("稍后再说")
+                                        .on_click(|_, window, cx| window.close_dialog(cx)),
+                                )
+                                .child(primary_btn),
+                        ),
+                ),
             )
     });
 }

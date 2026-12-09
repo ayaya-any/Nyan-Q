@@ -1,64 +1,123 @@
-use crate::theme::delay_semantic_color;
+use crate::theme::{delay_semantic_color, nyan_palette};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Div, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div,
+    AnyElement, App, Div, ElementId, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rems,
 };
-use nyanq_core::formatters::{delay_text, delay_tier};
+use nyanq_core::formatters::{DelayTier, delay_text, delay_tier};
+use std::rc::Rc;
 
-/// Standard top header for every workspace page: title + subtitle on the left,
-/// optional action buttons / status badges on the right.
+/// Semantic tone palette for Material 3 pills (`M3Pill`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillTone {
+    Primary,
+    Info,
+    Success,
+    Warning,
+    Danger,
+    Neutral,
+    SecondaryTint,
+}
+
+/// Standard top header for every workspace page, matching Qt `PageHeader`:
+/// 26px Bold title, optional 14px subtitle (hidden when empty), right-aligned action row.
 pub fn page_header(
     title: impl Into<SharedString>,
     subtitle: impl Into<SharedString>,
     actions: impl IntoIterator<Item = AnyElement>,
     cx: &App,
 ) -> Div {
+    let p = nyan_palette(cx);
     let subtitle_str: SharedString = subtitle.into();
+    let has_sub = !subtitle_str.trim().is_empty();
     h_flex()
         .w_full()
         .items_center()
         .justify_between()
         .gap_4()
-        .mb_4()
         .child(
             v_flex()
+                .flex_1()
                 .min_w_0()
                 .gap_1()
                 .child(
                     div()
-                        .text_2xl()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
+                        .text_size(rems(1.625))
+                        .line_height(relative(1.22))
+                        .font_bold()
+                        .text_color(p.on_surface)
                         .child(title.into()),
                 )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .truncate()
-                        .child(subtitle_str),
-                ),
+                .when(has_sub, |el| {
+                    el.child(
+                        div()
+                            .text_sm()
+                            .text_color(p.on_surface_variant)
+                            .child(subtitle_str),
+                    )
+                }),
         )
-        .child(h_flex().flex_shrink_0().items_center().gap_2().children(actions))
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .children(actions),
+        )
 }
 
-/// Elevated semantic surface card matching Nyan-Q's grouped desktop aesthetic.
+/// Elevated Material 3 surface card (`M3Card`, 20px radius, `surfaceContainer` bg, 1px outlineVariant).
 pub fn card(cx: &App) -> Div {
+    let p = nyan_palette(cx);
     v_flex()
-        .bg(cx.theme().group_box)
+        .bg(p.surface_container)
         .border_1()
-        .border_color(cx.theme().border)
+        .border_color(p.outline_variant)
         .rounded(cx.theme().radius_lg)
-        .p_5()
+        .px_5()
+        .py_4()
         .gap_3()
         .min_w_0()
 }
 
+/// Compact Material 3 card used by dense dashboard tiles.
+pub fn card_compact(cx: &App) -> Div {
+    let p = nyan_palette(cx);
+    v_flex()
+        .bg(p.surface_container)
+        .border_1()
+        .border_color(p.outline_variant)
+        .rounded(cx.theme().radius_lg)
+        .px_4()
+        .py_3()
+        .gap_2()
+        .min_w_0()
+}
+
+/// Brand-tinted rounded square icon badge matching Qt `M3IconLabel::setBadge(true)`.
+pub fn m3_icon_badge(icon: IconName, box_rem: f32, icon_rem: f32, radius_px: f32, cx: &App) -> Div {
+    let p = nyan_palette(cx);
+    div()
+        .w(rems(box_rem))
+        .h(rems(box_rem))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(radius_px))
+        .bg(p.primary.opacity(0.11))
+        .text_color(p.primary)
+        .child(Icon::new(icon).size(rems(icon_rem)).text_color(p.primary))
+}
+
 /// Compact card title row with optional right-aligned extra element.
 pub fn card_header(title: impl Into<SharedString>, extra: Option<AnyElement>, cx: &App) -> Div {
+    let p = nyan_palette(cx);
     let mut row = h_flex()
         .w_full()
         .items_center()
@@ -66,9 +125,9 @@ pub fn card_header(title: impl Into<SharedString>, extra: Option<AnyElement>, cx
         .gap_2()
         .child(
             div()
-                .text_base()
+                .text_size(rems(0.9375))
                 .font_semibold()
-                .text_color(cx.theme().foreground)
+                .text_color(p.on_surface)
                 .child(title.into()),
         );
     if let Some(el) = extra {
@@ -77,9 +136,47 @@ pub fn card_header(title: impl Into<SharedString>, extra: Option<AnyElement>, cx
     row
 }
 
-/// Subtle horizontal hairline divider inside a card or section.
+/// Card title row with a leading 24x24 brand icon badge matching Qt Dashboard cards.
+pub fn card_header_icon(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    extra: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    let p = nyan_palette(cx);
+    let mut row = h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(m3_icon_badge(icon, 1.5, 0.9, 8.0, cx))
+                .child(
+                    div()
+                        .text_size(rems(0.9375))
+                        .font_semibold()
+                        .text_color(p.on_surface)
+                        .truncate()
+                        .child(title.into()),
+                ),
+        );
+    if let Some(el) = extra {
+        row = row.child(el);
+    }
+    row
+}
+
+/// Subtle horizontal hairline divider inside a card or section (`1px outlineVariant`).
 pub fn hairline(cx: &App) -> Div {
-    div().w_full().h_px().bg(cx.theme().border)
+    div()
+        .w_full()
+        .h_px()
+        .flex_shrink_0()
+        .bg(nyan_palette(cx).outline_variant)
 }
 
 /// Small circular semantic status indicator dot.
@@ -87,47 +184,420 @@ pub fn status_dot(color: Hsla) -> Div {
     div().size_2().flex_shrink_0().rounded_full().bg(color)
 }
 
-/// Latency pill using semantic theme colors for Fast / Medium / Slow / Timeout / Untested.
-pub fn delay_pill(node_name: &str, delay_ms: i32, cx: &App) -> Tag {
-    let tier = delay_tier(delay_ms);
-    let fg = delay_semantic_color(tier, cx.theme());
-    let bg = fg.opacity(if cx.theme().is_dark() { 0.16 } else { 0.12 });
-    let border = fg.opacity(0.32);
-    Tag::custom(bg, fg, border)
-        .small()
-        .child(delay_text(node_name, delay_ms))
+/// Low-saturation Material 3 pill matching Qt `M3Pill`:
+/// 24px height, full-pill corners, borderless, 11px DemiBold, optional 6px status dot.
+pub fn m3_pill(
+    label: impl Into<SharedString>,
+    tone: PillTone,
+    with_dot: bool,
+    cx: &App,
+) -> Div {
+    let p = nyan_palette(cx);
+    let (bg, fg, dot) = match tone {
+        PillTone::Primary | PillTone::Info => (p.primary_container, p.on_primary_container, p.primary),
+        PillTone::Success => (p.success.opacity(0.13), p.success, p.success),
+        PillTone::Warning => (p.warning.opacity(0.15), p.warning, p.warning),
+        PillTone::Danger => (p.error.opacity(0.13), p.error, p.error),
+        PillTone::Neutral => (
+            p.surface_container_high,
+            p.on_surface_variant,
+            p.on_surface_variant,
+        ),
+        PillTone::SecondaryTint => (p.secondary.opacity(0.13), p.secondary, p.secondary),
+    };
+    h_flex()
+        .h_6()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .px_2p5()
+        .rounded_full()
+        .bg(bg)
+        .text_size(rems(0.6875))
+        .font_semibold()
+        .text_color(fg)
+        .when(with_dot, |el| {
+            el.child(div().w(px(6.)).h(px(6.)).flex_shrink_0().rounded_full().bg(dot))
+        })
+        .child(label.into())
 }
 
-/// Shared presentational empty state built on GPUI Kit's `Empty` component.
+/// Compact neutral pill with semantic latency dot matching Qt `ProxyNodeCard`'s delay badge.
+pub fn m3_node_delay_pill(
+    node_name: &str,
+    node_type: &str,
+    delay_ms: i32,
+    selected: bool,
+    cx: &App,
+) -> Div {
+    let p = nyan_palette(cx);
+    let is_direct = node_name.eq_ignore_ascii_case("DIRECT")
+        || node_type.eq_ignore_ascii_case("Direct");
+    let is_reject = node_name.eq_ignore_ascii_case("REJECT")
+        || node_name.eq_ignore_ascii_case("REJECT-DROP")
+        || node_type.eq_ignore_ascii_case("Reject")
+        || node_type.eq_ignore_ascii_case("RejectDrop")
+        || node_type.eq_ignore_ascii_case("Pass");
+
+    let (text, dot_color, text_color) = if is_direct {
+        (
+            "直连".to_string(),
+            p.delay_fast,
+            if selected {
+                p.on_secondary_container
+            } else {
+                p.on_surface_variant
+            },
+        )
+    } else if is_reject {
+        (
+            "拒绝".to_string(),
+            p.error,
+            if selected {
+                p.on_secondary_container
+            } else {
+                p.on_surface_variant
+            },
+        )
+    } else {
+        let tier = delay_tier(delay_ms);
+        let semantic = delay_semantic_color(tier, cx.theme());
+        let txt_col = match tier {
+            DelayTier::Timeout => p.error,
+            _ if selected => p.on_secondary_container,
+            _ => p.on_surface_variant,
+        };
+        (delay_text(node_name, delay_ms), semantic, txt_col)
+    };
+
+    let bg = if selected {
+        p.on_secondary_container.opacity(0.09)
+    } else {
+        p.on_surface.opacity(0.065)
+    };
+
+    h_flex()
+        .h_5()
+        .flex_shrink_0()
+        .items_center()
+        .gap_1p5()
+        .px_2()
+        .rounded_full()
+        .bg(bg)
+        .text_size(rems(0.6875))
+        .font_semibold()
+        .text_color(text_color)
+        .child(
+            div()
+                .w(px(6.))
+                .h(px(6.))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(dot_color),
+        )
+        .child(text)
+}
+
+/// Qt-style `M3SegmentedControl`: `surfaceContainerHigh` track + `1px outlineVariant` border
+/// + `primaryContainer` active capsule without drop shadow.
+pub fn m3_segmented(
+    id: impl Into<SharedString>,
+    items: &[&str],
+    selected_ix: usize,
+    compact: bool,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> Div {
+    let p = nyan_palette(cx);
+    let base_id: SharedString = id.into();
+    let cb = Rc::new(on_select);
+    let height = if compact { rems(2.0) } else { rems(2.375) };
+
+    h_flex()
+        .h(height)
+        .p(px(3.))
+        .gap(px(2.))
+        .rounded(cx.theme().radius)
+        .bg(p.surface_container_high)
+        .border_1()
+        .border_color(p.outline_variant)
+        .items_center()
+        .children(items.iter().enumerate().map(|(ix, label)| {
+            let active = ix == selected_ix;
+            let cb_c = cb.clone();
+            let seg_id = SharedString::from(format!("{base_id}-{ix}"));
+            let label_owned = (*label).to_string();
+            div()
+                .id(seg_id)
+                .test_support()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_2p5()
+                .rounded(px(9.))
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_xs()
+                .when(active, |el| {
+                    el.bg(p.primary_container)
+                        .text_color(p.on_primary_container)
+                        .font_semibold()
+                })
+                .when(!active, |el| {
+                    el.text_color(p.on_surface_variant)
+                        .hover(|s| s.text_color(p.on_surface))
+                })
+                .on_click(move |_, window, cx| cb_c(ix, window, cx))
+                .child(label_owned)
+        }))
+}
+
+/// Qt-style `M3FilterChip`: 32px full-capsule pill, outline when unselected,
+/// `secondaryContainer` fill when selected.
+pub fn m3_filter_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let p = nyan_palette(cx);
+    div()
+        .id(id)
+        .test_support()
+        .h_8()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .px_3p5()
+        .rounded_full()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_xs()
+        .when(selected, |el| {
+            el.bg(p.secondary_container)
+                .text_color(p.on_secondary_container)
+                .font_semibold()
+        })
+        .when(!selected, |el| {
+            el.border_1()
+                .border_color(p.outline_variant)
+                .text_color(p.on_surface_variant)
+                .hover(|s| s.bg(p.on_surface.opacity(0.06)).text_color(p.on_surface))
+        })
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(label.into())
+}
+
+/// Horizontal `primary -> secondary` gradient progress bar over a `surfaceContainerHighest` track,
+/// matching Qt `M3ProgressBar`.
+pub fn m3_progress_bar(value_pct: f32, height_px: f32, cx: &App) -> Div {
+    let p = nyan_palette(cx);
+    let pct = value_pct.clamp(0.0, 100.0) / 100.0;
+    div()
+        .w_full()
+        .h(px(height_px))
+        .rounded_full()
+        .bg(p.surface_container_highest)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(pct))
+                .rounded_full()
+                .bg(linear_gradient(
+                    90.,
+                    linear_color_stop(p.primary, 0.),
+                    linear_color_stop(p.secondary, 1.),
+                )),
+        )
+}
+
+/// Qt-style circular standard icon button (`M3IconButton::Standard`).
+pub fn m3_icon_btn(id: impl Into<ElementId>, icon: IconName, tooltip: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .rounded(px(9999.))
+        .icon(icon)
+        .tooltip(tooltip)
+}
+
+/// Qt-style circular tonal icon button (`M3IconButton::Tonal`).
+pub fn m3_tonal_icon_btn(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    tooltip: &'static str,
+) -> Button {
+    Button::new(id)
+        .secondary()
+        .rounded(px(9999.))
+        .icon(icon)
+        .tooltip(tooltip)
+}
+
+/// Qt-style circular icon button with soft red danger hover (`M3IconButton::setDangerOnHover(true)`).
+pub fn m3_danger_icon_btn(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    tooltip: &'static str,
+    cx: &App,
+) -> Button {
+    let p = nyan_palette(cx);
+    let variant = ButtonCustomVariant::new(cx)
+        .color(cx.theme().transparent)
+        .foreground(p.on_surface_variant)
+        .hover(p.error.opacity(0.14))
+        .hover_foreground(p.error)
+        .active(p.error.opacity(0.22));
+    Button::new(id)
+        .custom(variant)
+        .rounded(px(9999.))
+        .icon(icon)
+        .tooltip(tooltip)
+}
+
+/// Qt-style `M3Button::Text` with `primary` ink and gentle hover wash.
+pub fn m3_text_btn(id: impl Into<ElementId>, cx: &App) -> Button {
+    let p = nyan_palette(cx);
+    let variant = ButtonCustomVariant::new(cx)
+        .color(cx.theme().transparent)
+        .foreground(p.primary)
+        .hover(p.primary.opacity(0.10))
+        .hover_foreground(p.primary)
+        .active(p.primary.opacity(0.18));
+    Button::new(id).custom(variant)
+}
+
+/// Qt-style low-emphasis red danger text button (e.g. "全部断开" in Connections header).
+pub fn m3_text_danger_btn(id: impl Into<ElementId>, cx: &App) -> Button {
+    let p = nyan_palette(cx);
+    let variant = ButtonCustomVariant::new(cx)
+        .color(cx.theme().transparent)
+        .foreground(p.error)
+        .hover(p.error.opacity(0.12))
+        .hover_foreground(p.error)
+        .active(p.error.opacity(0.20));
+    Button::new(id).custom(variant)
+}
+
+/// Qt-style `M3Button::Outlined`: transparent fill with 1px `outline` border.
+pub fn m3_outlined_btn(id: impl Into<ElementId>) -> Button {
+    Button::new(id).outline()
+}
+
+/// Qt-style `SearchField`: 38px-class height, 12px radius, leading search icon, cleanable.
+pub fn m3_search_input(state: &gpui_kit::Entity<InputState>, cx: &App) -> Input {
+    let p = nyan_palette(cx);
+    Input::new(state)
+        .cleanable(true)
+        .h(rems(2.375))
+        .bg(p.surface_container)
+        .prefix(
+            Icon::new(IconName::Search)
+                .size(rems(1.05))
+                .text_color(p.on_surface_variant),
+        )
+}
+
+/// Centered empty state matching Qt `M3EmptyState`:
+/// borderless, 74x74 primary-tinted icon badge, 16px SemiBold title, 14px description.
 pub fn empty_state(
     icon: IconName,
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     action: Option<AnyElement>,
-) -> Empty {
-    let mut empty = Empty::new().header(
-        EmptyHeader::new()
-            .media(
-                EmptyMedia::new()
-                    .with_variant(EmptyMediaVariant::Icon)
-                    .child(Icon::new(icon)),
-            )
-            .title(EmptyTitle::new().child(title.into()))
-            .description(EmptyDescription::new().child(description.into())),
-    );
+    cx: &App,
+) -> Div {
+    let p = nyan_palette(cx);
+    let mut box_el = v_flex()
+        .w_full()
+        .items_center()
+        .justify_center()
+        .px_6()
+        .py_10()
+        .gap_2p5()
+        .child(m3_icon_badge(icon, 4.625, 2.0, 14.0, cx))
+        .child(
+            div()
+                .text_base()
+                .font_semibold()
+                .text_color(p.on_surface)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .max_w(rems(27.0))
+                .text_sm()
+                .text_center()
+                .text_color(p.on_surface_variant)
+                .child(description.into()),
+        );
     if let Some(el) = action {
-        empty = empty.child(el);
+        box_el = box_el.child(div().pt_2().child(el));
     }
-    empty
+    box_el
 }
 
-/// Two-column labeled setting row inside a settings card.
+/// Two-column labeled setting row with leading 38x38 brand icon badge (`M3SettingRow`).
+pub fn setting_row_with_icon(
+    icon: IconName,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    control: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let p = nyan_palette(cx);
+    let desc: SharedString = description.into();
+    h_flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_3p5()
+        .px_1()
+        .py_2p5()
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_3()
+                .child(m3_icon_badge(icon, 2.375, 1.25, 10.0, cx))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(rems(0.8125))
+                                .font_semibold()
+                                .text_color(p.on_surface)
+                                .child(title.into()),
+                        )
+                        .when(!desc.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.on_surface_variant)
+                                    .child(desc),
+                            )
+                        }),
+                ),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+
+/// Two-column labeled setting row without icon (compact variant).
 pub fn setting_row(
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     control: impl IntoElement,
     cx: &App,
 ) -> Div {
+    let p = nyan_palette(cx);
     let desc: SharedString = description.into();
     h_flex()
         .w_full()
@@ -142,42 +612,58 @@ pub fn setting_row(
                 .gap_0p5()
                 .child(
                     div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(cx.theme().foreground)
+                        .text_size(rems(0.8125))
+                        .font_semibold()
+                        .text_color(p.on_surface)
                         .child(title.into()),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(desc),
-                ),
+                .when(!desc.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.on_surface_variant)
+                            .child(desc),
+                    )
+                }),
         )
         .child(div().flex_shrink_0().child(control))
 }
 
-/// Settings group card with section title, optional subtitle, and vertical body.
+/// Settings group card with section title, optional subtitle, and hairline-separated rows.
 pub fn settings_section(
     title: impl Into<SharedString>,
     subtitle: Option<&str>,
     children: impl IntoIterator<Item = AnyElement>,
     cx: &App,
 ) -> Div {
+    let p = nyan_palette(cx);
     let mut header = v_flex().gap_0p5().child(
         div()
             .text_base()
             .font_semibold()
-            .text_color(cx.theme().foreground)
+            .text_color(p.on_surface)
             .child(title.into()),
     );
     if let Some(sub) = subtitle {
         header = header.child(
             div()
                 .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(p.on_surface_variant)
                 .child(sub.to_string()),
         );
     }
-    card(cx).gap_2().child(header).child(hairline(cx)).children(children)
+
+    let mut body_items = Vec::new();
+    for (idx, item) in children.into_iter().enumerate() {
+        if idx > 0 {
+            body_items.push(hairline(cx).into_any_element());
+        }
+        body_items.push(item);
+    }
+
+    card(cx)
+        .gap_1p5()
+        .child(header)
+        .child(div().py_1().child(hairline(cx)))
+        .children(body_items)
 }

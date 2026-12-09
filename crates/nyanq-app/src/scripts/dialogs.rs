@@ -1,5 +1,5 @@
 use crate::state::AppState;
-use crate::ui::hairline;
+use crate::ui::{PillTone, hairline, m3_filter_chip, m3_pill, m3_segmented, m3_text_btn, m3_text_danger_btn};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -8,8 +8,6 @@ use gpui_kit::component::diff::{Diff, DiffFile, DiffState};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
@@ -96,16 +94,14 @@ pub fn open_script_name_dialog(
             .footer(
                 DialogFooter::new()
                     .child(
-                        Button::new("script-new-cancel")
-                            .secondary()
-                            .small()
+                        m3_text_btn("script-new-cancel", cx)
                             .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("script-new-submit")
                             .primary()
-                            .small()
+                            .px_4()
                             .label("创建并编辑")
                             .on_click(move |_, window, cx| {
                                 let name = st_ok.read(cx).input.read(cx).value().trim().to_string();
@@ -234,16 +230,14 @@ pub fn open_script_url_dialog(app: Entity<AppState>, window: &mut Window, cx: &m
             .footer(
                 DialogFooter::new()
                     .child(
-                        Button::new("script-url-cancel")
-                            .secondary()
-                            .small()
+                        m3_text_btn("script-url-cancel", cx)
                             .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("script-url-submit")
                             .primary()
-                            .small()
+                            .px_4()
                             .label("信任并导入")
                             .disabled(!trusted)
                             .on_click(move |_, window, cx| {
@@ -382,16 +376,14 @@ pub fn open_script_bindings_dialog(
             .footer(
                 DialogFooter::new()
                     .child(
-                        Button::new("bindings-cancel")
-                            .secondary()
-                            .small()
+                        m3_text_btn("bindings-cancel", cx)
                             .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("bindings-save")
                             .primary()
-                            .small()
+                            .px_4()
                             .label("保存关联")
                             .on_click(move |_, window, cx| {
                                 let (g, list): (bool, Vec<String>) = {
@@ -573,16 +565,14 @@ pub fn open_script_history_dialog(
             .footer(
                 DialogFooter::new()
                     .child(
-                        Button::new("history-close")
-                            .secondary()
-                            .small()
+                        m3_text_btn("history-close", cx)
                             .label("关闭")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("history-rollback")
-                            .primary()
-                            .small()
+                            .secondary()
+                            .px_4()
                             .icon(IconName::RotateCcw)
                             .label("回滚到此版本")
                             .disabled(!can_rollback)
@@ -720,9 +710,7 @@ pub fn open_script_logs_dialog(
             .footer(
                 DialogFooter::new()
                     .child(
-                        Button::new("script-logs-refresh")
-                            .ghost()
-                            .small()
+                        m3_text_btn("script-logs-refresh", cx)
                             .icon(IconName::RefreshCw)
                             .label("刷新")
                             .on_click(move |_, _, cx| {
@@ -737,9 +725,7 @@ pub fn open_script_logs_dialog(
                             }),
                     )
                     .child(
-                        Button::new("script-logs-clear")
-                            .danger()
-                            .small()
+                        m3_text_danger_btn("script-logs-clear", cx)
                             .label("清空全部日志")
                             .on_click(move |_, _, cx| {
                                 app_clr.update(cx, |s, _| s.scripts.clear_logs());
@@ -750,9 +736,7 @@ pub fn open_script_logs_dialog(
                             }),
                     )
                     .child(
-                        Button::new("script-logs-close")
-                            .primary()
-                            .small()
+                        m3_text_btn("script-logs-close", cx)
                             .label("关闭")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
@@ -873,16 +857,14 @@ pub fn open_script_settings_dialog(app: Entity<AppState>, window: &mut Window, c
             .footer(
                 DialogFooter::new()
                     .child(
-                        Button::new("script-set-cancel")
-                            .secondary()
-                            .small()
+                        m3_text_btn("script-set-cancel", cx)
                             .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
                         Button::new("script-set-save")
                             .primary()
-                            .small()
+                            .px_4()
                             .label("保存设置")
                             .on_click(move |_, window, cx| {
                                 let s = st_ok.read(cx);
@@ -1083,35 +1065,42 @@ pub fn open_script_test_dialog(
             .items_center()
             .gap_1p5()
             .flex_wrap()
-            .children(profiles.iter().enumerate().map(|(i, p)| {
+            .children(profiles.iter().enumerate().map(|(i, pr)| {
                 let is_sel = i == prof_ix;
                 let st_p = state.clone();
                 let run_p = run_test.clone();
-                let mut b = Button::new(SharedString::from(format!("script-test-prof-{}", p.id)))
-                    .xsmall()
-                    .label(p.name.clone())
-                    .on_click(move |_, _, cx| {
+                m3_filter_chip(
+                    SharedString::from(format!("script-test-prof-{}", pr.id)),
+                    pr.name.clone(),
+                    is_sel,
+                    move |_, cx| {
                         st_p.update(cx, |s, cx| {
                             s.selected_profile_ix = i;
                             cx.notify();
                         });
                         run_p(cx);
-                    });
-                b = if is_sel { b.primary() } else { b.secondary() };
-                b
+                    },
+                    cx,
+                )
             }));
 
         let status_line = match (&result, running) {
-            (_, true) => Tag::info().small().child("正在沙盒中运行…").into_any_element(),
-            (Some(r), false) if r.ok => Tag::success()
-                .small()
-                .child(format!("执行成功 · {} 处差异 · {} ms", r.diff.total, r.elapsed_ms))
-                .into_any_element(),
-            (Some(r), false) => Tag::danger()
-                .small()
-                .child(format!("执行失败 · {} ms", r.elapsed_ms))
-                .into_any_element(),
-            (None, false) => Tag::secondary().small().child("等待运行").into_any_element(),
+            (_, true) => m3_pill("正在沙盒中运行…", PillTone::Info, true, cx).into_any_element(),
+            (Some(r), false) if r.ok => m3_pill(
+                format!("执行成功 · {} 处差异 · {} ms", r.diff.total, r.elapsed_ms),
+                PillTone::Success,
+                true,
+                cx,
+            )
+            .into_any_element(),
+            (Some(r), false) => m3_pill(
+                format!("执行失败 · {} ms", r.elapsed_ms),
+                PillTone::Danger,
+                true,
+                cx,
+            )
+            .into_any_element(),
+            (None, false) => m3_pill("等待运行", PillTone::Neutral, false, cx).into_any_element(),
         };
 
         let body = if running {
@@ -1152,9 +1141,9 @@ pub fn open_script_test_dialog(
                             .gap_1p5()
                             .children(res.diff.entries.iter().map(|d| {
                                 let kind_tag = match d.kind {
-                                    DiffKind::Added => Tag::success().small().child("新增"),
-                                    DiffKind::Removed => Tag::danger().small().child("删除"),
-                                    DiffKind::Changed => Tag::warning().small().child("修改"),
+                                    DiffKind::Added => m3_pill("新增", PillTone::Success, false, cx),
+                                    DiffKind::Removed => m3_pill("删除", PillTone::Danger, false, cx),
+                                    DiffKind::Changed => m3_pill("修改", PillTone::Warning, false, cx),
                                 };
                                 h_flex()
                                     .w_full()
@@ -1263,23 +1252,19 @@ pub fn open_script_test_dialog(
                             )
                             .child(status_line),
                     )
-                    .child(
-                        TabBar::new("script-test-tabs")
-                            .segmented()
-                            .small()
-                            .selected_index(active_tab)
-                            .on_click(move |ix, _, cx| {
-                                st_tab.update(cx, |s, cx| {
-                                    s.active_tab = *ix;
-                                    cx.notify();
-                                });
-                            })
-                            .child(Tab::new().label("修改差异"))
-                            .child(Tab::new().label("执行前"))
-                            .child(Tab::new().label("执行后"))
-                            .child(Tab::new().label("console 日志"))
-                            .child(Tab::new().label("错误与堆栈")),
-                    )
+                    .child(m3_segmented(
+                        "script-test-tabs",
+                        &["修改差异", "执行前", "执行后", "console 日志", "错误与堆栈"],
+                        active_tab,
+                        true,
+                        move |ix, _, cx| {
+                            st_tab.update(cx, |s, cx| {
+                                s.active_tab = ix;
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    ))
                     .child(div().w_full().h(rems(24.0)).flex().child(body)),
             )
             .footer(
@@ -1287,7 +1272,7 @@ pub fn open_script_test_dialog(
                     .child(
                         Button::new("script-test-rerun")
                             .secondary()
-                            .small()
+                            .px_3p5()
                             .icon(IconName::Play)
                             .label("重新测试")
                             .loading(running)
@@ -1296,7 +1281,7 @@ pub fn open_script_test_dialog(
                     .child(
                         Button::new("script-test-close")
                             .primary()
-                            .small()
+                            .px_4()
                             .label("关闭")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
@@ -1370,9 +1355,9 @@ pub fn open_script_update_diff_dialog(
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
                             .child("SHA-256 变更：")
-                            .child(Tag::secondary().small().child(before_short.clone()))
+                            .child(m3_pill(before_short.clone(), PillTone::Neutral, false, cx))
                             .child("→")
-                            .child(Tag::success().small().child(after_short.clone())),
+                            .child(m3_pill(after_short.clone(), PillTone::Success, false, cx)),
                     )
                     .child(
                         div()
@@ -1389,7 +1374,7 @@ pub fn open_script_update_diff_dialog(
                 DialogFooter::new().child(
                     Button::new("script-diff-close")
                         .primary()
-                        .small()
+                        .px_4()
                         .label("知道了")
                         .on_click(|_, window, cx| window.close_dialog(cx)),
                 ),

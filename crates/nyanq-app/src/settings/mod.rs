@@ -2,22 +2,21 @@ pub mod update_dialog;
 
 use crate::settings::update_dialog::open_update_dialog;
 use crate::state::AppState;
-use crate::ui::{hairline, page_header, setting_row, settings_section};
+use crate::theme::nyan_palette;
+use crate::ui::{
+    PillTone, m3_icon_btn, m3_pill, m3_segmented, m3_tonal_icon_btn, page_header,
+    setting_row_with_icon, settings_section,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::link::Link;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::{Disableable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, Render, Styled as _, Subscription, Window, div, img,
-    prelude::FluentBuilder as _, rems,
+    prelude::FluentBuilder as _, px, rems,
 };
 use nyanq_core::paths::AppPaths;
 use nyanq_core::types::{AppSettings, CoreState, LogLevel};
@@ -58,7 +57,6 @@ impl SettingsView {
             if !this.dirty {
                 this.draft = live;
             } else {
-                // Theme always stays in sync immediately
                 this.draft.theme = live.theme;
             }
             cx.notify();
@@ -95,7 +93,11 @@ impl SettingsView {
             Ok(p) if p >= 1 => p,
             _ => {
                 self.app.update(cx, |s, cx| {
-                    s.emit_notify(LogLevel::Error, "混合代理端口需为 1 ~ 65535 之间的整数", cx)
+                    s.emit_notify(
+                        LogLevel::Error,
+                        "混合代理端口需为 1 ~ 65535 之间的整数",
+                        cx,
+                    )
                 });
                 return;
             }
@@ -104,7 +106,11 @@ impl SettingsView {
             Ok(p) if p >= 1 => p,
             _ => {
                 self.app.update(cx, |s, cx| {
-                    s.emit_notify(LogLevel::Error, "控制器端口需为 1 ~ 65535 之间的整数", cx)
+                    s.emit_notify(
+                        LogLevel::Error,
+                        "控制器端口需为 1 ~ 65535 之间的整数",
+                        cx,
+                    )
                 });
                 return;
             }
@@ -120,8 +126,9 @@ impl SettingsView {
         let applied = self.app.read(cx).settings.clone();
         self.draft = applied.clone();
         self.dirty = false;
-        self.mixed_port_input
-            .update(cx, |i, cx| i.set_value(applied.mixed_port.to_string(), window, cx));
+        self.mixed_port_input.update(cx, |i, cx| {
+            i.set_value(applied.mixed_port.to_string(), window, cx)
+        });
         self.controller_port_input.update(cx, |i, cx| {
             i.set_value(applied.controller_port.to_string(), window, cx)
         });
@@ -159,6 +166,7 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = nyan_palette(cx);
         let state = self.app.read(cx);
         let theme_str = state.settings.theme.clone();
         let core_state = state.core_state;
@@ -169,12 +177,13 @@ impl Render for SettingsView {
 
         let mut header_actions = Vec::new();
         if self.dirty {
-            header_actions.push(Tag::warning().small().child("有未保存修改").into_any_element());
+            header_actions.push(m3_pill("未保存", PillTone::Warning, true, cx).into_any_element());
         }
         header_actions.push(
             Button::new("settings-apply")
                 .primary()
-                .small()
+                .h_10()
+                .px_4()
                 .icon(IconName::Check)
                 .label(if self.dirty { "保存并应用" } else { "已应用" })
                 .disabled(!self.dirty)
@@ -192,24 +201,25 @@ impl Render for SettingsView {
         let appearance_section = settings_section(
             "外观",
             Some("切换深色、浅色或跟随 Windows 系统外观，立即生效"),
-            [setting_row(
+            [setting_row_with_icon(
+                IconName::Palette,
                 "主题模式",
                 "应用界面与代码编辑器主题",
-                TabBar::new("settings-theme-tabs")
-                    .segmented()
-                    .small()
-                    .selected_index(theme_ix)
-                    .on_click(move |ix, _, cx| {
-                        let target = match *ix {
+                div().w(rems(20.5)).child(m3_segmented(
+                    "settings-theme-tabs",
+                    &["深色", "浅色", "跟随系统"],
+                    theme_ix,
+                    false,
+                    move |ix, _, cx| {
+                        let target = match ix {
                             1 => "light",
                             2 => "system",
                             _ => "dark",
                         };
                         app_theme.update(cx, |s, cx| s.set_theme(target, cx));
-                    })
-                    .child(Tab::new().label("深色"))
-                    .child(Tab::new().label("浅色"))
-                    .child(Tab::new().label("跟随系统")),
+                    },
+                    cx,
+                )),
                 cx,
             )
             .into_any_element()],
@@ -221,23 +231,28 @@ impl Render for SettingsView {
             "网络",
             Some("端口、局域网共享、IPv6、TUN 虚拟网卡与测速目标设置"),
             [
-                setting_row(
+                setting_row_with_icon(
+                    IconName::ArrowLeftRight,
                     "混合代理端口",
                     "HTTP / SOCKS5 混合监听端口（默认 7890）",
-                    div().w(rems(7.0)).child(Input::new(&self.mixed_port_input).small()),
+                    div()
+                        .w(rems(7.25))
+                        .child(Input::new(&self.mixed_port_input).h(rems(2.5))),
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::SlidersHorizontal,
                     "外部控制器端口",
                     "Mihomo RESTful API 本地回环端口（默认 9090）",
                     div()
-                        .w(rems(7.0))
-                        .child(Input::new(&self.controller_port_input).small()),
+                        .w(rems(7.25))
+                        .child(Input::new(&self.controller_port_input).h(rems(2.5))),
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::Wifi,
                     "允许局域网连接",
                     "开放局域网内其他设备通过本机内网 IP 使用代理",
                     Switch::new("settings-allow-lan")
@@ -250,7 +265,8 @@ impl Render for SettingsView {
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::Globe,
                     "启用 IPv6",
                     "允许内核处理与转发 IPv6 流量",
                     Switch::new("settings-ipv6")
@@ -263,7 +279,8 @@ impl Render for SettingsView {
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::Shield,
                     "TUN 模式",
                     "启用虚拟网卡全局代理（首次启用将安装 NyanQHelperService）",
                     Switch::new("settings-tun")
@@ -276,10 +293,13 @@ impl Render for SettingsView {
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::Gauge,
                     "延迟测试地址",
                     "节点测速时请求的轻量 HTTP 204 端点",
-                    div().w_72().child(Input::new(&self.delay_url_input).small()),
+                    div()
+                        .w(rems(19.5))
+                        .child(Input::new(&self.delay_url_input).h(rems(2.5))),
                     cx,
                 )
                 .into_any_element(),
@@ -292,7 +312,8 @@ impl Render for SettingsView {
             "启动与行为",
             Some("控制开机启动与主窗口关闭行为"),
             [
-                setting_row(
+                setting_row_with_icon(
+                    IconName::Power,
                     "开机自动启动",
                     "登录 Windows 时自动在后台运行 Nyan-Q",
                     Switch::new("settings-autolaunch")
@@ -305,7 +326,8 @@ impl Render for SettingsView {
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::Minimize,
                     "启动时最小化到托盘",
                     "自动启动或正常启动后隐藏主窗口，仅驻留托盘",
                     Switch::new("settings-start-min")
@@ -318,7 +340,8 @@ impl Render for SettingsView {
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::PanelLeftClose,
                     "关闭窗口时最小化到托盘",
                     "点击关闭按钮时保持代理在后台运行而非退出应用",
                     Switch::new("settings-close-tray")
@@ -342,36 +365,40 @@ impl Render for SettingsView {
             "debug" => 3,
             _ => 2,
         };
+        let view_for_app_log = cx.entity();
         let log_section = settings_section(
             "日志",
             Some("应用本地诊断日志记录级别与文件落盘选项"),
             [
-                setting_row(
+                setting_row_with_icon(
+                    IconName::Terminal,
                     "应用日志级别",
                     "控制写入 nyan-q.log 的最低日志级别",
-                    TabBar::new("settings-app-log-level")
-                        .segmented()
-                        .small()
-                        .selected_index(app_log_ix)
-                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                            this.draft.app_log_level = match *ix {
-                                0 => "error",
-                                1 => "warning",
-                                3 => "debug",
-                                _ => "info",
-                            }
-                            .to_string();
-                            this.dirty = true;
-                            cx.notify();
-                        }))
-                        .child(Tab::new().label("错误"))
-                        .child(Tab::new().label("警告"))
-                        .child(Tab::new().label("信息"))
-                        .child(Tab::new().label("调试")),
+                    div().w(rems(22.0)).child(m3_segmented(
+                        "settings-app-log-level",
+                        &["错误", "警告", "信息", "调试"],
+                        app_log_ix,
+                        false,
+                        move |ix, _, cx| {
+                            view_for_app_log.update(cx, |this, cx| {
+                                this.draft.app_log_level = match ix {
+                                    0 => "error",
+                                    1 => "warning",
+                                    3 => "debug",
+                                    _ => "info",
+                                }
+                                .to_string();
+                                this.dirty = true;
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    )),
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::FileText,
                     "写入日志文件",
                     "将应用日志自动轮转保存至数据目录 nyan-q.log（最大 2 MiB）",
                     Switch::new("settings-log-file")
@@ -399,99 +426,117 @@ impl Render for SettingsView {
         let resolved_core = AppPaths::resolve_core_path(&self.core_path_input.read(cx).value());
         let data_dir_str = AppPaths::data_dir().to_string_lossy().into_owned();
         let app_restart = self.app.clone();
+        let view_for_core_log = cx.entity();
 
-        let core_tag = match core_state {
-            CoreState::Running => Tag::success().small().child(if core_ver.is_empty() {
-                "运行中".to_string()
-            } else {
-                format!("运行中 · {core_ver}")
-            }),
-            CoreState::Starting => Tag::info().small().child("启动中…"),
-            CoreState::Failed => Tag::danger().small().child("运行异常"),
-            _ => Tag::secondary().small().child(core_state.label_zh()),
+        let (core_pill_text, core_pill_tone) = match core_state {
+            CoreState::Running => (
+                if core_ver.is_empty() {
+                    "运行中".to_string()
+                } else {
+                    format!("运行中 · {core_ver}")
+                },
+                PillTone::Success,
+            ),
+            CoreState::Starting => ("正在启动".to_string(), PillTone::Warning),
+            CoreState::Stopping => ("正在停止".to_string(), PillTone::Warning),
+            CoreState::Failed => ("运行异常".to_string(), PillTone::Danger),
+            CoreState::Stopped => ("已停止".to_string(), PillTone::Neutral),
         };
 
         let core_section = settings_section(
             "内核",
             Some("Mihomo 内核进程控制、路径定位与数据目录管理"),
             [
-                setting_row(
-                    "当前内核状态",
+                setting_row_with_icon(
+                    IconName::Cpu,
+                    "当前内核",
+                    "由 Nyan-Q 托管的 Mihomo 代理核心运行状态",
+                    m3_pill(core_pill_text.clone(), core_pill_tone, true, cx),
+                    cx,
+                )
+                .into_any_element(),
+                setting_row_with_icon(
+                    IconName::RotateCcw,
+                    "重启内核",
+                    "立即重新加载当前激活配置并重启 Mihomo 进程",
+                    Button::new("settings-restart-core")
+                        .secondary()
+                        .h_8()
+                        .px_3p5()
+                        .icon(IconName::RotateCcw)
+                        .label("重启")
+                        .on_click(move |_, _, cx| {
+                            app_restart.update(cx, |s, cx| s.restart_core(cx));
+                        }),
+                    cx,
+                )
+                .into_any_element(),
+                setting_row_with_icon(
+                    IconName::FolderOpen,
+                    "Mihomo 可执行文件",
                     resolved_core
                         .as_ref()
-                        .map(|p| format!("已检测：{}", p.to_string_lossy()))
-                        .unwrap_or_else(|| "未检测到 mihomo.exe，请手动指定".to_string()),
+                        .map(|path| format!("已检测到 · {}", path.to_string_lossy()))
+                        .unwrap_or_else(|| "留空时优先查找应用目录 mihomo.exe".to_string()),
                     h_flex()
                         .items_center()
                         .gap_2()
-                        .child(core_tag)
                         .child(
-                            Button::new("settings-restart-core")
-                                .secondary()
-                                .small()
-                                .icon(IconName::RotateCcw)
-                                .label("重启内核")
-                                .on_click(move |_, _, cx| {
-                                    app_restart.update(cx, |s, cx| s.restart_core(cx));
-                                }),
+                            div()
+                                .w(rems(17.5))
+                                .child(Input::new(&self.core_path_input).h(rems(2.5))),
+                        )
+                        .child(
+                            m3_icon_btn(
+                                "settings-browse-core",
+                                IconName::FolderOpen,
+                                "选择 mihomo.exe",
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.browse_core_path(window, cx)
+                            })),
                         ),
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
-                    "Mihomo 可执行文件",
-                    "留空时优先查找安装目录 core/mihomo.exe",
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().w_64().child(Input::new(&self.core_path_input).small()))
-                        .child(
-                            Button::new("settings-browse-core")
-                                .secondary()
-                                .small()
-                                .label("浏览…")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.browse_core_path(window, cx)
-                                })),
-                        ),
-                    cx,
-                )
-                .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::Terminal,
                     "内核日志级别",
                     "写入运行时配置的 Mihomo log-level 字段",
-                    TabBar::new("settings-core-log-level")
-                        .segmented()
-                        .small()
-                        .selected_index(core_log_ix)
-                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                            this.draft.log_level = match *ix {
-                                0 => "silent",
-                                1 => "error",
-                                2 => "warning",
-                                4 => "debug",
-                                _ => "info",
-                            }
-                            .to_string();
-                            this.dirty = true;
-                            cx.notify();
-                        }))
-                        .child(Tab::new().label("静默"))
-                        .child(Tab::new().label("错误"))
-                        .child(Tab::new().label("警告"))
-                        .child(Tab::new().label("信息"))
-                        .child(Tab::new().label("调试")),
+                    div().w(rems(24.0)).child(m3_segmented(
+                        "settings-core-log-level",
+                        &["静默", "错误", "警告", "信息", "调试"],
+                        core_log_ix,
+                        false,
+                        move |ix, _, cx| {
+                            view_for_core_log.update(cx, |this, cx| {
+                                this.draft.log_level = match ix {
+                                    0 => "silent",
+                                    1 => "error",
+                                    2 => "warning",
+                                    4 => "debug",
+                                    _ => "info",
+                                }
+                                .to_string();
+                                this.dirty = true;
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    )),
                     cx,
                 )
                 .into_any_element(),
-                setting_row(
+                setting_row_with_icon(
+                    IconName::FolderOpen,
                     "数据目录",
                     data_dir_str,
                     Button::new("settings-open-datadir")
                         .secondary()
-                        .small()
+                        .h_8()
+                        .px_3p5()
                         .icon(IconName::FolderOpen)
-                        .label("打开目录")
+                        .label("打开")
                         .on_click(|_, _, _| {
                             let dir = AppPaths::data_dir();
                             let _ = std::fs::create_dir_all(&dir);
@@ -509,97 +554,109 @@ impl Render for SettingsView {
         // ---- 6. 关于 ----
         let app_check_upd = self.app.clone();
         let app_open_upd = self.app.clone();
+        let about_kernel_label = if core_ver.is_empty() {
+            "Mihomo".to_string()
+        } else {
+            format!("Mihomo {core_ver}")
+        };
+        let about_top_row = h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .py_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3p5()
+                    .child(img("app/app.png").w(px(48.)).h(px(48.)).rounded(px(12.)))
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_semibold()
+                                    .text_color(p.on_surface)
+                                    .child(format!("Nyan-Q {}", nyanq_core::VERSION)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.on_surface_variant)
+                                    .child("Rust · GPUI Kit · Mihomo 桌面客户端"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.6875))
+                                    .text_color(p.on_surface_variant)
+                                    .child("开源项目 · MIT License · 本地配置与订阅数据不上传"),
+                            )
+                            .when(!update_status.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_size(rems(0.6875))
+                                        .text_color(p.primary)
+                                        .child(update_status),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_2()
+                    .when_some(latest_update.clone(), |el, upd| {
+                        el.child(m3_pill(
+                            format!("发现 v{}", upd.version),
+                            PillTone::Primary,
+                            true,
+                            cx,
+                        ))
+                    })
+                    .child(m3_pill(about_kernel_label, core_pill_tone, false, cx))
+                    .child(
+                        m3_tonal_icon_btn("about-repo-btn", IconName::Code, "打开 Nyan-Q GitHub 仓库")
+                            .on_click(|_, _, cx| cx.open_url(nyanq_core::REPOSITORY_URL)),
+                    )
+                    .child(
+                        m3_tonal_icon_btn(
+                            "about-mihomo-btn",
+                            IconName::Cpu,
+                            "打开 Mihomo GitHub 仓库",
+                        )
+                        .on_click(|_, _, cx| cx.open_url("https://github.com/MetaCubeX/mihomo")),
+                    )
+                    .child(if let Some(upd) = latest_update {
+                        Button::new("settings-open-update-dialog")
+                            .primary()
+                            .rounded(px(9999.))
+                            .icon(IconName::Download)
+                            .tooltip(format!("下载并安装 v{}", upd.version))
+                            .on_click(move |_, window, cx| {
+                                open_update_dialog(app_open_upd.clone(), upd.clone(), window, cx);
+                            })
+                    } else {
+                        m3_tonal_icon_btn(
+                            "settings-check-update",
+                            IconName::RefreshCw,
+                            "检查新版本",
+                        )
+                        .loading(update_checking)
+                        .on_click(move |_, _, cx| {
+                            app_check_upd.update(cx, |s, cx| s.check_for_updates(true, cx));
+                        })
+                    }),
+            );
+
         let about_section = settings_section(
             "关于",
             None,
             [
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
-                    .py_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_3()
-                            .child(img("app/app.png").size_10().rounded(cx.theme().radius))
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .font_semibold()
-                                                    .child(format!("Nyan-Q v{}", nyanq_core::VERSION)),
-                                            )
-                                            .child(
-                                                Tag::secondary()
-                                                    .small()
-                                                    .child("GPUI Kit · Rust · Mihomo"),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_3()
-                                            .text_xs()
-                                            .child(
-                                                Link::new("about-repo-link")
-                                                    .href(nyanq_core::REPOSITORY_URL)
-                                                    .child("GitHub · Nyan-Q"),
-                                            )
-                                            .child(
-                                                Link::new("about-mihomo-link")
-                                                    .href("https://github.com/MetaCubeX/mihomo")
-                                                    .child("GitHub · Mihomo"),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .when_some(latest_update.clone(), |el, upd| {
-                                let app_u = app_open_upd.clone();
-                                el.child(
-                                    Button::new("settings-open-update-dialog")
-                                        .primary()
-                                        .small()
-                                        .icon(IconName::Download)
-                                        .label(format!("更新到 v{}…", upd.version))
-                                        .on_click(move |_, window, cx| {
-                                            open_update_dialog(app_u.clone(), upd.clone(), window, cx);
-                                        }),
-                                )
-                            })
-                            .child(
-                                Button::new("settings-check-update")
-                                    .secondary()
-                                    .small()
-                                    .icon(IconName::RefreshCw)
-                                    .label("检查更新")
-                                    .loading(update_checking)
-                                    .on_click(move |_, _, cx| {
-                                        app_check_upd.update(cx, |s, cx| s.check_for_updates(true, cx));
-                                    }),
-                            ),
-                    )
-                    .into_any_element(),
-                div()
-                    .when(!update_status.is_empty(), |el| {
-                        el.text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(update_status)
-                    })
-                    .into_any_element(),
-                hairline(cx).into_any_element(),
-                setting_row(
+                about_top_row.into_any_element(),
+                setting_row_with_icon(
+                    IconName::Download,
                     "自动检查更新",
                     "每 24 小时在后台静默检查 GitHub 新版本发布",
                     Switch::new("settings-auto-update")
@@ -620,8 +677,10 @@ impl Render for SettingsView {
             .id("settings-page-scroll")
             .size_full()
             .overflow_y_scrollbar()
-            .p_6()
-            .gap_4()
+            .px_8()
+            .pt_4()
+            .pb_6()
+            .gap_3p5()
             .child(page_header(
                 "设置",
                 "配置代理网络、系统行为、内核参数与自动更新",

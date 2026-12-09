@@ -11,20 +11,21 @@ use crate::settings::SettingsView;
 use crate::settings::update_dialog::open_update_dialog;
 use crate::single_instance::SingleInstanceGuard;
 use crate::state::{AppEvent, AppState};
-use crate::theme::apply_app_theme;
+use crate::theme::{apply_app_theme, nyan_palette};
 use crate::tray::{TrayAction, TrayController};
-use crate::ui::{hairline, status_dot};
+use crate::ui::hairline;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, KeyBinding, ParentElement as _, Render, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, Window, actions, div, img, prelude::FluentBuilder as _, rems,
+    Styled as _, Subscription, Task, Window, WindowControlArea, actions, div, img,
+    prelude::FluentBuilder as _, px, rems,
 };
 use nyanq_core::formatters::format_duration;
 use nyanq_core::settings::SettingsStore;
@@ -494,94 +495,88 @@ impl MainWindow {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.app.read(cx);
-        let theme = cx.theme();
+        let p = nyan_palette(cx);
+        let radius = cx.theme().radius;
         let core_state = state.core_state;
         let core_ver = state.core_version.clone();
         let connected_secs = state.connected_secs;
         let active_profile_name = state
             .profiles
             .active_profile()
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "未选择配置".to_string());
+            .map(|pr| pr.name.clone())
+            .unwrap_or_else(|| "尚未导入配置".to_string());
         let visible_update = state.has_visible_update().cloned();
 
         let (dot_color, status_label) = match core_state {
-            CoreState::Running => (theme.success, "已保护"),
-            CoreState::Starting => (theme.warning, "正在连接…"),
-            CoreState::Stopping => (theme.warning, "正在停止…"),
-            CoreState::Failed => (theme.danger, "连接异常"),
-            CoreState::Stopped => (theme.muted_foreground, "当前配置"),
+            CoreState::Running => (p.success, "已保护"),
+            CoreState::Starting => (p.warning, "正在连接"),
+            CoreState::Stopping => (p.warning, "正在断开"),
+            CoreState::Failed => (p.error, "连接异常"),
+            CoreState::Stopped => (p.on_surface_variant, "当前配置"),
         };
 
-        let status_sub = if core_state == CoreState::Running {
-            format!("已连接 {}", format_duration(connected_secs))
-        } else {
-            core_state.label_zh().to_string()
+        let status_sub = match core_state {
+            CoreState::Running => format!("已连接 · {}", format_duration(connected_secs)),
+            CoreState::Starting => "正在启动 Mihomo 内核".to_string(),
+            CoreState::Failed => "请查看日志排查原因".to_string(),
+            _ => "尚未连接".to_string(),
         };
 
-        let app_toggle_core = self.app.clone();
         let status_card = v_flex()
             .id("sidebar-core-status-card")
             .w_full()
-            .p_3()
-            .gap_1()
-            .rounded(theme.radius)
-            .bg(theme.group_box)
+            .min_h(rems(5.125))
+            .px_3p5()
+            .py_3()
+            .gap_1p5()
+            .rounded(px(16.))
+            .bg(p.surface_container)
             .border_1()
-            .border_color(theme.border)
+            .border_color(p.outline_variant)
             .cursor_pointer()
-            .hover(|s| s.border_color(theme.primary.opacity(0.65)))
-            .on_click(move |_, _, cx| {
-                app_toggle_core.update(cx, |s, cx| {
-                    if s.core_state == CoreState::Running {
-                        s.stop_core(false, cx);
-                    } else if matches!(s.core_state, CoreState::Stopped | CoreState::Failed) {
-                        s.start_core(cx);
-                    }
-                });
-            })
+            .hover(move |s| s.bg(p.surface_container_high))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.active_page = NavPage::Profiles;
+                cx.notify();
+            }))
             .child(
                 h_flex()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(status_dot(dot_color))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_medium()
-                                    .text_color(dot_color)
-                                    .child(status_label),
-                            ),
+                        div()
+                            .w(px(8.))
+                            .h(px(8.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_color),
                     )
                     .child(
-                        Icon::new(IconName::Power)
-                            .xsmall()
-                            .text_color(theme.muted_foreground),
+                        div()
+                            .text_size(rems(0.6875))
+                            .text_color(p.on_surface_variant)
+                            .child(status_label),
                     ),
             )
             .child(
                 div()
-                    .text_sm()
+                    .text_size(rems(0.8125))
                     .font_semibold()
-                    .text_color(theme.foreground)
+                    .text_color(p.on_surface)
                     .truncate()
                     .child(active_profile_name),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_size(rems(0.6875))
+                    .text_color(p.on_surface_variant)
+                    .truncate()
                     .child(status_sub),
             );
 
         let nav_button = |page: NavPage, cx: &mut Context<Self>| {
             let active = self.active_page == page;
-            let theme = cx.theme();
+            let p = nyan_palette(cx);
             let nav_id = match page {
                 NavPage::Dashboard => "nav-dashboard",
                 NavPage::Proxies => "nav-proxies",
@@ -596,33 +591,34 @@ impl MainWindow {
                 .id(nav_id)
                 .test_support()
                 .w_full()
+                .h(rems(2.75))
                 .items_center()
-                .gap_2p5()
-                .px_3()
-                .py_2()
-                .rounded(theme.radius)
+                .gap_3()
+                .px_3p5()
+                .rounded(radius)
                 .cursor_pointer()
-                .text_sm()
+                .text_size(rems(0.8125))
                 .when(active, |el| {
-                    el.bg(theme.sidebar_accent)
-                        .text_color(theme.sidebar_accent_foreground)
+                    el.bg(p.primary_container)
+                        .text_color(p.on_primary_container)
                         .font_semibold()
                 })
                 .when(!active, |el| {
-                    el.text_color(theme.sidebar_foreground)
-                        .hover(|s| s.bg(theme.muted.opacity(0.6)))
+                    el.text_color(p.on_surface_variant).hover(move |s| {
+                        s.bg(p.surface_container_high).text_color(p.on_surface)
+                    })
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_page = page;
                     cx.notify();
                 }))
-                .child(Icon::new(page.icon()).small())
+                .child(Icon::new(page.icon()).size(rems(1.1875)))
                 .child(page.label())
         };
 
         let mut primary_navs = Vec::with_capacity(NavPage::PRIMARY.len());
-        for p in NavPage::PRIMARY {
-            primary_navs.push(nav_button(p, cx).into_any_element());
+        for pg in NavPage::PRIMARY {
+            primary_navs.push(nav_button(pg, cx).into_any_element());
         }
         let settings_nav = nav_button(NavPage::Settings, cx);
 
@@ -633,60 +629,145 @@ impl MainWindow {
             format!("Nyan-Q {} · {}", nyanq_core::VERSION, core_ver)
         };
 
-        let sidebar_bg = cx.theme().sidebar;
-        let sidebar_border = cx.theme().sidebar_border;
-        let muted_fg = cx.theme().muted_foreground;
-        let fg = cx.theme().foreground;
-
         v_flex()
             .w(rems(14.5))
             .flex_shrink_0()
             .h_full()
-            .bg(sidebar_bg)
-            .border_r_1()
-            .border_color(sidebar_border)
-            .p_3()
-            .gap_2()
+            .bg(p.surface)
+            .px_4()
+            .pt_3()
+            .pb_4()
+            .gap_1()
             .child(
                 div()
-                    .px_3()
-                    .pt_1()
-                    .pb_0p5()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(muted_fg)
+                    .px_2p5()
+                    .pt_0p5()
+                    .pb_1p5()
+                    .text_size(rems(0.6875))
+                    .text_color(p.on_surface_variant)
                     .child("工作区"),
             )
             .child(v_flex().gap_1().children(primary_navs))
             .child(div().flex_1())
             .child(settings_nav)
-            .child(hairline(cx))
+            .child(div().py_2p5().child(hairline(cx)))
             .child(status_card)
             .when_some(visible_update, |el, upd| {
                 let v = upd.version.clone();
                 el.child(
-                    Button::new("sidebar-update-banner")
-                        .primary()
-                        .small()
-                        .w_full()
-                        .icon(IconName::Download)
-                        .label(format!("发现新版本 v{v}"))
-                        .on_click(move |_, window, cx| {
-                            open_update_dialog(app_upd.clone(), upd.clone(), window, cx);
-                        }),
+                    div().pt_1p5().child(
+                        Button::new("sidebar-update-banner")
+                            .secondary()
+                            .h_8()
+                            .w_full()
+                            .icon(IconName::Download)
+                            .label(format!("发现新版本 v{v}"))
+                            .on_click(move |_, window, cx| {
+                                open_update_dialog(app_upd.clone(), upd.clone(), window, cx);
+                            }),
+                    ),
                 )
             })
             .child(
                 div()
                     .id("sidebar-footer-version")
-                    .px_2()
-                    .pt_1()
-                    .text_xs()
-                    .text_color(muted_fg)
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .pt_2()
+                    .text_size(rems(0.6875))
+                    .text_color(p.on_surface_variant)
                     .cursor_pointer()
-                    .hover(move |s| s.text_color(fg))
+                    .hover(move |s| s.text_color(p.on_surface))
                     .on_click(|_, _, cx| cx.open_url(nyanq_core::REPOSITORY_URL))
                     .child(footer_ver),
+            )
+    }
+
+    fn render_title_bar(&self, window: &Window, cx: &App) -> impl IntoElement + use<> {
+        let p = nyan_palette(cx);
+        let is_max = window.is_maximized();
+        let hover_neutral = p.on_surface.opacity(0.09);
+        let active_neutral = p.on_surface.opacity(0.15);
+        let close_hover_bg = p.error.opacity(0.14);
+        let close_active_bg = p.error.opacity(0.22);
+
+        let win_btn = |id: &'static str, icon: IconName, area: WindowControlArea, danger: bool| {
+            div()
+                .id(id)
+                .test_support()
+                .w(px(34.))
+                .h(px(34.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .text_color(p.on_surface_variant)
+                .window_control_area(area)
+                .when(!danger, |el| {
+                    el.hover(move |s| s.bg(hover_neutral).text_color(p.on_surface))
+                        .active(move |s| s.bg(active_neutral).text_color(p.on_surface))
+                })
+                .when(danger, |el| {
+                    el.hover(move |s| s.bg(close_hover_bg).text_color(p.error))
+                        .active(move |s| s.bg(close_active_bg).text_color(p.error))
+                })
+                .child(Icon::new(icon).size(px(16.)))
+        };
+
+        TitleBar::new()
+            .window_controls(false)
+            .h(px(50.))
+            .bg(p.surface)
+            .border_b_0()
+            .pl_5()
+            .pr_2p5()
+            .child(
+                h_flex()
+                    .w_full()
+                    .h_full()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(img("app/app.png").w(px(34.)).h(px(34.)))
+                            .child(
+                                div()
+                                    .text_size(rems(0.9375))
+                                    .font_bold()
+                                    .text_color(p.on_surface)
+                                    .child("Nyan-Q"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2p5()
+                            .child(win_btn(
+                                "window-minimize",
+                                IconName::WindowMinimize,
+                                WindowControlArea::Min,
+                                false,
+                            ))
+                            .child(win_btn(
+                                "window-maximize",
+                                if is_max {
+                                    IconName::WindowRestore
+                                } else {
+                                    IconName::WindowMaximize
+                                },
+                                WindowControlArea::Max,
+                                false,
+                            ))
+                            .child(win_btn(
+                                "window-close",
+                                IconName::WindowClose,
+                                WindowControlArea::Close,
+                                true,
+                            )),
+                    ),
             )
     }
 }
@@ -725,25 +806,22 @@ impl Render for MainWindow {
             );
         }
 
-        let title_bar = TitleBar::new().child(
-            h_flex()
-                .items_center()
-                .gap_2()
-                .child(img("app/app.png").size_4().rounded_sm())
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(cx.theme().foreground)
-                        .child("Nyan-Q"),
-                ),
-        );
+        let p = nyan_palette(cx);
+        let title_bar = self.render_title_bar(window, cx);
 
         let body = if let Some(ed) = &self.editor {
-            match ed {
-                ActiveEditor::Config(v) => v.clone().into_any_element(),
-                ActiveEditor::Script(v) => v.clone().into_any_element(),
-            }
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .border_t_1()
+                .border_color(p.outline_variant)
+                .bg(p.background)
+                .child(match ed {
+                    ActiveEditor::Config(v) => v.clone().into_any_element(),
+                    ActiveEditor::Script(v) => v.clone().into_any_element(),
+                })
+                .into_any_element()
         } else {
             let page_el = match self.active_page {
                 NavPage::Dashboard => self.dashboard.clone().into_any_element(),
@@ -757,16 +835,25 @@ impl Render for MainWindow {
             };
 
             h_flex()
-                .size_full()
+                .flex_1()
+                .min_h_0()
+                .w_full()
                 .items_stretch()
+                .bg(p.surface)
                 .child(self.render_sidebar(cx))
                 .child(
+                    // Material 3 ContentBackdrop: 20px top-left nested workspace corner
                     div()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .h_full()
-                        .bg(cx.theme().background)
+                        .bg(p.background)
+                        .rounded_tl(px(20.))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_color(p.outline_variant)
+                        .overflow_hidden()
                         .child(page_el),
                 )
                 .into_any_element()
@@ -774,8 +861,8 @@ impl Render for MainWindow {
 
         v_flex()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .bg(p.surface)
+            .text_color(p.on_surface)
             .key_context("NyanShell")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &NavDashboard, _, cx| {

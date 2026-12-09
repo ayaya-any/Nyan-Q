@@ -6,22 +6,24 @@ use crate::scripts::dialogs::{
     open_script_url_dialog,
 };
 use crate::state::AppState;
-use crate::ui::{card, empty_state, page_header};
+use crate::theme::nyan_palette;
+use crate::ui::{
+    PillTone, card, empty_state, m3_danger_icon_btn, m3_icon_badge, m3_icon_btn, m3_outlined_btn,
+    m3_pill, page_header,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, Render, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    prelude::FluentBuilder as _, px, rems,
 };
-use nyanq_core::formatters::format_relative_time;
+use nyanq_core::formatters::{format_relative_time, format_update_interval, mask_secret_url};
 use nyanq_scripting::types::{ScriptMetadata, ScriptTrustState};
 
 #[derive(Debug, Clone)]
@@ -62,10 +64,13 @@ impl ScriptsView {
 
 impl Render for ScriptsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = nyan_palette(cx);
         let state = self.app.read(cx);
         let busy = state.script_busy;
         let scripts: Vec<ScriptMetadata> = state.scripts.sorted_scripts();
+        let total = scripts.len();
         let enabled_count = scripts.iter().filter(|s| s.enabled).count();
+        let remote_count = scripts.iter().filter(|s| s.is_remote()).count();
 
         let app_settings = self.app.clone();
         let app_preview = self.app.clone();
@@ -75,46 +80,46 @@ impl Render for ScriptsView {
 
         let mut actions = Vec::new();
         if busy {
-            actions.push(Tag::info().small().child("正在拉取远程脚本…").into_any_element());
+            actions.push(m3_pill("正在检查更新", PillTone::Warning, true, cx).into_any_element());
         }
         actions.push(
-            Button::new("scripts-engine-settings")
-                .ghost()
-                .small()
-                .icon(IconName::SlidersHorizontal)
-                .tooltip("脚本引擎设置…")
-                .on_click(move |_, window, cx| {
-                    open_script_settings_dialog(app_settings.clone(), window, cx);
-                })
-                .into_any_element(),
+            m3_icon_btn(
+                "scripts-engine-settings",
+                IconName::SlidersHorizontal,
+                "脚本引擎设置",
+            )
+            .on_click(move |_, window, cx| {
+                open_script_settings_dialog(app_settings.clone(), window, cx);
+            })
+            .into_any_element(),
         );
         actions.push(
-            Button::new("scripts-preview-final")
-                .secondary()
-                .small()
+            m3_outlined_btn("scripts-preview-final")
+                .h_10()
+                .px_3p5()
                 .icon(IconName::Eye)
-                .label("预览最终配置…")
+                .label("预览最终配置")
                 .on_click(move |_, window, cx| {
                     open_script_test_dialog(app_preview.clone(), None, window, cx);
                 })
                 .into_any_element(),
         );
         actions.push(
-            Button::new("scripts-import-file")
-                .secondary()
-                .small()
+            m3_outlined_btn("scripts-import-file")
+                .h_10()
+                .px_3p5()
                 .icon(IconName::Upload)
-                .label("导入文件…")
+                .label("导入文件")
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, _, cx| this.trigger_import_file(cx)))
                 .into_any_element(),
         );
         actions.push(
-            Button::new("scripts-import-url")
-                .secondary()
-                .small()
+            m3_outlined_btn("scripts-import-url")
+                .h_10()
+                .px_3p5()
                 .icon(IconName::Link)
-                .label("导入 URL…")
+                .label("导入 URL")
                 .disabled(busy)
                 .on_click(move |_, window, cx| {
                     open_script_url_dialog(app_url.clone(), window, cx);
@@ -124,9 +129,10 @@ impl Render for ScriptsView {
         actions.push(
             Button::new("scripts-new")
                 .primary()
-                .small()
+                .h_10()
+                .px_4()
                 .icon(IconName::Plus)
-                .label("新建脚本…")
+                .label("新建脚本")
                 .on_click(move |_, window, cx| {
                     let vw = view_weak.clone();
                     open_script_name_dialog(
@@ -144,37 +150,64 @@ impl Render for ScriptsView {
                 .into_any_element(),
         );
 
-        let total = scripts.len();
+        let summary_row = h_flex()
+            .w_full()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(rems(0.6875))
+                    .text_color(p.on_surface_variant)
+                    .child(format!(
+                        "{total} 个脚本 · {enabled_count} 个已启用 · {remote_count} 个远程"
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(rems(0.6875))
+                    .text_color(p.on_surface_variant)
+                    .child("全局脚本先执行，随后执行订阅专属脚本"),
+            );
+
         let body = if scripts.is_empty() {
             let app_e = self.app.clone();
             let vw_e = cx.entity().downgrade();
-            card(cx).py_12().child(empty_state(
-                IconName::Code,
-                "还没有配置覆写脚本",
-                "使用 JavaScript 函数 main(config, profileName) 在 QuickJS 沙盒中动态调整节点、规则与 DNS",
-                Some(
-                    Button::new("scripts-empty-new")
-                        .primary()
-                        .small()
-                        .icon(IconName::Plus)
-                        .label("新建第一个脚本…")
-                        .on_click(move |_, window, cx| {
-                            let vw = vw_e.clone();
-                            open_script_name_dialog(
-                                app_e.clone(),
-                                None,
-                                move |id, cx| {
-                                    let _ = vw.update(cx, |_, cx| {
-                                        cx.emit(ScriptsEvent::OpenScriptEditor(id));
-                                    });
-                                },
-                                window,
-                                cx,
-                            );
-                        })
-                        .into_any_element(),
-                ),
-            ))
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(empty_state(
+                    IconName::Code,
+                    "还没有配置覆写脚本",
+                    "使用 JavaScript 函数 main(config, profileName) 在 QuickJS 沙盒中动态调整节点、规则与 DNS",
+                    Some(
+                        Button::new("scripts-empty-new")
+                            .primary()
+                            .h_10()
+                            .px_5()
+                            .icon(IconName::Plus)
+                            .label("新建脚本")
+                            .on_click(move |_, window, cx| {
+                                let vw = vw_e.clone();
+                                open_script_name_dialog(
+                                    app_e.clone(),
+                                    None,
+                                    move |id, cx| {
+                                        let _ = vw.update(cx, |_, cx| {
+                                            cx.emit(ScriptsEvent::OpenScriptEditor(id));
+                                        });
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            })
+                            .into_any_element(),
+                    ),
+                    cx,
+                ))
+                .into_any_element()
         } else {
             let mut cards = Vec::with_capacity(total);
             for (ix, meta) in scripts.into_iter().enumerate() {
@@ -183,24 +216,26 @@ impl Render for ScriptsView {
                         .into_any_element(),
                 );
             }
-            v_flex().w_full().gap_3().children(cards)
+            v_flex()
+                .id("scripts-list-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scrollbar()
+                .gap_3()
+                .pb_2()
+                .children(cards)
+                .into_any_element()
         };
 
         v_flex()
-            .id("scripts-page-scroll")
             .size_full()
-            .overflow_y_scrollbar()
-            .p_6()
-            .gap_4()
-            .child(page_header(
-                "脚本",
-                format!(
-                    "共 {} 个脚本 · {} 个已启用 · 按列表顺序依次在 QuickJS 沙盒执行",
-                    total, enabled_count
-                ),
-                actions,
-                cx,
-            ))
+            .px_8()
+            .pt_4()
+            .pb_5()
+            .gap_3p5()
+            .child(page_header("脚本", "", actions, cx))
+            .child(summary_row)
             .child(body)
     }
 }
@@ -214,7 +249,7 @@ impl ScriptsView {
         busy: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = cx.theme();
+        let p = nyan_palette(cx);
         let sid = meta.id.clone();
         let sname = meta.name.clone();
         let is_remote = meta.is_remote();
@@ -226,30 +261,53 @@ impl ScriptsView {
             if s.scripts.is_global(&sid) {
                 let excluded = profiles
                     .iter()
-                    .filter(|p| !s.scripts.is_bound_to_profile(&sid, &p.id))
+                    .filter(|pr| !s.scripts.is_bound_to_profile(&sid, &pr.id))
                     .count();
                 if excluded == 0 {
-                    "全局生效".to_string()
+                    "关联：全局".to_string()
                 } else {
-                    format!("全局生效（已排除 {excluded} 个订阅）")
+                    format!("关联：全局（排除 {excluded} 个订阅）")
                 }
             } else {
                 let bound = profiles
                     .iter()
-                    .filter(|p| s.scripts.is_bound_to_profile(&sid, &p.id))
+                    .filter(|pr| s.scripts.is_bound_to_profile(&sid, &pr.id))
                     .count();
-                format!("已绑定 {bound} 个订阅")
+                format!("关联：{bound} 个订阅")
             }
         };
 
-        let trust = meta.trust_state();
-        let trust_tag = match trust {
-            ScriptTrustState::Local => Tag::secondary().small().child(trust.label_zh()),
-            ScriptTrustState::Trusted | ScriptTrustState::Pinned => {
-                Tag::success().small().child(trust.label_zh())
+        let source_line = if is_remote && !meta.url.is_empty() {
+            mask_secret_url(&meta.url)
+        } else {
+            "在 Nyan-Q 中创建".to_string()
+        };
+
+        let mut meta_parts = vec![
+            format!("顺序 {}", ix + 1),
+            binding_summary,
+            format!("SHA-256 {sha_short}"),
+            format!("更新 {}", format_relative_time(meta.updated_at)),
+        ];
+        if is_remote {
+            if meta.auto_update {
+                meta_parts.push(format!(
+                    "自动更新 · {}",
+                    format_update_interval(meta.update_interval_hours)
+                ));
+            } else {
+                meta_parts.push("自动更新关闭".to_string());
             }
-            ScriptTrustState::Untrusted => Tag::warning().small().child(trust.label_zh()),
-            ScriptTrustState::PinMismatch => Tag::danger().small().child(trust.label_zh()),
+        }
+
+        // Qt ScriptCard M3Pill tones: Pinned=Success, Trusted=Primary, Untrusted=Warning+dot, PinMismatch=Danger+dot
+        let trust = meta.trust_state();
+        let trust_pill = match trust {
+            ScriptTrustState::Local => m3_pill(trust.label_zh(), PillTone::Neutral, false, cx),
+            ScriptTrustState::Trusted => m3_pill(trust.label_zh(), PillTone::Primary, false, cx),
+            ScriptTrustState::Pinned => m3_pill(trust.label_zh(), PillTone::Success, false, cx),
+            ScriptTrustState::Untrusted => m3_pill(trust.label_zh(), PillTone::Warning, true, cx),
+            ScriptTrustState::PinMismatch => m3_pill(trust.label_zh(), PillTone::Danger, true, cx),
         };
 
         let app_toggle = self.app.clone();
@@ -276,160 +334,191 @@ impl ScriptsView {
         let sid_del = sid.clone();
         let sname_del = sname.clone();
 
+        // Qt ScriptCard: Switch + uniform circular 30px icon buttons + dangerOnHover delete
         let mut btn_row = h_flex()
             .flex_shrink_0()
             .items_center()
             .gap_1()
             .child(
-                Switch::new(SharedString::from(format!("script-enable-{sid}")))
-                    .small()
-                    .checked(meta.enabled)
-                    .on_change(move |checked, _, cx| {
-                        app_toggle.update(cx, |s, cx| s.set_script_enabled(&sid_t, *checked, cx));
-                    }),
+                div().pr_1().child(
+                    Switch::new(SharedString::from(format!("script-enable-{sid}")))
+                        .checked(meta.enabled)
+                        .on_change(move |checked, _, cx| {
+                            app_toggle.update(cx, |s, cx| {
+                                s.set_script_enabled(&sid_t, *checked, cx)
+                            });
+                        }),
+                ),
             )
             .child(
-                Button::new(SharedString::from(format!("script-up-{sid}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ArrowUp)
-                    .tooltip("上移执行顺序")
-                    .disabled(ix == 0)
-                    .on_click(move |_, _, cx| {
-                        app_up.update(cx, |s, cx| s.move_script(&sid_u, -1, cx));
-                    }),
+                m3_icon_btn(
+                    SharedString::from(format!("script-up-{sid}")),
+                    IconName::ArrowUp,
+                    "上移执行顺序",
+                )
+                .small()
+                .disabled(ix == 0)
+                .on_click(move |_, _, cx| {
+                    app_up.update(cx, |s, cx| s.move_script(&sid_u, -1, cx));
+                }),
             )
             .child(
-                Button::new(SharedString::from(format!("script-down-{sid}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ArrowDown)
-                    .tooltip("下移执行顺序")
-                    .disabled(ix + 1 >= total)
-                    .on_click(move |_, _, cx| {
-                        app_down.update(cx, |s, cx| s.move_script(&sid_d, 1, cx));
-                    }),
+                m3_icon_btn(
+                    SharedString::from(format!("script-down-{sid}")),
+                    IconName::ArrowDown,
+                    "下移执行顺序",
+                )
+                .small()
+                .disabled(ix + 1 >= total)
+                .on_click(move |_, _, cx| {
+                    app_down.update(cx, |s, cx| s.move_script(&sid_d, 1, cx));
+                }),
             )
             .child(
-                Button::new(SharedString::from(format!("script-test-{sid}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Play)
-                    .tooltip("测试脚本…")
-                    .on_click(move |_, window, cx| {
-                        let code = app_test
-                            .read(cx)
-                            .scripts
-                            .read_content(&sid_test)
-                            .unwrap_or_default();
-                        open_script_test_dialog(
-                            app_test.clone(),
-                            Some((sid_test.clone(), sname_test.clone(), code)),
-                            window,
-                            cx,
-                        );
-                    }),
+                m3_icon_btn(
+                    SharedString::from(format!("script-test-{sid}")),
+                    IconName::Play,
+                    "测试脚本",
+                )
+                .small()
+                .on_click(move |_, window, cx| {
+                    let code = app_test
+                        .read(cx)
+                        .scripts
+                        .read_content(&sid_test)
+                        .unwrap_or_default();
+                    open_script_test_dialog(
+                        app_test.clone(),
+                        Some((sid_test.clone(), sname_test.clone(), code)),
+                        window,
+                        cx,
+                    );
+                }),
             )
             .child(
-                Button::new(SharedString::from(format!("script-bind-{sid}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Layers)
-                    .tooltip("关联订阅…")
-                    .on_click(move |_, window, cx| {
-                        open_script_bindings_dialog(app_bind.clone(), sid_bind.clone(), window, cx);
-                    }),
+                m3_icon_btn(
+                    SharedString::from(format!("script-bind-{sid}")),
+                    IconName::Layers,
+                    "关联订阅",
+                )
+                .small()
+                .on_click(move |_, window, cx| {
+                    open_script_bindings_dialog(app_bind.clone(), sid_bind.clone(), window, cx);
+                }),
             );
 
         if is_remote {
             btn_row = btn_row.child(
-                Button::new(SharedString::from(format!("script-check-remote-{sid}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RefreshCw)
-                    .tooltip("检查远程更新")
-                    .disabled(busy)
-                    .on_click(move |_, _, cx| {
-                        app_remote.update(cx, |s, cx| {
-                            s.check_script_remote_update(sid_rem.clone(), true, cx)
-                        });
-                    }),
+                m3_icon_btn(
+                    SharedString::from(format!("script-check-remote-{sid}")),
+                    IconName::RefreshCw,
+                    "检查远程更新",
+                )
+                .small()
+                .disabled(busy)
+                .on_click(move |_, _, cx| {
+                    app_remote.update(cx, |s, cx| {
+                        s.check_script_remote_update(sid_rem.clone(), true, cx)
+                    });
+                }),
             );
         }
 
         btn_row = btn_row
             .child(
-                Button::new(SharedString::from(format!("script-history-{sid}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::RotateCcw)
-                    .tooltip("历史版本…")
-                    .on_click(move |_, window, cx| {
-                        open_script_history_dialog(
-                            app_hist.clone(),
-                            sid_hist.clone(),
-                            None,
-                            window,
-                            cx,
-                        );
-                    }),
+                m3_icon_btn(
+                    SharedString::from(format!("script-history-{sid}")),
+                    IconName::RotateCcw,
+                    "历史版本",
+                )
+                .small()
+                .on_click(move |_, window, cx| {
+                    open_script_history_dialog(
+                        app_hist.clone(),
+                        sid_hist.clone(),
+                        None,
+                        window,
+                        cx,
+                    );
+                }),
             )
             .child(
-                Button::new(SharedString::from(format!("script-logs-{sid}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Terminal)
-                    .tooltip("运行日志…")
-                    .on_click(move |_, window, cx| {
-                        open_script_logs_dialog(
-                            app_logs.clone(),
-                            Some(sid_logs.clone()),
-                            Some(sname_logs.clone()),
-                            window,
-                            cx,
-                        );
-                    }),
+                m3_icon_btn(
+                    SharedString::from(format!("script-logs-{sid}")),
+                    IconName::Terminal,
+                    "运行日志",
+                )
+                .small()
+                .on_click(move |_, window, cx| {
+                    open_script_logs_dialog(
+                        app_logs.clone(),
+                        Some(sid_logs.clone()),
+                        Some(sname_logs.clone()),
+                        window,
+                        cx,
+                    );
+                }),
             )
             .child(
-                Button::new(SharedString::from(format!("script-edit-{sid}")))
-                    .secondary()
-                    .small()
-                    .icon(IconName::Pencil)
-                    .label("编辑")
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(ScriptsEvent::OpenScriptEditor(sid_edit.clone()));
-                    })),
+                m3_icon_btn(
+                    SharedString::from(format!("script-edit-{sid}")),
+                    IconName::Pencil,
+                    "编辑脚本",
+                )
+                .small()
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(ScriptsEvent::OpenScriptEditor(sid_edit.clone()));
+                })),
             )
             .child(
-                Button::new(SharedString::from(format!("script-delete-{sid}")))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Trash)
-                    .tooltip("删除脚本…")
-                    .on_click(move |_, window, cx| {
-                        let app_c = app_del.clone();
-                        let sid_c = sid_del.clone();
-                        let name_c = sname_del.clone();
-                        window.open_alert_dialog(cx, move |alert, _, _| {
-                            let app_ok = app_c.clone();
-                            let sid_ok = sid_c.clone();
-                            alert
-                                .confirm()
-                                .title(format!("删除脚本「{name_c}」？"))
-                                .description("将同时删除该脚本的所有历史版本快照，无法恢复。")
-                                .ok_text("删除")
-                                .ok_variant(ButtonVariant::Danger)
-                                .cancel_text("取消")
-                                .on_ok(move |_, _, cx| {
-                                    app_ok.update(cx, |s, cx| s.delete_script(&sid_ok, cx));
-                                    true
-                                })
-                        });
-                    }),
+                m3_danger_icon_btn(
+                    SharedString::from(format!("script-delete-{sid}")),
+                    IconName::Trash,
+                    "删除脚本",
+                    cx,
+                )
+                .small()
+                .on_click(move |_, window, cx| {
+                    let app_c = app_del.clone();
+                    let sid_c = sid_del.clone();
+                    let name_c = sname_del.clone();
+                    window.open_alert_dialog(cx, move |alert, _, _| {
+                        let app_ok = app_c.clone();
+                        let sid_ok = sid_c.clone();
+                        alert
+                            .confirm()
+                            .title(format!("删除脚本「{name_c}」？"))
+                            .description("将同时删除该脚本的所有历史版本快照，无法恢复。")
+                            .ok_text("删除")
+                            .ok_variant(ButtonVariant::Danger)
+                            .cancel_text("取消")
+                            .on_ok(move |_, _, cx| {
+                                app_ok.update(cx, |s, cx| s.delete_script(&sid_ok, cx));
+                                true
+                            })
+                    });
+                }),
             );
 
+        // Qt ScriptCard: 3px left primary bar when enabled + 42x42 leading icon badge + 3-line info
         card(cx)
+            .relative()
             .w_full()
+            .min_h(rems(7.25))
+            .px_5()
+            .py_3p5()
+            .when(meta.enabled, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left(px(2.5))
+                        .top(px(22.))
+                        .bottom(px(22.))
+                        .w(px(3.))
+                        .rounded_full()
+                        .bg(p.primary),
+                )
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -437,51 +526,83 @@ impl ScriptsView {
                     .justify_between()
                     .gap_4()
                     .child(
-                        v_flex()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
+                            .items_start()
+                            .gap_3p5()
+                            .child(m3_icon_badge(
+                                if is_remote {
+                                    IconName::Download
+                                } else {
+                                    IconName::Code
+                                },
+                                2.625,
+                                1.3,
+                                10.0,
+                                cx,
+                            ))
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(rems(0.9375))
+                                                    .font_semibold()
+                                                    .text_color(p.on_surface)
+                                                    .truncate()
+                                                    .child(sname),
+                                            )
+                                            .child(m3_pill(
+                                                if is_remote { "远程" } else { "本地" },
+                                                if is_remote {
+                                                    PillTone::Info
+                                                } else {
+                                                    PillTone::Neutral
+                                                },
+                                                false,
+                                                cx,
+                                            ))
+                                            .child(trust_pill)
+                                            .when(!meta.enabled, |el| {
+                                                el.child(m3_pill(
+                                                    "已停用",
+                                                    PillTone::Neutral,
+                                                    false,
+                                                    cx,
+                                                ))
+                                            }),
+                                    )
                                     .child(
                                         div()
-                                            .text_base()
-                                            .font_semibold()
-                                            .text_color(theme.foreground)
+                                            .text_xs()
+                                            .text_color(p.on_surface_variant)
                                             .truncate()
-                                            .child(sname),
+                                            .child(source_line),
                                     )
-                                    .child(Tag::secondary().small().child(if is_remote {
-                                        "远程脚本"
-                                    } else {
-                                        "本地脚本"
-                                    }))
-                                    .child(trust_tag)
-                                    .when(!meta.enabled, |el| {
-                                        el.child(Tag::secondary().small().child("已禁用"))
+                                    .child(
+                                        div()
+                                            .text_size(rems(0.6875))
+                                            .text_color(p.on_surface_variant)
+                                            .truncate()
+                                            .child(meta_parts.join(" · ")),
+                                    )
+                                    .when(!meta.last_error.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(rems(0.6875))
+                                                .text_color(p.error)
+                                                .truncate()
+                                                .child(format!("上次错误：{}", meta.last_error)),
+                                        )
                                     }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(format!(
-                                        "{binding_summary} · SHA-256 {sha_short} · 更新于 {}",
-                                        format_relative_time(meta.updated_at)
-                                    )),
-                            )
-                            .when(!meta.last_error.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.danger)
-                                        .truncate()
-                                        .child(format!("上次错误：{}", meta.last_error)),
-                                )
-                            }),
+                            ),
                     )
                     .child(btn_row),
             )
