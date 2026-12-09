@@ -22,7 +22,7 @@ use nyanq_core::types::{
 use nyanq_core::update_checker::{UpdateCheckOutcome, UpdateChecker};
 use nyanq_scripting::downloader::download_script;
 use nyanq_scripting::pipeline::{ConfigComposer, PipelineRequest};
-use nyanq_scripting::repository::ScriptRepository;
+use nyanq_scripting::repository::{RemoteCheckResult, ScriptRepository};
 use nyanq_scripting::types::{
     ScriptExecutionLimits, ScriptLogLevel, ScriptMetadata, ScriptSettings, ScriptSourceKind,
     ScriptStep,
@@ -41,6 +41,12 @@ const MAX_LOG_ENTRIES: usize = 3000;
 const APP_LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
 
 type ConfigError = (String, Option<String>);
+
+#[derive(Clone, Copy, Default)]
+struct PendingCoreUpdate {
+    reload: bool,
+    mode: bool,
+}
 
 struct CoreConfig {
     raw_yaml: String,
@@ -160,6 +166,7 @@ pub struct AppState {
     last_sub_attempt: HashMap<String, Instant>,
     pending_script_rollback: HashMap<String, String>,
     core_operations: Arc<CoreOperations>,
+    pending_core_update: PendingCoreUpdate,
     shutting_down: bool,
 
     _tasks: Vec<Task<()>>,
@@ -259,6 +266,7 @@ impl AppState {
             last_sub_attempt: HashMap::new(),
             pending_script_rollback: HashMap::new(),
             core_operations: Arc::default(),
+            pending_core_update: PendingCoreUpdate::default(),
             shutting_down: false,
             _tasks: Vec::new(),
         };
@@ -447,6 +455,7 @@ impl AppState {
 
         let operations = self.core_operations.clone();
         let request = operations.begin_lifecycle();
+        self.pending_core_update = PendingCoreUpdate::default();
         let config = self.core_config(active, raw_yaml);
         let data_dir = AppPaths::data_dir();
         let runtime_cfg = AppPaths::runtime_config_file();
@@ -687,7 +696,10 @@ impl AppState {
                     state.replace_connections(ConnectionsSnapshot::default());
                     state.append_log(LogLevel::Info, "Mihomo 内核已停止");
                 } else {
-                    state.core_state = CoreState::Running;
+                    state.core_state = if state.process.is_running() { CoreState::Running } else { CoreState::Failed };
+                    if state.core_state == CoreState::Running {
+                        state.start_traffic_stream();
+                    }
                     state.emit_notify(
                         LogLevel::Warning,
                         "停止 Helper 托管的内核未获确认，仍保持监控",
@@ -715,15 +727,27 @@ impl AppState {
     }
 
     pub fn schedule_config_reload(&mut self, cx: &mut Context<Self>) {
-        if self.shutting_down || self.demo || self.core_state != CoreState::Running {
+        if self.shutting_down || self.demo {
             return;
         }
-        let request = self.core_operations.begin_reload();
+        if self.core_state == CoreState::Starting {
+            self.restart_core(cx);
+            return;
+        }
+        if self.core_state != CoreState::Running {
+            return;
+        }
+        self.pending_core_update.reload = true;
+        self.schedule_core_update(cx);
+    }
+
+    fn schedule_core_update(&mut self, cx: &mut Context<Self>) {
+        let request = self.core_operations.begin_update();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(Duration::from_millis(160))
                 .await;
-            let _ = this.update(cx, |state, cx| state.perform_config_reload(request, cx));
+            let _ = this.update(cx, |state, cx| state.perform_core_update(request, cx));
         })
         .detach();
     }
@@ -738,17 +762,24 @@ impl AppState {
         }
     }
 
-    fn perform_config_reload(&mut self, request: CoreRequest, cx: &mut Context<Self>) {
+    fn perform_core_update(&mut self, request: CoreRequest, cx: &mut Context<Self>) {
         if self.core_state != CoreState::Running || !self.core_operations.is_current(request) {
             return;
         }
-        let Some(active) = self.profiles.active_profile().cloned() else {
-            return;
-        };
-        let Ok(raw_yaml) = self.profiles.read_config_content(&active.id) else {
-            return;
-        };
-        let config = self.core_config(active, raw_yaml);
+        let pending = self.pending_core_update;
+        let config = pending.reload.then(|| {
+            let active = self
+                .profiles
+                .active_profile()
+                .cloned()
+                .ok_or_else(|| ("当前没有可重载的活动配置".to_string(), None))?;
+            let raw_yaml = self
+                .profiles
+                .read_config_content(&active.id)
+                .map_err(|e| (e, None))?;
+            Ok(self.core_config(active, raw_yaml))
+        });
+        let desired_mode = self.settings.mode.clone();
         let data_dir = AppPaths::data_dir();
         let runtime_cfg = AppPaths::runtime_config_file();
         let core_path = AppPaths::resolve_core_path(&self.settings.core_path);
@@ -759,18 +790,43 @@ impl AppState {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let outcome = cx
                 .background_spawn(async move {
-                    let prepared = config.prepare(core_path.as_deref(), &data_dir, &runtime_cfg);
-                    operations.run(request, || {
-                        let built = prepared?;
-                        commit_runtime_config(&runtime_cfg, &built.yaml)?;
-                        rt.block_on(api.reload_config(&runtime_cfg))
-                            .map_err(|e| (e, None))?;
-                        Ok::<_, ConfigError>(built.warnings)
-                    })
+                    let prepared = config.map(|config| {
+                        config.and_then(|config| {
+                            config.prepare(core_path.as_deref(), &data_dir, &runtime_cfg)
+                        })
+                    });
+                    operations
+                        .run(request, || {
+                            rt.block_on(operations.until_lifecycle_changes(request, async {
+                                let reload = if let Some(prepared) = prepared {
+                                    Some(
+                                        async {
+                                            let built = prepared?;
+                                            commit_runtime_config(&runtime_cfg, &built.yaml)?;
+                                            api.reload_config(&runtime_cfg)
+                                                .await
+                                                .map_err(|e| (e, None))?;
+                                            Ok::<_, ConfigError>(built.warnings)
+                                        }
+                                        .await,
+                                    )
+                                } else {
+                                    None
+                                };
+                                // A successful reload already applied the mode from the same snapshot.
+                                let mode = if pending.mode && !matches!(reload, Some(Ok(_))) {
+                                    Some(api.patch_mode(&desired_mode).await)
+                                } else {
+                                    None
+                                };
+                                (reload, mode)
+                            }))
+                        })
+                        .flatten()
                 })
                 .await;
 
-            let Some(outcome) = outcome else {
+            let Some((reload, mode)) = outcome else {
                 return;
             };
             let _ = this.update(cx, |state, cx| {
@@ -779,14 +835,16 @@ impl AppState {
                 {
                     return;
                 }
-                match outcome {
-                    Ok(warnings) => {
+                state.pending_core_update = PendingCoreUpdate::default();
+                match reload {
+                    Some(Ok(warnings)) => {
                         for w in warnings {
                             state.append_log(LogLevel::Warning, w);
                         }
                         state.pending_script_rollback.clear();
                         state.append_log(LogLevel::Info, "运行时配置已热重载");
-                        if state.settings.system_proxy_enabled && state.system_proxy.applied_by_us() {
+                        if state.settings.system_proxy_enabled && state.system_proxy.applied_by_us()
+                        {
                             let _ = state.system_proxy.enable(state.settings.mixed_port);
                         }
                         state.refresh_api_snapshot(cx);
@@ -796,13 +854,19 @@ impl AppState {
                         }
                         cx.notify();
                     }
-                    Err((err, failing_sid)) => {
+                    Some(Err((err, failing_sid))) => {
                         if let Some(sid) = failing_sid {
                             state.try_auto_rollback_script(&sid);
                         }
                         state.emit_notify(LogLevel::Error, format!("热重载配置失败：{err}"), cx);
                         cx.notify();
                     }
+                    None => {}
+                }
+                match mode {
+                    Some(Ok(())) if state.window_visible => state.refresh_network_probes(cx),
+                    Some(Err(error)) => state.emit_notify(LogLevel::Error, error, cx),
+                    _ => {}
                 }
             });
         })
@@ -841,29 +905,15 @@ impl AppState {
         self.append_log(LogLevel::Info, format!("已切换为{label}"));
         cx.notify();
 
-        if !self.demo && self.core_state == CoreState::Running {
-            let api = self.api();
-            let rt = self.rt.clone();
-            cx.spawn(async move |this, cx: &mut AsyncApp| {
-                let res = cx
-                    .background_spawn(async move { rt.block_on(api.patch_mode(&normalized)) })
-                    .await;
-                if let Err(e) = res {
-                    let _ = this.update(cx, |s, cx| {
-                        s.emit_notify(LogLevel::Error, e, cx);
-                    });
-                } else {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(600))
-                        .await;
-                    let _ = this.update(cx, |s, cx| {
-                        if s.window_visible {
-                            s.refresh_network_probes(cx);
-                        }
-                    });
+        if !self.demo && !self.shutting_down {
+            match self.core_state {
+                CoreState::Running => {
+                    self.pending_core_update.mode = true;
+                    self.schedule_core_update(cx);
                 }
-            })
-            .detach();
+                CoreState::Starting => self.restart_core(cx),
+                _ => {}
+            }
         }
     }
 
@@ -923,7 +973,7 @@ impl AppState {
             self.settings.tun_enabled = false;
             let _ = SettingsStore::default_store().save(&self.settings);
             self.append_log(LogLevel::Info, "已关闭 TUN 模式，正在切回普通权限内核…");
-            if self.core_state == CoreState::Running {
+            if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
                 self.restart_core(cx);
             }
             cx.notify();
@@ -935,7 +985,7 @@ impl AppState {
         if already_elevated {
             self.settings.tun_enabled = true;
             let _ = SettingsStore::default_store().save(&self.settings);
-            if self.core_state == CoreState::Running {
+            if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
                 self.restart_core(cx);
             }
             cx.notify();
@@ -960,7 +1010,7 @@ impl AppState {
                     state.settings.tun_enabled = true;
                     let _ = SettingsStore::default_store().save(&state.settings);
                     state.append_log(LogLevel::Info, "Helper 服务已就绪，正在启用 TUN 模式");
-                    if state.core_state == CoreState::Running {
+                    if matches!(state.core_state, CoreState::Starting | CoreState::Running) {
                         state.restart_core(cx);
                     }
                     cx.notify();
@@ -1026,14 +1076,16 @@ impl AppState {
             let _ = SettingsStore::default_store().save(&self.settings);
         }
 
+        if !self.demo
+            && needs_restart
+            && matches!(self.core_state, CoreState::Starting | CoreState::Running)
+        {
+            self.restart_core(cx);
+        } else if needs_reload {
+            self.schedule_config_reload(cx);
+        }
         if tun_toggled {
             self.set_tun_enabled(desired_tun, cx);
-        } else if !self.demo && self.core_state == CoreState::Running {
-            if needs_restart {
-                self.restart_core(cx);
-            } else if needs_reload {
-                self.schedule_config_reload(cx);
-            }
         }
         cx.notify();
     }
@@ -1093,7 +1145,9 @@ impl AppState {
             let seed = Local::now().timestamp_subsec_millis() as i32;
             if let Some(g) = self.groups.iter_mut().find(|g| g.name == group_name) {
                 for (i, n) in g.nodes.iter_mut().enumerate() {
-                    if !n.name.eq_ignore_ascii_case("DIRECT") && !n.name.eq_ignore_ascii_case("REJECT") {
+                    if !n.name.eq_ignore_ascii_case("DIRECT")
+                        && !n.name.eq_ignore_ascii_case("REJECT")
+                    {
                         n.delay = 28 + ((seed + (i as i32) * 37) % 165).abs();
                     }
                 }
@@ -1372,7 +1426,7 @@ impl AppState {
                 self.pending_script_rollback.clear();
                 self.append_log(LogLevel::Info, format!("已切换配置为「{}」", p.name));
                 if !self.demo {
-                    if self.core_state == CoreState::Running {
+                    if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
                         self.schedule_config_reload(cx);
                     } else if self.core_state == CoreState::Stopped {
                         self.start_core(cx);
@@ -1399,7 +1453,7 @@ impl AppState {
                 if was_active && !self.demo {
                     if self.profiles.active_profile().is_some() {
                         self.schedule_config_reload(cx);
-                    } else if self.core_state == CoreState::Running {
+                    } else if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
                         self.stop_core(false, cx);
                     }
                 }
@@ -1600,7 +1654,7 @@ impl AppState {
         if !meta.is_remote() || meta.url.is_empty() {
             return;
         }
-        let before_code = self.scripts.read_content(&id).unwrap_or_default();
+        let before_code = manual.then(|| self.scripts.read_content(&id).unwrap_or_default());
         let before_sha = meta.client_sha256.clone();
         let prev_vid = meta.current_version().map(|v| v.id.clone());
 
@@ -1635,61 +1689,82 @@ impl AppState {
                 state.script_busy = false;
                 match dl {
                     Ok(out) => {
-                        let _ = state.scripts.set_remote_check_meta(
-                            &id,
-                            out.etag,
-                            out.last_modified,
-                            Some(String::new()),
-                        );
-                        if out.not_modified {
-                            if manual {
+                        let after_code = manual.then(|| out.content.clone());
+                        let not_modified = out.not_modified;
+                        match state.scripts.apply_remote_download(&meta, out, manual) {
+                            Ok(RemoteCheckResult::Updated(updated)) => {
+                                if let Some(pv) = prev_vid {
+                                    state.pending_script_rollback.insert(id.clone(), pv);
+                                }
+                                let note = format!("远程更新 {}", &updated.client_sha256[..12]);
+                                state.scripts.append_log(
+                                    ScriptLogLevel::Info,
+                                    &id,
+                                    &updated.name,
+                                    &note,
+                                );
+                                state.schedule_config_reload(cx);
+                                if let (Some(before_code), Some(after_code)) =
+                                    (before_code, after_code)
+                                {
+                                    cx.emit(AppEvent::ScriptRemoteUpdated {
+                                        script_name: updated.name,
+                                        before_sha,
+                                        after_sha: updated.client_sha256,
+                                        before_code,
+                                        after_code,
+                                    });
+                                }
+                            }
+                            Ok(RemoteCheckResult::Unchanged) if manual => {
+                                let message = if not_modified {
+                                    "已是最新版本"
+                                } else {
+                                    "内容无变化"
+                                };
                                 state.emit_notify(
                                     LogLevel::Info,
-                                    format!("脚本「{}」已是最新版本", meta.name),
+                                    format!("脚本「{}」{message}", meta.name),
                                     cx,
                                 );
                             }
-                        } else {
-                            let new_sha = nyanq_core::formatters::sha256_hex(out.content.as_bytes());
-                            let note = format!("远程更新 {}", &new_sha[..12]);
-                            match state.scripts.update_content(&id, &out.content, &note, false) {
-                                Ok((updated, changed)) => {
-                                    if changed {
-                                        if let Some(pv) = prev_vid {
-                                            state.pending_script_rollback.insert(id.clone(), pv);
-                                        }
-                                        state.scripts.append_log(
-                                            ScriptLogLevel::Info,
-                                            &id,
-                                            &updated.name,
-                                            &note,
-                                        );
-                                        state.schedule_config_reload(cx);
-                                        if manual {
-                                            cx.emit(AppEvent::ScriptRemoteUpdated {
-                                                script_name: updated.name.clone(),
-                                                before_sha,
-                                                after_sha: updated.client_sha256.clone(),
-                                                before_code,
-                                                after_code: out.content,
-                                            });
-                                        }
-                                    } else if manual {
-                                        state.emit_notify(
-                                            LogLevel::Info,
-                                            format!("脚本「{}」内容无变化", meta.name),
-                                            cx,
-                                        );
-                                    }
+                            Ok(RemoteCheckResult::Skipped) => {
+                                let message = "远程检查期间脚本版本或设置已变更，已保留当前脚本";
+                                if state.scripts.find(&id).is_some_and(|script| {
+                                    script.is_remote() && script.url == meta.url
+                                }) {
+                                    let _ = state.scripts.set_remote_check_meta(
+                                        &id,
+                                        None,
+                                        None,
+                                        Some(message.to_string()),
+                                    );
                                 }
-                                Err(e) => state.emit_notify(LogLevel::Error, e, cx),
+                                if manual {
+                                    state.emit_notify(LogLevel::Warning, message, cx);
+                                }
+                            }
+                            Ok(RemoteCheckResult::Unchanged) => {}
+                            Err(error) => {
+                                let _ = state.scripts.set_remote_check_meta(
+                                    &id,
+                                    None,
+                                    None,
+                                    Some(error.clone()),
+                                );
+                                state.emit_notify(LogLevel::Error, error, cx);
                             }
                         }
                     }
                     Err(e) => {
-                        let _ = state
-                            .scripts
-                            .set_remote_check_meta(&id, None, None, Some(e.clone()));
+                        if state.scripts.remote_check_is_current(&meta, manual) {
+                            let _ = state.scripts.set_remote_check_meta(
+                                &id,
+                                None,
+                                None,
+                                Some(e.clone()),
+                            );
+                        }
                         if manual {
                             state.emit_notify(LogLevel::Error, e, cx);
                         }
@@ -2149,7 +2224,9 @@ impl AppState {
             loop {
                 let Ok(active) = this.read_with(cx, |state, _| {
                     (!state.shutting_down
-                        && matches!(state.core_state, CoreState::Starting | CoreState::Running))
+                        && state.core_state != CoreState::Stopping
+                        && (matches!(state.core_state, CoreState::Starting | CoreState::Running)
+                            || state.process.has_pending_service_start()))
                     .then(|| {
                         (
                             state.core_operations.clone(),
@@ -2159,8 +2236,8 @@ impl AppState {
                 }) else {
                     break;
                 };
-                let sleep_ms = if proc_c.is_running()
-                    && proc_c.is_service_mode()
+                let sleep_ms = if (proc_c.is_running() && proc_c.is_service_mode()
+                    || proc_c.has_pending_service_start())
                     && let Some((operations, request)) = active
                 {
                     let p = proc_c.clone();
@@ -2325,20 +2402,76 @@ impl AppState {
         cx.emit(AppEvent::Notify { level, message });
     }
 
-    pub fn shutdown(&mut self) {
+    pub(crate) fn shutdown_in_progress(&self) -> bool {
+        self.shutting_down
+    }
+
+    pub(crate) fn request_quit(&mut self, installer: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.shutting_down {
             return;
         }
         self.shutting_down = true;
-        let request = self.core_operations.begin_lifecycle();
+        let operations = self.core_operations.clone();
+        let request = operations.begin_lifecycle();
         self.stop_traffic_stream();
-        if !self.demo {
-            if self.system_proxy.applied_by_us() {
-                let _ = self.system_proxy.disable();
+        let demo = self.demo;
+        let process = self.process.clone();
+        let proxy = self.system_proxy.clone();
+        let proxy_port = self.settings.mixed_port;
+        let resume_running = self.core_state == CoreState::Running;
+        self.core_state = CoreState::Stopping;
+        cx.notify();
+
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let cleaned = cx
+                .background_spawn(async move {
+                    if !demo {
+                        operations
+                            .run(request, || {
+                                let had_proxy = proxy.applied_by_us();
+                                if had_proxy {
+                                    proxy.disable()?;
+                                }
+                                if !process.stop_and_wait(4000) {
+                                    if had_proxy && process.is_running() {
+                                        proxy.enable(proxy_port)?;
+                                    }
+                                    return Err(
+                                        "未能确认 Mihomo 已停止，请稍后重试退出".to_string()
+                                    );
+                                }
+                                Ok(())
+                            })
+                            .ok_or_else(|| "退出请求已过期".to_string())??;
+                    }
+                    if let Some(path) = installer {
+                        UpdateChecker::launch_installer(&path)?;
+                    }
+                    Ok::<_, String>(())
+                })
+                .await;
+            match cleaned {
+                Ok(()) => cx.update(|cx| cx.quit()),
+                Err(error) => {
+                    let _ = this.update(cx, |state, cx| {
+                        state.shutting_down = false;
+                        state.core_state = if state.process.is_running() && resume_running {
+                            state.start_traffic_stream();
+                            CoreState::Running
+                        } else if state.process.is_running()
+                            || state.process.has_pending_service_start()
+                        {
+                            CoreState::Failed
+                        } else {
+                            CoreState::Stopped
+                        };
+                        state.emit_notify(LogLevel::Error, error, cx);
+                        cx.notify();
+                    });
+                }
             }
-            self.core_operations
-                .run(request, || self.process.stop_and_wait(4000));
-        }
+        })
+        .detach();
     }
 
     // =========================================================================
@@ -2507,7 +2640,44 @@ impl AppState {
 
 impl Drop for AppState {
     fn drop(&mut self) {
-        self.shutdown();
+        self.core_operations.begin_lifecycle();
+        self.stop_traffic_stream();
+    }
+}
+
+#[cfg(test)]
+mod core_state_tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn controller_changes_invalidate_start_and_mode_changes_keep_the_pending_reload(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path().to_path_buf());
+        AppPaths::ensure_directories().unwrap();
+        let entity = cx.new(|cx| AppState::new(false, true, cx));
+        entity.update(cx, |state, cx| {
+            state.core_state = CoreState::Starting;
+            let old_start = state.core_operations.begin_lifecycle();
+            let mut settings = state.settings.clone();
+            settings.controller_port = settings.controller_port.saturating_add(1);
+            let port = settings.controller_port;
+            state.update_settings(settings, cx);
+            assert_eq!(state.settings.controller_port, port);
+            assert_eq!(state.core_state, CoreState::Stopping);
+            assert!(!state.core_operations.is_current(old_start));
+
+            state.core_state = CoreState::Running;
+            state.schedule_config_reload(cx);
+            state.set_mode("global", cx);
+            assert!(state.pending_core_update.reload);
+            assert!(state.pending_core_update.mode);
+            assert_eq!(state.settings.mode, "global");
+        });
+        drop(entity);
+        AppPaths::clear_data_dir_override();
     }
 }
 

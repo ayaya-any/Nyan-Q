@@ -1,3 +1,4 @@
+use crate::downloader::ScriptDownloadOutcome;
 use crate::types::{
     CATALOG_VERSION, MAX_SCRIPT_SIZE, MAX_VERSIONS, ScriptBinding, ScriptLogEntry, ScriptLogLevel,
     ScriptMetadata, ScriptScope, ScriptSettings, ScriptSourceKind, ScriptStep, ScriptVersion,
@@ -12,6 +13,33 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
+
+pub enum RemoteCheckResult {
+    Skipped,
+    Unchanged,
+    Updated(ScriptMetadata),
+}
+
+struct RemoteCheckMetadata {
+    etag: Option<String>,
+    last_modified: Option<String>,
+    error: Option<String>,
+}
+
+impl RemoteCheckMetadata {
+    fn apply(self, script: &mut ScriptMetadata) {
+        script.last_checked_at = Some(Utc::now());
+        if let Some(etag) = self.etag {
+            script.etag = etag;
+        }
+        if let Some(last_modified) = self.last_modified {
+            script.last_modified = last_modified;
+        }
+        if let Some(error) = self.error {
+            script.last_error = error;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ScriptsCatalog {
@@ -375,6 +403,17 @@ impl ScriptRepository {
         note: &str,
         clear_http_cache: bool,
     ) -> Result<(ScriptMetadata, bool), String> {
+        self.update_content_inner(id, content, note, clear_http_cache, None)
+    }
+
+    fn update_content_inner(
+        &mut self,
+        id: &str,
+        content: &str,
+        note: &str,
+        clear_http_cache: bool,
+        remote_check: Option<RemoteCheckMetadata>,
+    ) -> Result<(ScriptMetadata, bool), String> {
         let bytes = content.as_bytes();
         if bytes.is_empty() {
             return Err("脚本内容不能为空".to_string());
@@ -387,6 +426,9 @@ impl ScriptRepository {
             return Err("未找到指定脚本".to_string());
         };
         if self.scripts[idx].client_sha256 == sha {
+            if let Some(check) = remote_check {
+                self.commit_remote_metadata(id, check)?;
+            }
             return Ok((self.scripts[idx].clone(), false));
         }
 
@@ -395,8 +437,7 @@ impl ScriptRepository {
         let version_id = self.next_version_id(id, &sha);
         let version_path = self.script_version_path(id, &version_id);
 
-        write_file_atomic(&version_path, bytes)
-            .map_err(|e| format!("写入脚本版本失败：{e}"))?;
+        write_file_atomic(&version_path, bytes).map_err(|e| format!("写入脚本版本失败：{e}"))?;
         if let Err(e) = write_file_atomic(&content_path, bytes) {
             let _ = std::fs::remove_file(&version_path);
             return Err(format!("写入脚本文件失败：{e}"));
@@ -413,6 +454,9 @@ impl ScriptRepository {
             if clear_http_cache && meta.is_remote() {
                 meta.etag.clear();
                 meta.last_modified.clear();
+            }
+            if let Some(check) = remote_check {
+                check.apply(meta);
             }
             for v in &mut meta.versions {
                 v.current = false;
@@ -535,20 +579,88 @@ impl ScriptRepository {
         last_modified: Option<String>,
         last_error: Option<String>,
     ) -> Result<(), String> {
-        let Some(s) = self.scripts.iter_mut().find(|s| s.id == id) else {
+        self.commit_remote_metadata(
+            id,
+            RemoteCheckMetadata {
+                etag,
+                last_modified,
+                error: last_error,
+            },
+        )
+    }
+
+    fn commit_remote_metadata(
+        &mut self,
+        id: &str,
+        check: RemoteCheckMetadata,
+    ) -> Result<(), String> {
+        let Some(index) = self.scripts.iter().position(|s| s.id == id) else {
             return Err("未找到指定脚本".to_string());
         };
-        s.last_checked_at = Some(Utc::now());
-        if let Some(e) = etag {
-            s.etag = e;
+        let before = self.scripts[index].clone();
+        check.apply(&mut self.scripts[index]);
+        if let Err(error) = self.save_catalog() {
+            self.scripts[index] = before;
+            return Err(error);
         }
-        if let Some(lm) = last_modified {
-            s.last_modified = lm;
+        Ok(())
+    }
+
+    pub fn remote_check_is_current(&self, before: &ScriptMetadata, manual: bool) -> bool {
+        self.find(&before.id).is_some_and(|current| {
+            current.is_remote()
+                && current.url == before.url
+                && current.client_sha256 == before.client_sha256
+                && current.current_version().map(|v| &v.id)
+                    == before.current_version().map(|v| &v.id)
+                && (manual
+                    || (self.settings.auto_update_enabled
+                        && current.enabled
+                        && current.auto_update))
+        })
+    }
+
+    pub fn apply_remote_download(
+        &mut self,
+        before: &ScriptMetadata,
+        response: ScriptDownloadOutcome,
+        manual: bool,
+    ) -> Result<RemoteCheckResult, String> {
+        if !self.remote_check_is_current(before, manual) {
+            return Ok(RemoteCheckResult::Skipped);
         }
-        if let Some(err) = last_error {
-            s.last_error = err;
+        let ScriptDownloadOutcome {
+            not_modified,
+            content,
+            etag,
+            last_modified,
+        } = response;
+        let check = RemoteCheckMetadata {
+            etag: if not_modified {
+                etag
+            } else {
+                Some(etag.unwrap_or_default())
+            },
+            last_modified: if not_modified {
+                last_modified
+            } else {
+                Some(last_modified.unwrap_or_default())
+            },
+            error: Some(String::new()),
+        };
+        if not_modified {
+            self.commit_remote_metadata(&before.id, check)?;
+            return Ok(RemoteCheckResult::Unchanged);
         }
-        self.save_catalog()
+        let hash = sha256_hex(content.as_bytes());
+        let note = format!("远程更新 {}", &hash[..12]);
+        let (updated, changed) =
+            self.update_content_inner(&before.id, &content, &note, false, Some(check))?;
+        Ok(if changed {
+            RemoteCheckResult::Updated(updated)
+        } else {
+            RemoteCheckResult::Unchanged
+        })
     }
 
     pub fn move_script(&mut self, id: &str, delta: i32) -> Result<bool, String> {
@@ -873,6 +985,94 @@ fn auto_update_selects_only_due_enabled_remote_scripts_and_rechecks_after_interv
     assert_eq!(
         repo.next_due_update(now + TimeDelta::hours(1)).unwrap().id,
         "recent"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn downloaded_script_cannot_replace_a_new_local_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = ScriptRepository::open(dir.path());
+    let requested = repo
+        .create_script(
+            "Remote",
+            "old script",
+            ScriptSourceKind::Remote,
+            "",
+            "https://example.test/script.js",
+            true,
+            "old-tag",
+            "old-date",
+        )
+        .unwrap();
+    repo.update_content(&requested.id, "local edit", "manual", true)
+        .unwrap();
+
+    let downloaded = ScriptDownloadOutcome {
+        not_modified: false,
+        content: "new remote script".into(),
+        etag: Some("new-tag".into()),
+        last_modified: Some("new-date".into()),
+    };
+    assert!(matches!(
+        repo.apply_remote_download(&requested, downloaded, true)
+            .unwrap(),
+        RemoteCheckResult::Skipped
+    ));
+    assert_eq!(repo.read_content(&requested.id).unwrap(), "local edit");
+    assert!(repo.find(&requested.id).unwrap().etag.is_empty());
+}
+
+#[cfg(windows)]
+#[cfg(test)]
+#[test]
+fn remote_contents_and_validators_commit_together() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = ScriptRepository::open(dir.path());
+    let original = repo
+        .create_script(
+            "Remote",
+            "old script",
+            ScriptSourceKind::Remote,
+            "",
+            "https://example.test/script.js",
+            true,
+            "old-tag",
+            "old-date",
+        )
+        .unwrap();
+    let downloaded = ScriptDownloadOutcome {
+        not_modified: false,
+        content: "new remote script".into(),
+        etag: Some("new-tag".into()),
+        last_modified: Some("new-date".into()),
+    };
+    let lock = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(repo.catalog_path())
+        .unwrap();
+    assert!(
+        repo.apply_remote_download(&original, downloaded.clone(), true)
+            .is_err()
+    );
+    assert_eq!(repo.find(&original.id).unwrap(), &original);
+    assert_eq!(repo.read_content(&original.id).unwrap(), "old script");
+    drop(lock);
+
+    assert!(matches!(
+        repo.apply_remote_download(&original, downloaded, true)
+            .unwrap(),
+        RemoteCheckResult::Updated(_)
+    ));
+    let reopened = ScriptRepository::open(dir.path());
+    assert_eq!(reopened.find(&original.id).unwrap().etag, "new-tag");
+    assert_eq!(
+        reopened.read_content(&original.id).unwrap(),
+        "new remote script"
     );
 }
 

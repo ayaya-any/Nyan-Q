@@ -21,7 +21,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 #[test]
 #[ignore = "requires an interactive Windows desktop and creates a temporary tray icon"]
-fn close_hides_the_window_and_a_second_launch_restores_it() {
+fn close_hides_the_window_second_launch_restores_it_and_normal_close_quits() {
     let data_dir = tempfile::tempdir().expect("create isolated Nyan-Q data directory");
     AppPaths::set_data_dir_override(data_dir.path());
     let result = Rc::new(RefCell::new(None));
@@ -64,7 +64,12 @@ fn close_hides_the_window_and_a_second_launch_restores_it() {
                     Ok((handle, _)) => check_close_and_reopen(handle, app, cx).await,
                     Err(error) => Err(error),
                 };
+                let quit_requested = outcome.is_ok();
                 *test_result.borrow_mut() = Some(outcome);
+                if quit_requested {
+                    cx.background_executor().timer(Duration::from_secs(5)).await;
+                    *test_result.borrow_mut() = Some(Err(anyhow::anyhow!("normal close did not quit")));
+                }
                 cx.update(|cx| cx.quit());
             })
             .detach();
@@ -133,6 +138,11 @@ async fn check_close_and_reopen(
             ensure!(
                 cx.update(|cx| app.read(cx).window_visible),
                 "foreground polling did not resume"
+            );
+            app.update(cx, |state, _| state.settings.close_to_tray = false);
+            ensure!(
+                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } != 0,
+                "could not request close with close-to-tray disabled"
             );
             return Ok(());
         }

@@ -13,6 +13,22 @@ struct ProxySnapshot {
     override_list: String,
 }
 
+impl ProxySnapshot {
+    fn original_after_success(mut self) -> Self {
+        // Keep the crash-recovery policy for the eventual disable. A failed enable restores
+        // the exact values seen before the attempt.
+        if self.enable != 0 && is_loopback_proxy(&self.server) {
+            self.enable_exists = true;
+            self.enable = 0;
+            self.server_exists = false;
+            self.server.clear();
+            self.override_exists = false;
+            self.override_list.clear();
+        }
+        self
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     applied_by_us: bool,
@@ -20,6 +36,33 @@ struct Inner {
 }
 
 impl Inner {
+    fn apply(
+        &mut self,
+        before_attempt: ProxySnapshot,
+        apply: impl FnOnce() -> Result<(), String>,
+        restore: impl FnOnce(&ProxySnapshot) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Err(error) = apply() {
+            return match restore(&before_attempt) {
+                Ok(()) => Err(error),
+                Err(recovery) => {
+                    if !self.applied_by_us {
+                        self.snapshot = before_attempt;
+                    }
+                    self.applied_by_us = true;
+                    Err(format!(
+                        "{error}。恢复系统代理失败，将保留原设置以供重试：{recovery}"
+                    ))
+                }
+            };
+        }
+        if !self.applied_by_us {
+            self.snapshot = before_attempt.original_after_success();
+        }
+        self.applied_by_us = true;
+        Ok(())
+    }
+
     fn restore(
         &mut self,
         restore: impl FnOnce(&ProxySnapshot) -> Result<(), String>,
@@ -50,12 +93,12 @@ impl SystemProxy {
             .inner
             .lock()
             .map_err(|_| "系统代理锁状态异常".to_string())?;
-        if !inner.snapshot.captured {
-            inner.snapshot = capture_original();
-        }
-        apply_system_proxy(port)?;
-        inner.applied_by_us = true;
-        Ok(())
+        let before_attempt = capture_proxy_settings()?;
+        inner.apply(
+            before_attempt,
+            || apply_system_proxy(port),
+            restore_snapshot,
+        )
     }
 
     pub fn disable(&self) -> Result<(), String> {
@@ -194,7 +237,7 @@ fn reg_read_string(hkey: windows_sys::Win32::System::Registry::HKEY, name: &str)
 }
 
 #[cfg(windows)]
-fn capture_original() -> ProxySnapshot {
+fn capture_proxy_settings() -> Result<ProxySnapshot, String> {
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
     };
@@ -211,10 +254,7 @@ fn capture_original() -> ProxySnapshot {
         )
     };
     if rc != 0 {
-        return ProxySnapshot {
-            captured: true,
-            ..Default::default()
-        };
+        return Err(format!("无法读取系统代理注册表项（错误码 {rc}）"));
     }
 
     let enable = reg_read_dword(hkey, "ProxyEnable");
@@ -224,7 +264,7 @@ fn capture_original() -> ProxySnapshot {
         RegCloseKey(hkey);
     }
 
-    let mut snap = ProxySnapshot {
+    Ok(ProxySnapshot {
         captured: true,
         enable_exists: enable.is_some(),
         enable: enable.unwrap_or(0),
@@ -232,19 +272,7 @@ fn capture_original() -> ProxySnapshot {
         server: server.unwrap_or_default(),
         override_exists: override_list.is_some(),
         override_list: override_list.unwrap_or_default(),
-    };
-
-    // Crash leftover guard: if previous run left loopback proxy active, treat original as disabled.
-    if snap.enable != 0 && is_loopback_proxy(&snap.server) {
-        snap.enable_exists = true;
-        snap.enable = 0;
-        snap.server_exists = false;
-        snap.server.clear();
-        snap.override_exists = false;
-        snap.override_list.clear();
-    }
-
-    snap
+    })
 }
 
 #[cfg(windows)]
@@ -399,11 +427,11 @@ fn restore_snapshot(snap: &ProxySnapshot) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn capture_original() -> ProxySnapshot {
-    ProxySnapshot {
+fn capture_proxy_settings() -> Result<ProxySnapshot, String> {
+    Ok(ProxySnapshot {
         captured: true,
         ..Default::default()
-    }
+    })
 }
 
 #[cfg(not(windows))]
@@ -445,5 +473,70 @@ mod tests {
             .unwrap();
         assert!(!active.applied_by_us);
         assert!(!active.snapshot.captured);
+    }
+
+    #[test]
+    fn first_enable_rolls_back_partial_application_and_retries_failed_restore() {
+        let mut state = Inner::default();
+        let original = ProxySnapshot {
+            captured: true,
+            server: "original:3128".into(),
+            ..Default::default()
+        };
+        let apply = || Err("failed to write ProxyServer".to_string());
+        assert!(
+            state
+                .apply(original.clone(), apply, |snapshot| {
+                    assert_eq!(snapshot.server, "original:3128");
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!state.applied_by_us);
+
+        assert!(
+            state
+                .apply(original, apply, |_| Err("registry busy".into()))
+                .is_err()
+        );
+        assert!(state.applied_by_us);
+        state
+            .restore(|snapshot| {
+                assert_eq!(snapshot.server, "original:3128");
+                Ok(())
+            })
+            .unwrap();
+        assert!(!state.applied_by_us);
+    }
+
+    #[test]
+    fn failed_port_change_restores_the_live_proxy_and_preserves_the_original() {
+        let mut state = Inner {
+            applied_by_us: true,
+            snapshot: ProxySnapshot {
+                captured: true,
+                server: "original:3128".into(),
+                ..Default::default()
+            },
+        };
+        let current = ProxySnapshot {
+            captured: true,
+            server: "127.0.0.1:7890".into(),
+            ..Default::default()
+        };
+        assert!(
+            state
+                .apply(
+                    current,
+                    || Err("failed to write ProxyOverride".into()),
+                    |snapshot| {
+                        assert_eq!(snapshot.server, "127.0.0.1:7890");
+                        Ok(())
+                    }
+                )
+                .is_err()
+        );
+        assert!(state.applied_by_us);
+        assert_eq!(state.snapshot.server, "original:3128");
     }
 }

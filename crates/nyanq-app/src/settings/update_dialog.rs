@@ -106,24 +106,12 @@ pub fn open_update_dialog(
                         "打开所在文件夹"
                     })
                     .on_click(move |_, _, cx| {
-                        let path = Path::new(&fp);
-                        let res = if inst {
-                            UpdateChecker::launch_installer(path)
-                        } else {
-                            UpdateChecker::reveal_in_explorer(path)
-                        };
-                        match res {
-                            Ok(()) => {
-                                if inst {
-                                    app_launch.update(cx, |s, _| s.shutdown());
-                                    cx.quit();
-                                }
-                            }
-                            Err(e) => {
-                                app_launch.update(cx, |s, cx| {
-                                    s.emit_notify(LogLevel::Error, e, cx)
-                                });
-                            }
+                        if inst {
+                            app_launch.update(cx, |s, cx| {
+                                s.request_quit(Some(Path::new(&fp).to_path_buf()), cx)
+                            });
+                        } else if let Err(e) = UpdateChecker::reveal_in_explorer(Path::new(&fp)) {
+                            app_launch.update(cx, |s, cx| s.emit_notify(LogLevel::Error, e, cx));
                         }
                     })
                     .into_any_element()

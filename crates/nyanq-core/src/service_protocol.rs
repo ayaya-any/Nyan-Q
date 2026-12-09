@@ -102,9 +102,17 @@ pub enum ServiceRequest {
         #[serde(rename = "controllerPort")]
         controller_port: u16,
         secret: String,
+        #[serde(rename = "startId", default, skip_serializing_if = "Option::is_none")]
+        start_id: Option<String>,
         token: String,
     },
     Stop {
+        token: String,
+    },
+    #[serde(rename = "stopOwned")]
+    StopOwned {
+        #[serde(rename = "startId")]
+        start_id: String,
         token: String,
     },
     Status {
@@ -122,6 +130,10 @@ pub struct ServiceStatus {
     pub memory_valid: bool,
     pub logs: Vec<String>,
     pub next: u64,
+    #[serde(default)]
+    pub tracks_starts: bool,
+    #[serde(default)]
+    pub start_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,12 +150,24 @@ pub struct ServiceResponse {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<u64>,
-    #[serde(rename = "memoryValid", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "memoryValid",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub memory_valid: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logs: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<u64>,
+    #[serde(
+        rename = "tracksStarts",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tracks_starts: Option<bool>,
+    #[serde(rename = "startId", default, skip_serializing_if = "Option::is_none")]
+    pub start_id: Option<String>,
 }
 
 impl ServiceResponse {
@@ -159,6 +183,8 @@ impl ServiceResponse {
             memory_valid: None,
             logs: None,
             next: None,
+            tracks_starts: None,
+            start_id: None,
         }
     }
 
@@ -174,6 +200,8 @@ impl ServiceResponse {
             memory_valid: None,
             logs: None,
             next: None,
+            tracks_starts: None,
+            start_id: None,
         }
     }
 }
@@ -241,6 +269,16 @@ impl ServiceClient {
         controller_port: u16,
         secret: &str,
     ) -> Result<(), String> {
+        Self::start_instance(config_path, data_dir, controller_port, secret, None)
+    }
+
+    pub(crate) fn start_instance(
+        config_path: &Path,
+        data_dir: &Path,
+        controller_port: u16,
+        secret: &str,
+        start_id: Option<&str>,
+    ) -> Result<(), String> {
         let config = config_path.to_string_lossy().into_owned();
         let data = data_dir.to_string_lossy().into_owned();
         let secret = secret.to_string();
@@ -249,6 +287,7 @@ impl ServiceClient {
             data: data.clone(),
             controller_port,
             secret: secret.clone(),
+            start_id: start_id.map(str::to_owned),
             token,
         })?;
         Ok(())
@@ -256,6 +295,14 @@ impl ServiceClient {
 
     pub fn stop() -> Result<(), String> {
         Self::request_with_retry("stop", 7000, 1, |token| ServiceRequest::Stop { token })?;
+        Ok(())
+    }
+
+    pub(crate) fn stop_owned(start_id: &str) -> Result<(), String> {
+        Self::request_with_retry("stopOwned", 7000, 1, |token| ServiceRequest::StopOwned {
+            start_id: start_id.to_owned(),
+            token,
+        })?;
         Ok(())
     }
 
@@ -275,6 +322,8 @@ impl ServiceClient {
             memory_valid: resp.memory_valid.unwrap_or(false),
             logs: resp.logs.unwrap_or_default(),
             next: resp.next.unwrap_or(since),
+            tracks_starts: resp.tracks_starts.unwrap_or(false),
+            start_id: resp.start_id,
         })
     }
 

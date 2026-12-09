@@ -52,10 +52,98 @@ struct Inner {
     service_failures: u32,
     service_last_warn: Option<Instant>,
     helper_reported_stopped: bool,
+    service_run: Option<ServiceRun>,
     controller_port: u16,
     secret: String,
     log_cb: Option<LogCallback>,
     exit_cb: Option<Arc<dyn Fn(ProcessExitReason) + Send + Sync>>,
+}
+
+#[derive(Clone)]
+enum ServiceRun {
+    Tracked(String),
+    Legacy {
+        previous_pid: u32,
+        acknowledged: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StartObservation {
+    Owned,
+    Absent,
+    Unverified,
+}
+
+impl ServiceRun {
+    fn observe(
+        &self,
+        status: &crate::service_protocol::ServiceStatus,
+        verify_controller: impl FnOnce() -> bool,
+    ) -> StartObservation {
+        if !status.running {
+            return StartObservation::Absent;
+        }
+        match self {
+            Self::Tracked(id) if status.start_id.as_ref() == Some(id) => StartObservation::Owned,
+            Self::Tracked(_) => StartObservation::Absent,
+            Self::Legacy { previous_pid, .. } if status.pid != 0 && status.pid == *previous_pid => {
+                StartObservation::Absent
+            }
+            Self::Legacy { .. } if status.pid != 0 && verify_controller() => {
+                StartObservation::Owned
+            }
+            Self::Legacy { .. } => StartObservation::Unverified,
+        }
+    }
+}
+
+#[cfg(test)]
+mod service_run_tests {
+    use super::*;
+    use crate::service_protocol::ServiceStatus;
+
+    #[test]
+    fn a_lost_start_response_only_adopts_the_matching_service_instance() {
+        let request = ServiceRun::Tracked("this-start".to_string());
+        let mut status = ServiceStatus {
+            running: true,
+            pid: 42,
+            start_id: Some("other-start".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            request.observe(&status, || panic!("tracked starts use the Helper identity")),
+            StartObservation::Absent
+        );
+        status.start_id = Some("this-start".into());
+        assert_eq!(
+            request.observe(&status, || panic!("tracked starts use the Helper identity")),
+            StartObservation::Owned
+        );
+        status.running = false;
+        assert_eq!(request.observe(&status, || false), StartObservation::Absent);
+    }
+
+    #[test]
+    fn a_legacy_helper_requires_a_new_pid_and_the_expected_controller() {
+        let request = ServiceRun::Legacy {
+            previous_pid: 21,
+            acknowledged: false,
+        };
+        let mut status = ServiceStatus {
+            running: true,
+            pid: 21,
+            ..Default::default()
+        };
+        assert_eq!(request.observe(&status, || true), StartObservation::Absent);
+        status.pid = 42;
+        assert_eq!(
+            request.observe(&status, || false),
+            StartObservation::Unverified
+        );
+        assert_eq!(request.observe(&status, || true), StartObservation::Owned);
+    }
 }
 
 impl Default for MihomoProcess {
@@ -77,6 +165,7 @@ impl MihomoProcess {
                 service_failures: 0,
                 service_last_warn: None,
                 helper_reported_stopped: false,
+                service_run: None,
                 controller_port: 9090,
                 secret: String::new(),
                 log_cb: None,
@@ -108,6 +197,10 @@ impl MihomoProcess {
 
     pub fn is_service_mode(&self) -> bool {
         self.service_mode.load(Ordering::SeqCst)
+    }
+
+    pub fn has_pending_service_start(&self) -> bool {
+        !self.is_running() && self.inner.lock().is_ok_and(|state| state.service_run.is_some())
     }
 
     pub fn pid(&self) -> u32 {
@@ -257,7 +350,15 @@ impl MihomoProcess {
         }
         self.stopping.store(false, Ordering::SeqCst);
 
-        ServiceClient::start(config_path, data_dir, controller_port, secret)?;
+        let before = ServiceClient::status(0)?;
+        let service_run = if before.tracks_starts {
+            ServiceRun::Tracked(uuid::Uuid::new_v4().simple().to_string())
+        } else {
+            ServiceRun::Legacy {
+                previous_pid: before.pid,
+                acknowledged: false,
+            }
+        };
 
         {
             let mut g = self
@@ -268,6 +369,7 @@ impl MihomoProcess {
             g.service_failures = 0;
             g.service_last_warn = None;
             g.helper_reported_stopped = false;
+            g.service_run = Some(service_run.clone());
             g.controller_port = controller_port;
             g.secret = secret.to_string();
             #[cfg(windows)]
@@ -278,16 +380,57 @@ impl MihomoProcess {
         self.pid.store(0, Ordering::SeqCst);
         self.service_memory.store(0, Ordering::SeqCst);
         self.service_memory_valid.store(false, Ordering::SeqCst);
+
+        let start_id = match &service_run {
+            ServiceRun::Tracked(id) => Some(id.as_str()),
+            ServiceRun::Legacy { .. } => None,
+        };
+        match ServiceClient::start_instance(
+            config_path,
+            data_dir,
+            controller_port,
+            secret,
+            start_id,
+        ) {
+            Ok(()) => {}
+            Err(error) => {
+                match ServiceClient::status(0).map(|status| {
+                    service_run.observe(&status, || {
+                        !secret.is_empty() && probe_controller_sync(controller_port, secret)
+                    })
+                }) {
+                    Ok(StartObservation::Owned) => {}
+                    Ok(StartObservation::Absent) => {
+                        self.clear_service_run();
+                        return Err(error);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "{error}。Helper 启动结果待确认，将继续检查并清理本次实例"
+                        ));
+                    }
+                }
+            }
+        }
+        if let Ok(mut g) = self.inner.lock()
+            && let Some(ServiceRun::Legacy { acknowledged, .. }) = &mut g.service_run
+        {
+            *acknowledged = true;
+        }
         self.running.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     /// Performs one Helper service poll tick. Returns recommended delay in ms before next poll.
     pub fn poll_service_tick(&self) -> u64 {
+        if self.has_pending_service_start() {
+            self.stop_and_wait(4000);
+            return 1000;
+        }
         if !self.is_running() || !self.is_service_mode() {
             return 1000;
         }
-        let (since, port, secret, log_cb, exit_cb) = {
+        let (since, port, secret, log_cb, exit_cb, service_run) = {
             let Ok(g) = self.inner.lock() else {
                 return 1000;
             };
@@ -297,11 +440,24 @@ impl MihomoProcess {
                 g.secret.clone(),
                 g.log_cb.clone(),
                 g.exit_cb.clone(),
+                g.service_run.clone(),
             )
         };
 
         match ServiceClient::status(since) {
             Ok(status) => {
+                if let Some(ServiceRun::Tracked(id)) = service_run
+                    && status.running
+                    && status.start_id.as_ref() != Some(&id)
+                {
+                    self.clear_service_run();
+                    if let Some(cb) = exit_cb {
+                        cb(ProcessExitReason::Crashed(
+                            "Helper 已切换到另一个 Mihomo 实例".to_string(),
+                        ));
+                    }
+                    return 1000;
+                }
                 let mut prev_failures = 0;
                 {
                     if let Ok(mut g) = self.inner.lock() {
@@ -407,21 +563,39 @@ impl MihomoProcess {
     }
 
     pub fn stop_and_wait(&self, timeout_ms: u64) -> bool {
-        if !self.is_running() {
+        let Ok(state) = self.inner.lock() else {
+            return false;
+        };
+        let owned_service = state.service_run.clone();
+        let port = state.controller_port;
+        let secret = state.secret.clone();
+        drop(state);
+        if !self.is_running() && owned_service.is_none() {
             return true;
         }
         self.stopping.store(true, Ordering::SeqCst);
 
-        if self.is_service_mode() {
-            match ServiceClient::stop() {
-                Ok(()) => {
-                    self.running.store(false, Ordering::SeqCst);
-                    self.pid.store(0, Ordering::SeqCst);
-                    self.service_memory_valid.store(false, Ordering::SeqCst);
-                    #[cfg(windows)]
-                    if let Ok(mut g) = self.inner.lock() {
-                        close_handle_if_valid(&mut g.watched_service_pid_handle);
+        if let Some(instance) = owned_service {
+            let result = match &instance {
+                ServiceRun::Tracked(id) => ServiceClient::stop_owned(id),
+                ServiceRun::Legacy {
+                    acknowledged: true, ..
+                } => ServiceClient::stop(),
+                ServiceRun::Legacy { .. } => ServiceClient::status(0).and_then(|status| {
+                    match instance.observe(&status, || {
+                        !secret.is_empty() && probe_controller_sync(port, &secret)
+                    }) {
+                        StartObservation::Owned => ServiceClient::stop(),
+                        StartObservation::Absent => Ok(()),
+                        StartObservation::Unverified => {
+                            Err("旧版 Helper 尚未确认本次启动的实例".into())
+                        }
                     }
+                }),
+            };
+            match result {
+                Ok(()) => {
+                    self.clear_service_run();
                     return true;
                 }
                 Err(_) => {
@@ -474,6 +648,17 @@ impl MihomoProcess {
         self.running.store(false, Ordering::SeqCst);
         self.pid.store(0, Ordering::SeqCst);
         true
+    }
+
+    fn clear_service_run(&self) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.service_run = None;
+            #[cfg(windows)]
+            close_handle_if_valid(&mut state.watched_service_pid_handle);
+        }
+        self.pid.store(0, Ordering::SeqCst);
+        self.service_memory_valid.store(false, Ordering::SeqCst);
+        self.running.store(false, Ordering::SeqCst);
     }
 }
 

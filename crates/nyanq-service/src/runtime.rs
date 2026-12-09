@@ -14,10 +14,12 @@ struct RuntimeState {
     log_base: u64,
     last_error: String,
     runtime_dir: Option<PathBuf>,
+    start_id: Option<String>,
 }
 
 pub struct ServiceRuntime {
     process: MihomoProcess,
+    commands: Mutex<()>,
     state: Arc<Mutex<RuntimeState>>,
 }
 
@@ -34,6 +36,7 @@ impl ServiceRuntime {
             log_base: 0,
             last_error: String::new(),
             runtime_dir: None,
+            start_id: None,
         }));
 
         let process = MihomoProcess::new();
@@ -63,7 +66,11 @@ impl ServiceRuntime {
             );
         }
 
-        Self { process, state }
+        Self {
+            process,
+            commands: Mutex::new(()),
+            state,
+        }
     }
 
     pub fn start(
@@ -72,20 +79,19 @@ impl ServiceRuntime {
         data_dir_raw: &str,
         controller_port: u16,
         secret: &str,
+        start_id: Option<String>,
     ) -> Result<(), String> {
+        let _command = self.commands.lock().map_err(|_| "Helper 内核命令锁异常")?;
         let (canonical_config, canonical_data) =
             validate_start_paths(config_path_raw, data_dir_raw, controller_port)?;
 
         let core_exe = service_core_exe_path();
         if !core_exe.is_file() {
-            return Err(format!(
-                "Helper 未找到受信任内核：{}",
-                core_exe.display()
-            ));
+            return Err(format!("Helper 未找到受信任内核：{}", core_exe.display()));
         }
 
-        if self.process.is_running() {
-            self.process.stop_and_wait(4000);
+        if self.process.is_running() && !self.process.stop_and_wait(4000) {
+            return Err("未能停止上一个 Mihomo 内核".to_string());
         }
 
         let rt_dir = canonical_data.join("runtime");
@@ -115,13 +121,40 @@ impl ServiceRuntime {
             controller_port,
             secret,
         )?;
+        self.state
+            .lock()
+            .map_err(|_| "Helper 内核状态锁异常")?
+            .start_id = start_id;
         Ok(())
     }
 
     pub fn stop(&self) -> Result<(), String> {
-        self.process.stop_and_wait(5000);
+        let _command = self.commands.lock().map_err(|_| "Helper 内核命令锁异常")?;
+        self.stop_process()
+    }
+
+    fn stop_process(&self) -> Result<(), String> {
+        if !self.process.stop_and_wait(5000) {
+            return Err("未能确认 Mihomo 内核已停止".to_string());
+        }
         if let Ok(mut g) = self.state.lock() {
             g.runtime_dir = None;
+            g.start_id = None;
+        }
+        Ok(())
+    }
+
+    pub fn stop_owned(&self, start_id: &str) -> Result<(), String> {
+        let _command = self.commands.lock().map_err(|_| "Helper 内核命令锁异常")?;
+        let matches = self
+            .state
+            .lock()
+            .map_err(|_| "Helper 内核状态锁异常")?
+            .start_id
+            .as_deref()
+            == Some(start_id);
+        if matches {
+            self.stop_process()?;
         }
         Ok(())
     }
@@ -130,7 +163,7 @@ impl ServiceRuntime {
         let running = self.process.is_running();
         let pid = self.process.pid();
         let mem = self.process.working_set_bytes();
-        let (logs, next, error) = match self.state.lock() {
+        let (logs, next, error, start_id) = match self.state.lock() {
             Ok(g) => {
                 let start_idx = if since <= g.log_base {
                     0
@@ -139,9 +172,14 @@ impl ServiceRuntime {
                 };
                 let slice: Vec<String> = g.logs.iter().skip(start_idx).cloned().collect();
                 let next = g.log_base.saturating_add(g.logs.len() as u64);
-                (slice, next, g.last_error.clone())
+                (
+                    slice,
+                    next,
+                    g.last_error.clone(),
+                    g.start_id.clone().filter(|_| running),
+                )
             }
-            Err(_) => (Vec::new(), since, String::new()),
+            Err(_) => (Vec::new(), since, String::new(), None),
         };
 
         ServiceStatus {
@@ -152,8 +190,26 @@ impl ServiceRuntime {
             memory_valid: mem.is_some(),
             logs,
             next,
+            tracks_starts: true,
+            start_id,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stopping_a_lost_start_cannot_clear_a_different_helper_instance() {
+    let runtime = ServiceRuntime::new();
+    runtime.state.lock().unwrap().start_id = Some("second-start".into());
+
+    runtime.stop_owned("first-start").unwrap();
+    assert_eq!(
+        runtime.state.lock().unwrap().start_id.as_deref(),
+        Some("second-start")
+    );
+    runtime.stop_owned("second-start").unwrap();
+    assert!(runtime.state.lock().unwrap().start_id.is_none());
+    runtime.stop_owned("second-start").unwrap();
 }
 
 pub fn validate_start_paths(

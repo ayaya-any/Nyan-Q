@@ -194,7 +194,6 @@ pub struct MainWindow {
     tray: Option<TrayController>,
     single_instance: Option<Arc<SingleInstanceGuard>>,
     hidden_to_tray: bool,
-    force_quit: bool,
     focus_handle: FocusHandle,
     _tray_task: Task<()>,
     _subs: Vec<Subscription>,
@@ -305,16 +304,18 @@ impl MainWindow {
             let Some(entity) = weak_close.upgrade() else {
                 return true;
             };
-            let (force_quit, demo, close_to_tray, has_tray, editor_dirty) = {
+            let (demo, close_to_tray, has_tray, editor_dirty) = {
                 let this = entity.read(cx);
                 let st = this.app.read(cx);
+                if st.shutdown_in_progress() {
+                    return false;
+                }
                 let dirty = match &this.editor {
                     Some(ActiveEditor::Config(v)) => v.read(cx).is_dirty(),
                     Some(ActiveEditor::Script(v)) => v.read(cx).is_dirty(),
                     None => false,
                 };
                 (
-                    this.force_quit,
                     st.demo,
                     st.settings.close_to_tray,
                     this.tray.is_some(),
@@ -322,7 +323,7 @@ impl MainWindow {
                 )
             };
 
-            if !force_quit && !demo && close_to_tray && has_tray {
+            if !demo && close_to_tray && has_tray {
                 entity.update(cx, |this, cx| {
                     if set_window_shown(window, false) {
                         this.hidden_to_tray = true;
@@ -336,7 +337,7 @@ impl MainWindow {
                 return false;
             }
 
-            if !force_quit && editor_dirty {
+            if editor_dirty {
                 let ent_c = entity.clone();
                 window.open_alert_dialog(cx, move |alert, _, _| {
                     let e_ok = ent_c.clone();
@@ -355,11 +356,8 @@ impl MainWindow {
                 return false;
             }
 
-            entity.update(cx, |this, cx| {
-                this.persist_window_bounds(window, cx);
-                this.app.update(cx, |s, _| s.shutdown());
-            });
-            true
+            entity.update(cx, |this, cx| this.perform_quit(window, cx));
+            false
         });
 
         let tray = if enable_tray {
@@ -413,7 +411,6 @@ impl MainWindow {
             tray,
             single_instance,
             hidden_to_tray: false,
-            force_quit: false,
             focus_handle: cx.focus_handle(),
             _tray_task: tray_task,
             _subs: subs,
@@ -531,10 +528,11 @@ impl MainWindow {
     }
 
     fn perform_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.force_quit = true;
+        if self.app.read(cx).shutdown_in_progress() {
+            return;
+        }
         self.persist_window_bounds(window, cx);
-        self.app.update(cx, |s, _| s.shutdown());
-        cx.quit();
+        self.app.update(cx, |s, cx| s.request_quit(None, cx));
     }
 
     fn open_config_editor(&mut self, profile_id: String, window: &mut Window, cx: &mut Context<Self>) {

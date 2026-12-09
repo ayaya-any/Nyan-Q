@@ -45,6 +45,7 @@ impl ServiceServer {
             ServiceRequest::Ping { token }
             | ServiceRequest::Start { token, .. }
             | ServiceRequest::Stop { token }
+            | ServiceRequest::StopOwned { token, .. }
             | ServiceRequest::Status { token, .. } => token.as_bytes(),
         };
 
@@ -64,8 +65,12 @@ impl ServiceServer {
                 data,
                 controller_port,
                 secret,
+                start_id,
                 ..
-            } => match self.runtime.start(&config, &data, controller_port, &secret) {
+            } => match self
+                .runtime
+                .start(&config, &data, controller_port, &secret, start_id)
+            {
                 Ok(()) => ServiceResponse::ok_empty(),
                 Err(e) => ServiceResponse::err(e),
             },
@@ -73,6 +78,12 @@ impl ServiceServer {
                 Ok(()) => ServiceResponse::ok_empty(),
                 Err(e) => ServiceResponse::err(e),
             },
+            ServiceRequest::StopOwned { start_id, .. } => {
+                match self.runtime.stop_owned(&start_id) {
+                    Ok(()) => ServiceResponse::ok_empty(),
+                    Err(e) => ServiceResponse::err(e),
+                }
+            }
             ServiceRequest::Status { since, .. } => {
                 let st = self.runtime.status(since);
                 ServiceResponse {
@@ -85,7 +96,9 @@ impl ServiceServer {
                     memory_valid: Some(st.memory_valid),
                     logs: Some(st.logs),
                     next: Some(st.next),
-                    version: None,
+                    tracks_starts: Some(st.tracks_starts),
+                    start_id: st.start_id,
+                    ..ServiceResponse::ok_empty()
                 }
             }
         }
@@ -218,7 +231,11 @@ mod tests {
             loop {
                 match ClientOptions::new().open(path) {
                     Ok(pipe) => return pipe,
-                    Err(e) if matches!(e.raw_os_error().map(|code| code as u32), Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)) => {}
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error().map(|code| code as u32),
+                            Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+                        ) => {}
                     Err(e) => panic!("failed to connect to test pipe: {e}"),
                 }
                 sleep(Duration::from_millis(15)).await;
