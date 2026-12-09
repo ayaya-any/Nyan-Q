@@ -16,8 +16,8 @@ use gpui_kit::{
     linear_gradient, prelude::FluentBuilder as _, px, rems,
 };
 use nyanq_core::formatters::{
-    delay_tier, format_bytes, format_duration, format_expiry, format_percent, format_quota_bytes,
-    format_rate, format_update_interval,
+    delay_tier, format_bytes, format_duration, format_expiry, format_quota_bytes, format_rate,
+    format_relative_time, format_update_interval,
 };
 use nyanq_core::types::CoreState;
 
@@ -62,7 +62,7 @@ impl Render for DashboardView {
         let connected_secs = state.connected_secs;
         let latest_traffic = state.latest_traffic;
         let latest_memory = state.latest_memory;
-        let conn_snap = state.connections.clone();
+        let conn_snap = state.connections().clone();
         let exit_info = state.exit_info.clone();
         let site_latencies = state.site_latencies.clone();
         let lan_ip = state.lan_ip.clone();
@@ -159,10 +159,10 @@ impl Render for DashboardView {
 
         let traffic_card = card_compact(cx)
             .w_full()
-            .h(rems(15.25))
-            .px_5()
+            .h(px(234.))
+            .px(px(18.))
             .py_3()
-            .gap_1p5()
+            .gap_1()
             .child(
                 h_flex()
                     .w_full()
@@ -178,56 +178,38 @@ impl Render for DashboardView {
                     .child(m3_pill("最近 60 秒", PillTone::Neutral, false, cx)),
             )
             .child(
-                // Prominent 22px metric row matching Qt DashboardPage
-                h_flex()
-                    .items_baseline()
-                    .gap_6()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
+                h_flex().items_start().gap(px(26.)).children(
+                    [
+                        (
+                            "下载",
+                            IconName::ArrowDown,
+                            down_color,
+                            latest_traffic.down_bps,
+                        ),
+                        ("上传", IconName::ArrowUp, up_color, latest_traffic.up_bps),
+                    ]
+                    .into_iter()
+                    .map(|(caption, icon, color, rate)| {
+                        v_flex()
+                            .w(gpui_kit::relative(0.32))
                             .child(
-                                Icon::new(IconName::ArrowDown)
-                                    .size(rems(0.95))
-                                    .text_color(down_color),
+                                h_flex()
+                                    .gap_1p5()
+                                    .text_xs()
+                                    .text_color(p.on_surface_variant)
+                                    .child(Icon::new(icon).size(px(15.)).text_color(color))
+                                    .child(caption),
                             )
                             .child(
                                 div()
                                     .text_size(rems(1.375))
+                                    .line_height(px(26.))
                                     .font_semibold()
                                     .text_color(p.on_surface)
-                                    .child(format_rate(latest_traffic.down_bps)),
+                                    .child(format_rate(rate)),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.on_surface_variant)
-                                    .child("下载"),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                Icon::new(IconName::ArrowUp)
-                                    .size(rems(0.95))
-                                    .text_color(up_color),
-                            )
-                            .child(
-                                div()
-                                    .text_size(rems(1.375))
-                                    .font_semibold()
-                                    .text_color(p.on_surface)
-                                    .child(format_rate(latest_traffic.up_bps)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.on_surface_variant)
-                                    .child("上传"),
-                            ),
-                    ),
+                    }),
+                ),
             )
             .child(div().w_full().flex_1().min_h_0().child(traffic_chart))
             .child(hairline(cx))
@@ -299,10 +281,10 @@ impl Render for DashboardView {
 
         let memory_card = card_compact(cx)
             .w_full()
-            .h(rems(15.25))
-            .px_4()
+            .h(px(234.))
+            .px(px(18.))
             .py_3()
-            .gap_1p5()
+            .gap(px(3.))
             .child(card_header_icon(IconName::Cpu, "内存信息", None, cx))
             .child(
                 h_flex()
@@ -397,26 +379,20 @@ impl Render for DashboardView {
 
         let exit_card = card_compact(cx)
             .flex_1()
-            .min_h(rems(8.125))
-            .px_4()
-            .py_3()
-            .justify_between()
+            .min_h(px(130.))
+            .px(px(14.))
+            .py(px(9.))
+            .gap(px(3.))
             .child(card_header_icon(
                 IconName::Globe,
                 "网络出口",
                 Some(
-                    h_flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(exit_status_pill)
-                        .child(
-                            m3_icon_btn("dash-refresh-exit", IconName::RefreshCw, "刷新出口信息")
-                                .small()
-                                .loading(exit_info.probing)
-                                .on_click(move |_, _, cx| {
-                                    app_for_exit.update(cx, |s, cx| s.refresh_exit_ip(cx));
-                                }),
-                        )
+                    m3_icon_btn("dash-refresh-exit", IconName::RefreshCw, "刷新出口信息")
+                        .small()
+                        .loading(exit_info.probing)
+                        .on_click(move |_, _, cx| {
+                            app_for_exit.update(cx, |s, cx| s.refresh_exit_ip(cx));
+                        })
                         .into_any_element(),
                 ),
                 cx,
@@ -437,15 +413,20 @@ impl Render for DashboardView {
                             .truncate()
                             .child(exit_info.ip.clone()),
                     )
-                    .when(!loc.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(p.on_surface_variant)
-                                .truncate()
-                                .child(loc),
-                        )
-                    })
+                    .child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(exit_status_pill.flex_shrink_0())
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.on_surface_variant)
+                                    .truncate()
+                                    .child(loc),
+                            ),
+                    )
                     .when(!exit_info.organization.is_empty(), |el| {
                         el.child(
                             div()
@@ -456,18 +437,21 @@ impl Render for DashboardView {
                         )
                     })
             } else {
-                v_flex().gap_1().child(
-                    div()
-                        .text_size(rems(0.8125))
-                        .text_color(p.on_surface_variant)
-                        .child(if exit_info.probing {
-                            "正在检测出口 IP…".to_string()
-                        } else if !exit_info.error.is_empty() {
-                            exit_info.error.clone()
-                        } else {
-                            "内核运行后自动探测出口地址".to_string()
-                        }),
-                )
+                v_flex()
+                    .gap_1()
+                    .child(h_flex().child(exit_status_pill))
+                    .child(
+                        div()
+                            .text_size(rems(0.8125))
+                            .text_color(p.on_surface_variant)
+                            .child(if exit_info.probing {
+                                "正在检测出口 IP…".to_string()
+                            } else if !exit_info.error.is_empty() {
+                                exit_info.error.clone()
+                            } else {
+                                "内核运行后自动探测出口地址".to_string()
+                            }),
+                    )
             });
 
         let mode_ix = match mode.as_str() {
@@ -483,44 +467,37 @@ impl Render for DashboardView {
             .flex_shrink_0()
             .items_center()
             .justify_between()
-            .gap_3()
-            .px_4()
+            .gap_2()
+            .px(px(14.))
             .rounded(cx.theme().radius_lg)
             .bg(p.surface_container)
             .border_1()
             .border_color(p.outline_variant)
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(rems(0.9375))
                     .font_semibold()
                     .text_color(p.on_surface)
                     .child("代理模式"),
             )
-            .child(
-                div().w(rems(11.5)).child(m3_segmented(
-                    "dash-mode-tabs",
-                    &["规则", "全局", "直连"],
-                    mode_ix,
-                    false,
-                    move |ix, _, cx| {
-                        let target = match ix {
-                            1 => "global",
-                            2 => "direct",
-                            _ => "rule",
-                        };
-                        app_for_mode.update(cx, |s, cx| s.set_mode(target, cx));
-                    },
-                    cx,
-                )),
-            );
+            .child(div().flex_1().min_w_0().child(m3_segmented(
+                "dash-mode-tabs",
+                &["规则", "全局", "直连"],
+                mode_ix,
+                false,
+                move |ix, _, cx| {
+                    let target = match ix {
+                        1 => "global",
+                        2 => "direct",
+                        _ => "rule",
+                    };
+                    app_for_mode.update(cx, |s, cx| s.set_mode(target, cx));
+                },
+                cx,
+            )));
 
-        let row2_left = v_flex()
-            .flex_1()
-            .flex_basis(px(0.))
-            .min_w_0()
-            .gap_2()
-            .child(exit_card)
-            .child(mode_card);
+        let row2_left = v_flex().min_w_0().gap_2().child(exit_card).child(mode_card);
 
         let lan_copy = lan_ip.clone();
         let app_notify_copy = self.app.clone();
@@ -545,12 +522,10 @@ impl Render for DashboardView {
         };
 
         let controls_card = card_compact(cx)
-            .flex_1()
-            .flex_basis(px(0.))
-            .min_h(rems(12.5))
-            .px_4()
-            .py_3()
-            .gap_2()
+            .min_h(px(190.))
+            .px(px(14.))
+            .py_2()
+            .gap_1()
             .justify_between()
             .child(
                 h_flex()
@@ -601,7 +576,7 @@ impl Render for DashboardView {
             .child(hairline(cx))
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap_1()
                     .child(toggle_row(
                         "dash-toggle-sysproxy",
                         IconName::Globe,
@@ -640,9 +615,7 @@ impl Render for DashboardView {
         let app_for_sites = self.app.clone();
         let any_site_probing = site_latencies.iter().any(|s| s.probing);
         let sites_card = card_compact(cx)
-            .flex_1()
-            .flex_basis(px(0.))
-            .min_h(rems(12.5))
+            .min_h(px(190.))
             .px_4()
             .py_3()
             .gap_2()
@@ -741,10 +714,10 @@ impl Render for DashboardView {
 
         let connections_card = card_compact(cx)
             .w_full()
-            .h(rems(15.25))
-            .px_5()
-            .py_3()
-            .gap_2()
+            .h(px(238.))
+            .pt_1p5()
+            .pb_1()
+            .gap_1()
             .child(
                 h_flex()
                     .w_full()
@@ -885,10 +858,10 @@ impl Render for DashboardView {
 
         let profile_card = card_compact(cx)
             .w_full()
-            .h(rems(15.25))
+            .h(px(238.))
             .px_4()
-            .py_3()
-            .gap_2()
+            .py(px(10.))
+            .gap_1()
             .justify_between()
             .child(card_header_icon(
                 IconName::Layers,
@@ -905,6 +878,14 @@ impl Render for DashboardView {
             ))
             .child(if let Some(pr) = active_profile {
                 let is_remote = pr.is_remote();
+                let source = if is_remote {
+                    url::Url::parse(&pr.url)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned))
+                        .unwrap_or_else(|| "远程订阅".to_string())
+                } else {
+                    "本地 YAML 文件".to_string()
+                };
                 let used = pr.used_bytes();
                 let pct = if pr.total > 0 {
                     ((used as f64 / pr.total as f64) * 100.0).clamp(0.0, 100.0) as f32
@@ -913,81 +894,85 @@ impl Render for DashboardView {
                 };
                 v_flex()
                     .flex_1()
-                    .justify_between()
-                    .gap_2()
+                    .min_h_0()
+                    .gap_1()
                     .child(
-                        v_flex()
+                        div()
+                            .text_size(rems(1.125))
+                            .line_height(px(22.))
+                            .flex_shrink_0()
+                            .font_semibold()
+                            .text_color(p.on_surface)
+                            .truncate()
+                            .child(pr.name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
                             .gap_2()
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_size(rems(1.125))
-                                            .font_semibold()
-                                            .text_color(p.on_surface)
-                                            .truncate()
-                                            .child(pr.name.clone()),
-                                    )
-                                    .child(m3_pill(
-                                        if is_remote { "订阅" } else { "本地" },
-                                        if is_remote {
-                                            PillTone::Info
-                                        } else {
-                                            PillTone::Neutral
-                                        },
-                                        false,
-                                        cx,
-                                    )),
+                                m3_pill(
+                                    if is_remote { "订阅" } else { "本地" },
+                                    if is_remote {
+                                        PillTone::Info
+                                    } else {
+                                        PillTone::Neutral
+                                    },
+                                    false,
+                                    cx,
+                                )
+                                .flex_shrink_0(),
                             )
                             .child(
-                                v_flex()
-                                    .gap_1()
-                                    .when(is_remote && pr.expire_at > 0, |el| {
-                                        el.child(profile_meta_row(
-                                            "到期",
-                                            format_expiry(pr.expire_at),
-                                            cx,
-                                        ))
-                                    })
-                                    .when(is_remote, |el| {
-                                        el.child(profile_meta_row(
-                                            "自动更新",
-                                            format_update_interval(pr.update_interval_hours),
-                                            cx,
-                                        ))
-                                    })
-                                    .child(profile_meta_row("配置文件", pr.file_name.clone(), cx)),
+                                div()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.on_surface_variant)
+                                    .truncate()
+                                    .child(source),
                             ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .when(is_remote && pr.expire_at > 0, |el| {
+                                el.child(profile_meta_row("到期", format_expiry(pr.expire_at), cx))
+                            })
+                            .when(is_remote, |el| {
+                                el.child(profile_meta_row(
+                                    "自动更新",
+                                    format_update_interval(pr.update_interval_hours),
+                                    cx,
+                                ))
+                            })
+                            .child(profile_meta_row("配置文件", pr.file_name.clone(), cx)),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(0.6875))
+                            .line_height(px(14.))
+                            .text_color(p.on_surface_variant)
+                            .child(format!("更新于 {}", format_relative_time(pr.updated_at))),
                     )
                     .when(pr.has_traffic_info(), |el| {
                         el.child(
                             v_flex()
                                 .gap_1()
                                 .child(
-                                    h_flex()
-                                        .w_full()
-                                        .justify_between()
+                                    div()
                                         .text_size(rems(0.6875))
-                                        .child(
-                                            div().text_color(p.on_surface).child(format!(
-                                                "{} / {}",
-                                                format_quota_bytes(used),
-                                                format_quota_bytes(pr.total)
-                                            )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(p.on_surface_variant)
-                                                .child(format_percent(used, pr.total)),
-                                        ),
+                                        .line_height(px(14.))
+                                        .text_color(p.on_surface_variant)
+                                        .child(format!(
+                                            "已用 {} / {}",
+                                            format_quota_bytes(used),
+                                            format_quota_bytes(pr.total)
+                                        )),
                                 )
-                                .child(m3_progress_bar(pct, 4.5, cx)),
+                                .child(m3_progress_bar(pct, 4., cx)),
                         )
                     })
+                    .child(div().flex_1())
                     .child(
                         div()
                             .text_size(rems(0.6875))
@@ -1007,15 +992,11 @@ impl Render for DashboardView {
                 )
             });
 
-        // 7:4 row helper via flex_grow ratio: wrap left with w(relative(7/11)) or nested flex ratio
-        let row1 = h_flex()
-            .w_full()
-            .gap_4()
-            .items_stretch()
-            .child(div().flex_1().min_w_0().w(gpui_kit::relative(0.636)).child(traffic_card))
-            .child(div().w(gpui_kit::relative(0.364)).min_w(rems(18.0)).child(memory_card));
+        let row1 = dashboard_wide_row(traffic_card, memory_card);
 
-        let row2 = h_flex()
+        let row2 = div()
+            .grid()
+            .grid_cols(3)
             .w_full()
             .gap_4()
             .items_stretch()
@@ -1023,20 +1004,15 @@ impl Render for DashboardView {
             .child(controls_card)
             .child(sites_card);
 
-        let row3 = h_flex()
-            .w_full()
-            .gap_4()
-            .items_stretch()
-            .child(div().flex_1().min_w_0().w(gpui_kit::relative(0.636)).child(connections_card))
-            .child(div().w(gpui_kit::relative(0.364)).min_w(rems(18.0)).child(profile_card));
+        let row3 = dashboard_wide_row(connections_card, profile_card);
 
         v_flex()
             .id("dashboard-page-scroll")
             .size_full()
             .overflow_y_scrollbar()
             .px_8()
-            .pt_3()
-            .pb_3()
+            .pt_2p5()
+            .pb_2()
             .gap_2p5()
             .child(page_header("仪表盘", "", [], cx))
             .child(row1)
@@ -1045,20 +1021,40 @@ impl Render for DashboardView {
     }
 }
 
+fn dashboard_wide_row(left: gpui_kit::Div, right: gpui_kit::Div) -> gpui_kit::Div {
+    h_flex()
+        .w_full()
+        .gap_4()
+        .items_stretch()
+        .children([(left, 7.), (right, 4.)].map(|(card, weight)| {
+            div()
+                .flex_basis(px(0.))
+                .flex_grow(weight)
+                .min_w_0()
+                .child(card)
+        }))
+}
+
 fn profile_meta_row(label: &'static str, value: String, cx: &App) -> impl IntoElement {
     let p = nyan_palette(cx);
     h_flex()
         .w_full()
         .items_center()
-        .justify_between()
         .gap_2()
         .text_xs()
-        .child(div().flex_shrink_0().text_color(p.on_surface_variant).child(label))
+        .line_height(px(14.))
+        .child(
+            div()
+                .w(px(48.))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(p.on_surface_variant)
+                .child(label),
+        )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_right()
                 .text_color(p.on_surface)
                 .truncate()
                 .child(value),
@@ -1109,6 +1105,8 @@ fn toggle_row(
         )
         .child(
             Switch::new(id)
+                .large()
+                .accessibility_label(title)
                 .checked(checked)
                 .on_change(on_change),
         )

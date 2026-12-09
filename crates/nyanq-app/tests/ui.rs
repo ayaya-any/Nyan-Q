@@ -1,12 +1,18 @@
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Bounds, Context, Entity, Modifiers, Render, ScrollDelta, ScrollEvent,
+    TestAppContext, TouchPhase, VisualTestContext, Window, WindowBounds, WindowOptions, point, px,
+    size,
 };
+use nyanq_app::connections::ConnectionsView;
 use nyanq_app::init_nyanq;
+use nyanq_app::rules::RulesView;
 use nyanq_app::shell::{MainWindow, NavPage};
 use nyanq_app::state::AppState;
 use nyanq_core::paths::AppPaths;
+use std::cell::Cell;
+use std::rc::Rc;
 
 async fn open_demo_window(
     cx: &mut TestAppContext,
@@ -49,12 +55,105 @@ async fn open_demo_window(
 }
 
 #[gpui_kit::test]
+async fn settings_apply_stays_visible_while_sections_scroll(cx: &mut TestAppContext) {
+    let (_tmp, handle, _, _) = open_demo_window(cx).await;
+    let mut visual = VisualTestContext::from_window(handle, cx);
+    let (apply_top, section_top) = visual.update(|window, cx| {
+        window.render_frame(cx);
+        window.click("nav-settings", cx);
+        window.render_frame(cx);
+        (
+            window.find("settings-apply").bounds().top(),
+            window.find("settings-autolaunch").bounds().top(),
+        )
+    });
+
+    visual.simulate_event(ScrollEvent {
+        position: point(px(950.), px(575.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-440.))),
+        touch_phase: TouchPhase::Moved,
+        ..Default::default()
+    });
+
+    visual.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("settings-autolaunch").bounds().top() < section_top);
+        assert!(window.find("settings-apply").visible());
+        assert_eq!(window.find("settings-apply").bounds().top(), apply_top);
+    });
+}
+
+async fn assert_list_hover<V: Render>(
+    cx: &mut TestAppContext,
+    app: Entity<AppState>,
+    build: fn(Entity<AppState>, &mut Window, &mut Context<V>) -> V,
+) {
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1360.), px(860.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| build(app, window, cx)),
+            )
+        })
+        .await
+        .expect("open list window");
+    let mut visual = VisualTestContext::from_window(handle, cx);
+    let notifications = Rc::new(Cell::new(0));
+    let _subscription = visual.update(|window, cx| {
+        window.render_frame(cx);
+        let notifications = notifications.clone();
+        cx.observe(&view, move |_, _| notifications.set(notifications.get() + 1))
+    });
+
+    visual.simulate_mouse_move(point(px(800.), px(177.)), None, Modifiers::default());
+    assert!(notifications.get() > 0, "entering a row must invalidate the list");
+    visual.update(|window, cx| window.render_frame(cx));
+
+    let after_entering = notifications.get();
+    visual.simulate_mouse_move(point(px(810.), px(178.)), None, Modifiers::default());
+    assert_eq!(notifications.get(), after_entering, "movement within a row need not repaint");
+    visual.simulate_mouse_move(point(px(800.), px(238.)), None, Modifiers::default());
+    assert!(notifications.get() > after_entering, "entering another row must invalidate the list");
+}
+
+#[gpui_kit::test]
+async fn rule_and_connection_rows_repaint_on_hover_without_polling(cx: &mut TestAppContext) {
+    let (_tmp, _, app_state, _) = open_demo_window(cx).await;
+    assert_list_hover(cx, app_state.clone(), RulesView::new).await;
+    assert_list_hover(cx, app_state, ConnectionsView::new).await;
+}
+
+#[gpui_kit::test]
+fn notifications_are_bottom_centered_in_both_themes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        init_nyanq("dark", cx);
+        for mode in ["dark", "light"] {
+            nyanq_app::theme::apply_app_theme(mode, None, cx);
+            let settings = &cx.theme().notification;
+            assert_eq!(settings.placement, gpui_kit::Anchor::BottomCenter);
+            assert_eq!(settings.margins.bottom, px(28.));
+        }
+    });
+}
+
+#[gpui_kit::test]
 async fn navigates_all_eight_pages_and_toggles_dashboard_switches(cx: &mut TestAppContext) {
     let (_tmp, handle, app_state, main_view) = open_demo_window(cx).await;
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(main_view.read(cx).active_page(), NavPage::Dashboard);
+        assert!(
+            window.find("nav-settings").bounds().top() > window.viewport_size().height - px(220.),
+            "settings should stay with the footer at the bottom of the sidebar"
+        );
 
         // Toggle system proxy switch through the real UI
         let initial_sys = app_state.read(cx).settings.system_proxy_enabled;

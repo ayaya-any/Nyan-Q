@@ -9,7 +9,7 @@ use crate::state::AppState;
 use crate::theme::nyan_palette;
 use crate::ui::{
     PillTone, card, empty_state, m3_danger_icon_btn, m3_icon_badge, m3_icon_btn, m3_outlined_btn,
-    m3_pill, page_header,
+    m3_pill, page_header, workspace_page,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -108,7 +108,7 @@ impl Render for ScriptsView {
             m3_outlined_btn("scripts-import-file")
                 .h_10()
                 .px_3p5()
-                .icon(IconName::Upload)
+                .icon(IconName::FileUp)
                 .label("导入文件")
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, _, cx| this.trigger_import_file(cx)))
@@ -155,6 +155,8 @@ impl Render for ScriptsView {
             .flex_shrink_0()
             .items_center()
             .justify_between()
+            .px_0p5()
+            .line_height(px(15.))
             .child(
                 div()
                     .text_size(rems(0.6875))
@@ -223,17 +225,14 @@ impl Render for ScriptsView {
                 .w_full()
                 .overflow_y_scrollbar()
                 .gap_3()
-                .pb_2()
+                .pt_0p5()
+                .pr_1()
+                .pb_1p5()
                 .children(cards)
                 .into_any_element()
         };
 
-        v_flex()
-            .size_full()
-            .px_8()
-            .pt_4()
-            .pb_5()
-            .gap_3p5()
+        workspace_page()
             .child(page_header("脚本", "", actions, cx))
             .child(summary_row)
             .child(body)
@@ -279,12 +278,14 @@ impl ScriptsView {
 
         let source_line = if is_remote && !meta.url.is_empty() {
             mask_secret_url(&meta.url)
+        } else if !meta.source_path.is_empty() {
+            format!("本地文件 · {}", meta.source_path)
         } else {
             "在 Nyan-Q 中创建".to_string()
         };
 
         let mut meta_parts = vec![
-            format!("顺序 {}", ix + 1),
+            format!("顺序 {}", meta.order),
             binding_summary,
             format!("SHA-256 {sha_short}"),
             format!("更新 {}", format_relative_time(meta.updated_at)),
@@ -338,25 +339,25 @@ impl ScriptsView {
         let mut btn_row = h_flex()
             .flex_shrink_0()
             .items_center()
-            .gap_1()
+            .gap(px(3.))
             .child(
-                div().pr_1().child(
-                    Switch::new(SharedString::from(format!("script-enable-{sid}")))
-                        .checked(meta.enabled)
-                        .on_change(move |checked, _, cx| {
-                            app_toggle.update(cx, |s, cx| {
-                                s.set_script_enabled(&sid_t, *checked, cx)
-                            });
-                        }),
-                ),
+                Switch::new(SharedString::from(format!("script-enable-{sid}")))
+                    .large()
+                    .accessibility_label(format!("启用脚本 {sname}"))
+                    .checked(meta.enabled)
+                    .on_change(move |checked, _, cx| {
+                        app_toggle.update(cx, |s, cx| s.set_script_enabled(&sid_t, *checked, cx));
+                    }),
             )
             .child(
                 m3_icon_btn(
                     SharedString::from(format!("script-up-{sid}")),
-                    IconName::ArrowUp,
+                    IconName::ChevronUp,
                     "上移执行顺序",
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .disabled(ix == 0)
                 .on_click(move |_, _, cx| {
                     app_up.update(cx, |s, cx| s.move_script(&sid_u, -1, cx));
@@ -365,10 +366,12 @@ impl ScriptsView {
             .child(
                 m3_icon_btn(
                     SharedString::from(format!("script-down-{sid}")),
-                    IconName::ArrowDown,
+                    IconName::ChevronDown,
                     "下移执行顺序",
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .disabled(ix + 1 >= total)
                 .on_click(move |_, _, cx| {
                     app_down.update(cx, |s, cx| s.move_script(&sid_d, 1, cx));
@@ -381,6 +384,8 @@ impl ScriptsView {
                     "测试脚本",
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .on_click(move |_, window, cx| {
                     let code = app_test
                         .read(cx)
@@ -398,10 +403,12 @@ impl ScriptsView {
             .child(
                 m3_icon_btn(
                     SharedString::from(format!("script-bind-{sid}")),
-                    IconName::Layers,
+                    IconName::Link,
                     "关联订阅",
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .on_click(move |_, window, cx| {
                     open_script_bindings_dialog(app_bind.clone(), sid_bind.clone(), window, cx);
                 }),
@@ -415,6 +422,8 @@ impl ScriptsView {
                     "检查远程更新",
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .disabled(busy)
                 .on_click(move |_, _, cx| {
                     app_remote.update(cx, |s, cx| {
@@ -432,6 +441,8 @@ impl ScriptsView {
                     "历史版本",
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .on_click(move |_, window, cx| {
                     open_script_history_dialog(
                         app_hist.clone(),
@@ -445,10 +456,12 @@ impl ScriptsView {
             .child(
                 m3_icon_btn(
                     SharedString::from(format!("script-logs-{sid}")),
-                    IconName::Terminal,
+                    IconName::SquareTerminal,
                     "运行日志",
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .on_click(move |_, window, cx| {
                     open_script_logs_dialog(
                         app_logs.clone(),
@@ -466,6 +479,8 @@ impl ScriptsView {
                     "编辑脚本",
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     cx.emit(ScriptsEvent::OpenScriptEditor(sid_edit.clone()));
                 })),
@@ -478,6 +493,8 @@ impl ScriptsView {
                     cx,
                 )
                 .small()
+                .w(px(30.))
+                .h(px(30.))
                 .on_click(move |_, window, cx| {
                     let app_c = app_del.clone();
                     let sid_c = sid_del.clone();
@@ -504,16 +521,18 @@ impl ScriptsView {
         card(cx)
             .relative()
             .w_full()
+            .flex_shrink_0()
             .min_h(rems(7.25))
-            .px_5()
-            .py_3p5()
+            .pl(px(17.))
+            .pr(px(15.))
+            .py(px(13.))
             .when(meta.enabled, |el| {
                 el.child(
                     div()
                         .absolute()
                         .left(px(2.5))
-                        .top(px(22.))
-                        .bottom(px(22.))
+                        .top(px(24.))
+                        .bottom(px(24.))
                         .w(px(3.))
                         .rounded_full()
                         .bg(p.primary),
@@ -522,18 +541,20 @@ impl ScriptsView {
             .child(
                 h_flex()
                     .w_full()
+                    .flex_grow_1()
                     .items_center()
                     .justify_between()
-                    .gap_4()
+                    .gap_3p5()
                     .child(
                         h_flex()
                             .flex_1()
                             .min_w_0()
                             .items_start()
+                            .self_start()
                             .gap_3p5()
                             .child(m3_icon_badge(
                                 if is_remote {
-                                    IconName::Download
+                                    IconName::CloudDownload
                                 } else {
                                     IconName::Code
                                 },
@@ -546,13 +567,15 @@ impl ScriptsView {
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap_1()
+                                    .gap_2p5()
                                     .child(
                                         h_flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap(px(7.))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .text_size(rems(0.9375))
                                                     .font_semibold()
                                                     .text_color(p.on_surface)
@@ -568,20 +591,21 @@ impl ScriptsView {
                                                 },
                                                 false,
                                                 cx,
-                                            ))
-                                            .child(trust_pill)
+                                            ).flex_shrink_0())
+                                            .child(trust_pill.flex_shrink_0())
                                             .when(!meta.enabled, |el| {
                                                 el.child(m3_pill(
                                                     "已停用",
                                                     PillTone::Neutral,
                                                     false,
                                                     cx,
-                                                ))
+                                                ).flex_shrink_0())
                                             }),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
+                                            .line_height(px(15.))
                                             .text_color(p.on_surface_variant)
                                             .truncate()
                                             .child(source_line),
@@ -589,9 +613,10 @@ impl ScriptsView {
                                     .child(
                                         div()
                                             .text_size(rems(0.6875))
+                                            .line_height(px(14.))
                                             .text_color(p.on_surface_variant)
                                             .truncate()
-                                            .child(meta_parts.join(" · ")),
+                                            .child(meta_parts.join("　")),
                                     )
                                     .when(!meta.last_error.is_empty(), |el| {
                                         el.child(

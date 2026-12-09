@@ -1,6 +1,6 @@
 use gpui_kit::component::highlighter::{HighlightTheme, ThemeStyle};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeToken};
-use gpui_kit::{App, Hsla, Window, linear_color_stop, linear_gradient, px, rgb, rgba};
+use gpui_kit::{Anchor, App, Hsla, Window, linear_color_stop, linear_gradient, px, rgb, rgba};
 use nyanq_core::formatters::DelayTier;
 use std::sync::Arc;
 
@@ -172,6 +172,8 @@ pub fn apply_app_theme(mode_str: &str, window: Option<&mut Window>, cx: &mut App
         theme.mono_font_size = px(12.5);
         theme.radius = px(12.0);
         theme.radius_lg = px(20.0);
+        theme.notification.placement = Anchor::BottomCenter;
+        theme.notification.margins.bottom = px(28.);
 
         let (
             primary_hover,

@@ -1,8 +1,8 @@
 use crate::state::AppState;
 use crate::theme::nyan_palette;
 use crate::ui::{
-    PillTone, card, empty_state, hairline, m3_danger_icon_btn, m3_pill, m3_search_input,
-    m3_text_danger_btn, page_header,
+    FilteredRows, PillTone, empty_state, hairline, m3_danger_icon_btn, m3_pill, m3_search_input,
+    m3_text_danger_btn, page_header, workspace_list_card, workspace_page,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::ButtonVariant;
@@ -14,24 +14,25 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, Size, Styled as _, Subscription, Window, div, px, rems,
+    Render, SharedString, Styled as _, Subscription, Window, div, px, rems,
 };
 use nyanq_core::formatters::{format_bytes, format_rate};
-use nyanq_core::types::{ConnectionItem, CoreState};
-use std::rc::Rc;
+use nyanq_core::types::CoreState;
+
+const ROW_HEIGHT: f32 = 64.;
 
 pub struct ConnectionsView {
     app: Entity<AppState>,
     search_input: Entity<InputState>,
     scroll_handle: VirtualListScrollHandle,
-    filtered: Vec<ConnectionItem>,
+    filtered: FilteredRows,
     _subs: Vec<Subscription>,
 }
 
 impl ConnectionsView {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("按域名、IP、规则或代理链筛选…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索主机、IP、规则或链路"));
         let sub1 = cx.observe(&app, |_, _, cx| cx.notify());
         let sub2 = cx.subscribe(&search_input, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -42,7 +43,7 @@ impl ConnectionsView {
             app,
             search_input,
             scroll_handle: VirtualListScrollHandle::new(),
-            filtered: Vec::new(),
+            filtered: FilteredRows::new(px(ROW_HEIGHT)),
             _subs: vec![sub1, sub2],
         }
     }
@@ -61,27 +62,24 @@ impl Render for ConnectionsView {
         let core_running = state.core_state == CoreState::Running;
         let down_rate = state.latest_traffic.down_bps;
         let up_rate = state.latest_traffic.up_bps;
-        let total_conns = state.connections.connections.len();
-        let down_total = state.connections.download_total;
-        let up_total = state.connections.upload_total;
+        let snapshot = state.connections();
+        let total_conns = snapshot.connections.len();
+        let down_total = snapshot.download_total;
+        let up_total = snapshot.upload_total;
 
-        self.filtered = state
-            .connections
-            .connections
-            .iter()
-            .filter(|c| {
-                if query.is_empty() {
-                    return true;
-                }
+        self.filtered.update(
+            &snapshot.connections,
+            state.connections_revision(),
+            &query,
+            |c| {
                 c.host.to_ascii_lowercase().contains(&query)
                     || c.destination_ip.to_ascii_lowercase().contains(&query)
                     || c.rule.to_ascii_lowercase().contains(&query)
                     || c.chain.to_ascii_lowercase().contains(&query)
                     || c.process.to_ascii_lowercase().contains(&query)
                     || c.conn_type.to_ascii_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect();
+            },
+        );
 
         let filtered_count = self.filtered.len();
         let subtitle = format!(
@@ -175,7 +173,7 @@ impl Render for ConnectionsView {
                     .child(count_text),
             );
 
-        let list_body = if self.filtered.is_empty() {
+        let list_body = if filtered_count == 0 {
             let (title, desc) = if !core_running {
                 ("内核未运行", "启动 Mihomo 后将自动显示实时活动连接")
             } else if !query.is_empty() {
@@ -190,27 +188,28 @@ impl Render for ConnectionsView {
                 .justify_center()
                 .child(empty_state(IconName::Network, title, desc, None, cx))
         } else {
-            let item_sizes = Rc::new(vec![Size::new(px(0.), px(64.)); self.filtered.len()]);
             let scroll_handle = self.scroll_handle.clone();
             let list = v_virtual_list(
                 cx.entity(),
                 "connections-virtual-list",
-                item_sizes,
+                self.filtered.sizes(),
                 |view, visible_range, _window, cx| {
                     let app_c = view.app.clone();
+                    let connections = &app_c.read(cx).connections().connections;
                     let p = nyan_palette(cx);
                     visible_range
                         .map(|ix| {
-                            let c = &view.filtered[ix];
+                            let connection_index = view.filtered.index(ix);
+                            let c = &connections[connection_index];
                             let cid = c.id.clone();
                             let app_row = app_c.clone();
                             let show_ip = !c.destination_ip.is_empty()
                                 && !c.host.starts_with(&c.destination_ip);
-                            let proto_label = format!(
-                                "{} · {}",
-                                c.network.to_ascii_uppercase(),
-                                c.conn_type.to_ascii_uppercase()
-                            );
+                            let mut proto_label = c.network.to_ascii_uppercase();
+                            if !c.conn_type.is_empty() && !c.conn_type.eq_ignore_ascii_case(&c.network) {
+                                proto_label.push_str(" · ");
+                                proto_label.push_str(&c.conn_type.to_ascii_uppercase());
+                            }
                             let dns_suffix = match c.dns_mode.as_str() {
                                 "fake-ip" => " · fake-ip",
                                 "redir-host" => " · DNS 反查",
@@ -231,26 +230,29 @@ impl Render for ConnectionsView {
                             // 10px rounded hover fill, 1px indented bottom hairline.
                             v_flex()
                                 .w_full()
-                                .h(px(64.))
+                                .h(px(ROW_HEIGHT))
                                 .justify_between()
                                 .child(
                                     h_flex()
+                                        .id((SharedString::from(cid.clone()), connection_index))
                                         .flex_1()
                                         .w_full()
                                         .items_center()
                                         .justify_between()
                                         .gap_3()
-                                        .px_3p5()
+                                        .pl(px(17.))
+                                        .pr_1()
                                         .rounded(px(10.))
                                         .hover(move |s| s.bg(p.surface_container_high))
                                         .child(
                                             v_flex()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .gap_1()
+                                                .gap_2()
                                                 .child(
                                                     div()
                                                         .text_size(rems(0.8125))
+                                                        .line_height(px(19.))
                                                         .font_semibold()
                                                         .text_color(p.on_surface)
                                                         .truncate()
@@ -259,17 +261,18 @@ impl Render for ConnectionsView {
                                                 .child(
                                                     h_flex()
                                                         .items_center()
-                                                        .gap_2()
+                                                        .gap_2p5()
                                                         .min_w_0()
                                                         .child(
                                                             div()
                                                                 .flex_shrink_0()
-                                                                .px_1p5()
-                                                                .py_0p5()
+                                                                .flex()
+                                                                .items_center()
+                                                                .h(px(18.))
+                                                                .px_2()
                                                                 .rounded(px(6.))
                                                                 .bg(p.primary.opacity(0.11))
                                                                 .text_size(rems(0.625))
-                                                                .font_semibold()
                                                                 .text_color(p.primary)
                                                                 .child(proto_label),
                                                         )
@@ -277,7 +280,7 @@ impl Render for ConnectionsView {
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .text_size(rems(0.6875))
+                                                                .text_size(rems(0.625))
                                                                 .text_color(p.on_surface_variant)
                                                                 .truncate()
                                                                 .child(format!(
@@ -297,30 +300,26 @@ impl Render for ConnectionsView {
                                         .child(
                                             h_flex()
                                                 .flex_shrink_0()
+                                                .h_full()
                                                 .items_center()
                                                 .gap_3()
                                                 .child(
                                                     h_flex()
+                                                            .self_start()
+                                                            .mt(px(12.))
                                                         .items_center()
                                                         .gap_2p5()
-                                                        .text_size(rems(0.6875))
-                                                        .font_semibold()
-                                                        .child(
-                                                            div()
-                                                                .text_color(p.chart_download)
-                                                                .child(format!(
-                                                                    "↓ {}",
-                                                                    format_bytes(c.download)
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_color(p.chart_upload)
-                                                                .child(format!(
-                                                                    "↑ {}",
-                                                                    format_bytes(c.upload)
-                                                                )),
-                                                        ),
+                                                            .text_size(rems(0.625))
+                                                            .line_height(px(19.))
+                                                            .text_color(p.on_surface_variant)
+                                                            .children([
+                                                                (IconName::ArrowDown, p.chart_download, c.download),
+                                                                (IconName::ArrowUp, p.chart_upload, c.upload),
+                                                            ].map(|(arrow, color, bytes)| {
+                                                                h_flex().items_center().child(
+                                                                    gpui_kit::component::Icon::new(arrow).size(px(10.)).text_color(color),
+                                                                ).child(format_bytes(bytes))
+                                                            })),
                                                 )
                                                 .child(
                                                     m3_danger_icon_btn(
@@ -342,9 +341,9 @@ impl Render for ConnectionsView {
                                 )
                                 .child(
                                     div()
-                                        .mx_4()
+                                            .mx(px(17.))
                                         .h_px()
-                                        .bg(p.outline_variant.opacity(0.65)),
+                                            .bg(p.outline_variant),
                                 )
                         })
                         .collect()
@@ -362,21 +361,10 @@ impl Render for ConnectionsView {
         };
 
         // Single outer 20px M3Card containing toolbar + divider + flat list (matching Qt)
-        v_flex()
-            .size_full()
-            .px_8()
-            .pt_4()
-            .pb_5()
-            .gap_3p5()
+        workspace_page()
             .child(page_header("连接", subtitle, header_actions, cx))
             .child(
-                card(cx)
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px_5()
-                    .py_3p5()
-                    .gap_2p5()
+                workspace_list_card(cx)
                     .child(toolbar)
                     .child(hairline(cx))
                     .child(list_body),

@@ -5,15 +5,15 @@ use crate::settings::update_dialog::open_update_dialog;
 use crate::state::AppState;
 use crate::theme::nyan_palette;
 use crate::ui::{
-    PillTone, m3_icon_btn, m3_pill, m3_segmented, m3_tonal_icon_btn, page_header,
-    setting_row_with_icon, settings_section,
+    PillTone, m3_icon_btn, m3_pill, m3_segmented, m3_text_input, m3_tonal_icon_btn, page_header,
+    setting_row_with_icon, settings_section, workspace_page,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, Render, Styled as _, Subscription, Window, div, img,
@@ -182,7 +182,7 @@ impl Render for SettingsView {
         }
         header_actions.push(
             Button::new("settings-apply")
-                .primary()
+                .when(self.dirty, |button| button.primary())
                 .h_10()
                 .px_4()
                 .icon(IconName::Check)
@@ -201,16 +201,16 @@ impl Render for SettingsView {
         let app_theme = self.app.clone();
         let appearance_section = settings_section(
             "外观",
-            Some("切换深色、浅色或跟随 Windows 系统外观，立即生效"),
+            Some("主题会立即应用到整个界面。"),
             [setting_row_with_icon(
                 IconName::Palette,
                 "主题模式",
                 "应用界面与代码编辑器主题",
-                div().w(rems(20.5)).child(m3_segmented(
+                div().w(px(330.)).child(m3_segmented(
                     "settings-theme-tabs",
                     &["深色", "浅色", "跟随系统"],
                     theme_ix,
-                    false,
+                    true,
                     move |ix, _, cx| {
                         let target = match ix {
                             1 => "light",
@@ -235,20 +235,20 @@ impl Render for SettingsView {
                 setting_row_with_icon(
                     IconName::ArrowLeftRight,
                     "混合代理端口",
-                    "HTTP / SOCKS5 混合监听端口（默认 7890）",
+                    "HTTP / SOCKS5 共用端口",
                     div()
                         .w(rems(7.25))
-                        .child(Input::new(&self.mixed_port_input).h(rems(2.5))),
+                        .child(m3_text_input(&self.mixed_port_input, cx).text_center().aria_label("混合代理端口")),
                     cx,
                 )
                 .into_any_element(),
                 setting_row_with_icon(
                     IconName::SlidersHorizontal,
                     "外部控制器端口",
-                    "Mihomo RESTful API 本地回环端口（默认 9090）",
+                    "本机 RESTful API，仅监听 127.0.0.1",
                     div()
                         .w(rems(7.25))
-                        .child(Input::new(&self.controller_port_input).h(rems(2.5))),
+                        .child(m3_text_input(&self.controller_port_input, cx).text_center().aria_label("外部控制器端口")),
                     cx,
                 )
                 .into_any_element(),
@@ -257,6 +257,8 @@ impl Render for SettingsView {
                     "允许局域网连接",
                     "开放局域网内其他设备通过本机内网 IP 使用代理",
                     Switch::new("settings-allow-lan")
+                        .large()
+                        .accessibility_label("允许局域网连接")
                         .checked(self.draft.allow_lan)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.allow_lan = *c;
@@ -271,6 +273,8 @@ impl Render for SettingsView {
                     "启用 IPv6",
                     "允许内核处理与转发 IPv6 流量",
                     Switch::new("settings-ipv6")
+                        .large()
+                        .accessibility_label("启用 IPv6")
                         .checked(self.draft.ipv6)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.ipv6 = *c;
@@ -285,6 +289,8 @@ impl Render for SettingsView {
                     "TUN 模式",
                     "启用虚拟网卡全局代理（首次启用将安装 NyanQHelperService）",
                     Switch::new("settings-tun")
+                        .large()
+                        .accessibility_label("TUN 模式")
                         .checked(self.draft.tun_enabled)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.tun_enabled = *c;
@@ -299,8 +305,8 @@ impl Render for SettingsView {
                     "延迟测试地址",
                     "节点测速时请求的轻量 HTTP 204 端点",
                     div()
-                        .w(rems(19.5))
-                        .child(Input::new(&self.delay_url_input).h(rems(2.5))),
+                        .w(px(310.))
+                        .child(m3_text_input(&self.delay_url_input, cx).aria_label("延迟测试地址")),
                     cx,
                 )
                 .into_any_element(),
@@ -318,6 +324,8 @@ impl Render for SettingsView {
                     "开机自动启动",
                     "登录 Windows 时自动在后台运行 Nyan-Q",
                     Switch::new("settings-autolaunch")
+                        .large()
+                        .accessibility_label("开机自动启动")
                         .checked(self.draft.auto_launch)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.auto_launch = *c;
@@ -332,6 +340,8 @@ impl Render for SettingsView {
                     "启动时最小化到托盘",
                     "自动启动或正常启动后隐藏主窗口，仅驻留托盘",
                     Switch::new("settings-start-min")
+                        .large()
+                        .accessibility_label("启动时最小化到托盘")
                         .checked(self.draft.start_minimized)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.start_minimized = *c;
@@ -346,6 +356,8 @@ impl Render for SettingsView {
                     "关闭窗口时最小化到托盘",
                     "点击关闭按钮时保持代理在后台运行而非退出应用",
                     Switch::new("settings-close-tray")
+                        .large()
+                        .accessibility_label("关闭窗口时最小化到托盘")
                         .checked(self.draft.close_to_tray)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.close_to_tray = *c;
@@ -375,11 +387,11 @@ impl Render for SettingsView {
                     IconName::Terminal,
                     "应用日志级别",
                     "控制写入 nyan-q.log 的最低日志级别",
-                    div().w(rems(22.0)).child(m3_segmented(
+                    div().w(px(390.)).child(m3_segmented(
                         "settings-app-log-level",
                         &["错误", "警告", "信息", "调试"],
                         app_log_ix,
-                        false,
+                        true,
                         move |ix, _, cx| {
                             view_for_app_log.update(cx, |this, cx| {
                                 this.draft.app_log_level = match ix {
@@ -403,6 +415,8 @@ impl Render for SettingsView {
                     "写入日志文件",
                     "将应用日志自动轮转保存至数据目录 nyan-q.log（最大 2 MiB）",
                     Switch::new("settings-log-file")
+                        .large()
+                        .accessibility_label("写入日志文件")
                         .checked(self.draft.app_log_to_file)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.app_log_to_file = *c;
@@ -485,7 +499,7 @@ impl Render for SettingsView {
                         .child(
                             div()
                                 .w(rems(17.5))
-                                .child(Input::new(&self.core_path_input).h(rems(2.5))),
+                                .child(m3_text_input(&self.core_path_input, cx).aria_label("Mihomo 可执行文件")),
                         )
                         .child(
                             m3_icon_btn(
@@ -504,11 +518,11 @@ impl Render for SettingsView {
                     IconName::Terminal,
                     "内核日志级别",
                     "写入运行时配置的 Mihomo log-level 字段",
-                    div().w(rems(24.0)).child(m3_segmented(
+                    div().w(px(390.)).child(m3_segmented(
                         "settings-core-log-level",
                         &["静默", "错误", "警告", "信息", "调试"],
                         core_log_ix,
-                        false,
+                        true,
                         move |ix, _, cx| {
                             view_for_core_log.update(cx, |this, cx| {
                                 this.draft.log_level = match ix {
@@ -565,6 +579,7 @@ impl Render for SettingsView {
             .items_center()
             .justify_between()
             .gap_4()
+            .px_1()
             .py_2()
             .child(
                 h_flex()
@@ -612,7 +627,7 @@ impl Render for SettingsView {
                 h_flex()
                     .flex_shrink_0()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .when_some(latest_update.clone(), |el, upd| {
                         el.child(m3_pill(
                             format!("发现 v{}", upd.version),
@@ -666,6 +681,8 @@ impl Render for SettingsView {
                     "自动检查更新",
                     "每 24 小时在后台静默检查 GitHub 新版本发布",
                     Switch::new("settings-auto-update")
+                        .large()
+                        .accessibility_label("自动检查更新")
                         .checked(self.draft.auto_check_update)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.auto_check_update = *c;
@@ -679,25 +696,32 @@ impl Render for SettingsView {
             cx,
         );
 
-        v_flex()
-            .id("settings-page-scroll")
-            .size_full()
-            .overflow_y_scrollbar()
-            .px_8()
-            .pt_4()
-            .pb_6()
-            .gap_3p5()
+        workspace_page()
             .child(page_header(
                 "设置",
-                "配置代理网络、系统行为、内核参数与自动更新",
+                "调整外观、网络端口与内核行为。",
                 header_actions,
                 cx,
             ))
-            .child(appearance_section)
-            .child(network_section)
-            .child(behavior_section)
-            .child(log_section)
-            .child(core_section)
-            .child(about_section)
+            .child(
+                v_flex()
+                    .id("settings-page-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scrollbar()
+                    .pt_0p5()
+                    .pr_4()
+                    .pb_2()
+                    .gap_3p5()
+                    .children([
+                        appearance_section,
+                        network_section,
+                        behavior_section,
+                        log_section,
+                        core_section,
+                        about_section,
+                    ]),
+            )
     }
 }

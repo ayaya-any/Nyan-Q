@@ -1,7 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext as _, Bounds, Point, Size, TaskExt as _, WindowBounds, WindowOptions, px};
+use gpui_kit::{
+    AppContext as _, Bounds, Pixels, Point, Size, TaskExt as _, WindowBounds, WindowOptions, px,
+};
 use nyanq_app::assets::{NyanAssets, STARTER_YAML};
 use nyanq_app::init_nyanq;
 use nyanq_app::shell::{MainWindow, NavPage};
@@ -9,7 +11,7 @@ use nyanq_app::single_instance::SingleInstanceGuard;
 use nyanq_app::state::AppState;
 use nyanq_core::mihomo_api::MihomoApi;
 use nyanq_core::mihomo_process::MihomoProcess;
-use nyanq_core::paths::AppPaths;
+use nyanq_core::paths::{APP_NAME, AppPaths};
 use nyanq_core::profile_store::ProfileStore;
 use nyanq_core::service_protocol::{ServiceClient, ServiceInstaller, token_path};
 use nyanq_core::settings::SettingsStore;
@@ -81,6 +83,112 @@ fn parse_cli() -> CliArgs {
     args
 }
 
+fn startup_geometry(
+    restored: Option<Bounds<Pixels>>,
+    work_area: Option<Bounds<Pixels>>,
+) -> (Bounds<Pixels>, Size<Pixels>) {
+    let preferred = Size::new(px(1360.), px(860.));
+    let minimum = Size::new(px(1100.), px(720.));
+
+    let Some(area) = work_area.filter(|area| area.size.width > px(0.) && area.size.height > px(0.))
+    else {
+        let bounds = restored.map_or_else(
+            || Bounds::new(Point::new(px(100.), px(64.)), preferred),
+            |bounds| Bounds::new(bounds.origin, bounds.size.max(&minimum)),
+        );
+        return (bounds, minimum);
+    };
+
+    // Qt leaves 30px at each side and 40px above and below the initial window.
+    let inset_size = (area.size - Size::new(px(60.), px(80.)))
+        .max(&Size::new(px(1.), px(1.)))
+        .min(&area.size);
+    let preferred = preferred.min(&inset_size);
+    let minimum = minimum.min(&preferred);
+
+    let Some(saved) = restored.filter(|bounds| bounds.intersects(&area)) else {
+        return (
+            Bounds::new(area.center() - preferred.center(), preferred),
+            minimum,
+        );
+    };
+
+    let too_wide = saved.size.width >= area.size.width;
+    let too_tall = saved.size.height >= area.size.height;
+    let size = Size::new(
+        if too_wide {
+            preferred.width
+        } else {
+            saved.size.width.max(minimum.width)
+        },
+        if too_tall {
+            preferred.height
+        } else {
+            saved.size.height.max(minimum.height)
+        },
+    );
+    let centered = area.center() - size.center();
+    let origin = Point::new(
+        if too_wide { centered.x } else { saved.origin.x },
+        if too_tall { centered.y } else { saved.origin.y },
+    )
+    .clamp(
+        &area.origin,
+        &(area.bottom_right() - Point::new(size.width, size.height)),
+    );
+    (Bounds::new(origin, size), minimum)
+}
+
+#[cfg(test)]
+mod startup_geometry_tests {
+    use super::startup_geometry;
+    use gpui_kit::{Bounds, Pixels, point, px, size};
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    #[test]
+    fn first_launch_centers_a_window_on_a_small_work_area() {
+        let desktop = rect(0., 40., 1366., 728.);
+        let (bounds, minimum) = startup_geometry(None, Some(desktop));
+        assert_eq!(bounds, rect(30., 80., 1306., 648.));
+        assert_eq!(minimum, size(px(1100.), px(648.)));
+
+        let scaled_desktop = rect(0., 0., 1024., 688.);
+        let (bounds, minimum) = startup_geometry(None, Some(scaled_desktop));
+        assert_eq!(bounds, rect(30., 40., 964., 608.));
+        assert_eq!(minimum, bounds.size);
+    }
+
+    #[test]
+    fn first_launch_keeps_the_preferred_size_on_a_large_work_area() {
+        let desktop = rect(-1920., 48., 1920., 1032.);
+        let (bounds, minimum) = startup_geometry(None, Some(desktop));
+        assert_eq!(bounds, rect(-1640., 134., 1360., 860.));
+        assert_eq!(minimum, size(px(1100.), px(720.)));
+    }
+
+    #[test]
+    fn restores_existing_windows_and_recovers_offscreen_or_full_height_bounds() {
+        let desktop = rect(0., 0., 1440., 860.);
+        let saved = rect(100., 50., 1200., 760.);
+        assert_eq!(startup_geometry(Some(saved), Some(desktop)).0, saved);
+
+        let oversized = rect(250., 0., 1200., 900.);
+        assert_eq!(
+            startup_geometry(Some(oversized), Some(desktop)).0,
+            rect(240., 40., 1200., 780.),
+        );
+
+        let disconnected = rect(1800., 0., 1200., 760.);
+        assert_eq!(
+            startup_geometry(Some(disconnected), Some(desktop)).0,
+            startup_geometry(None, Some(desktop)).0,
+        );
+    }
+}
+
 fn main() {
     let cli = parse_cli();
 
@@ -131,17 +239,10 @@ fn main() {
     let start_hidden = !cli.demo
         && (cli.start_hidden || (cli.autostart && initial_settings.start_minimized));
 
-    let restored = SettingsStore::default_store().load_window_bounds();
-    let window_bounds = match restored {
-        Some((x, y, w, h)) => WindowBounds::Windowed(Bounds::new(
-            Point::new(px(x), px(y)),
-            Size::new(px(w.max(1100.0)), px(h.max(720.0))),
-        )),
-        None => WindowBounds::Windowed(Bounds::new(
-            Point::new(px(100.), px(64.)),
-            Size::new(px(1360.), px(860.)),
-        )),
-    };
+    let restored = SettingsStore::default_store()
+        .load_window_bounds()
+        .filter(|&(x, y, w, h)| [x, y, w, h].into_iter().all(f32::is_finite))
+        .map(|(x, y, w, h)| Bounds::new(Point::new(px(x), px(y)), Size::new(px(w), px(h))));
 
     gpui_kit::application()
         .with_assets(NyanAssets)
@@ -159,9 +260,22 @@ fn main() {
                 s
             });
 
+            let display = restored
+                .and_then(|bounds| {
+                    let center = bounds.center();
+                    cx.displays()
+                        .into_iter()
+                        .find(|display| display.bounds().contains(&center))
+                })
+                .or_else(|| cx.primary_display());
+            let (bounds, minimum) = startup_geometry(
+                restored,
+                display.as_ref().map(|display| display.visible_bounds()),
+            );
             let options = WindowOptions {
-                window_bounds: Some(window_bounds),
-                window_min_size: Some(Size::new(px(1100.), px(720.))),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(minimum),
+                display_id: display.map(|display| display.id()),
                 show: !start_hidden,
                 ..TitleBar::window_options()
             };
@@ -170,6 +284,7 @@ fn main() {
             let enable_tray = !cli.demo;
             let guard = single_instance.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
+                window.set_window_title(APP_NAME);
                 if start_hidden {
                     app_for_win.update(cx, |s, cx| s.set_window_visible(false, cx));
                 }

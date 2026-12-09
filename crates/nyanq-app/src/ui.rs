@@ -6,8 +6,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, Div, ElementId, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rems,
+    ParentElement as _, Pixels, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
+    Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rems,
 };
 use nyanq_core::formatters::{DelayTier, delay_text, delay_tier};
 use std::rc::Rc;
@@ -22,6 +22,11 @@ pub enum PillTone {
     Danger,
     Neutral,
     SecondaryTint,
+}
+
+/// Standard workspace page insets and the gap between its header and content.
+pub(crate) fn workspace_page() -> Div {
+    v_flex().size_full().px_8().pt(px(18.)).pb(px(22.)).gap_3p5()
 }
 
 /// Standard top header for every workspace page, matching Qt `PageHeader`:
@@ -57,6 +62,7 @@ pub fn page_header(
                     el.child(
                         div()
                             .text_sm()
+                            .line_height(px(16.))
                             .text_color(p.on_surface_variant)
                             .child(subtitle_str),
                     )
@@ -83,6 +89,83 @@ pub fn card(cx: &App) -> Div {
         .py_4()
         .gap_3()
         .min_w_0()
+}
+
+/// Full-height card holding a fixed toolbar above a scrolling list.
+pub(crate) fn workspace_list_card(cx: &App) -> Div {
+    card(cx)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .px(px(17.))
+        .pt(px(13.))
+        .pb(px(11.))
+        .gap_2p5()
+}
+
+/// Filtered indices and fixed row sizes shared across redraws of a virtual list.
+pub(crate) struct FilteredRows {
+    row_size: Size<Pixels>,
+    revision: Option<u64>,
+    query: String,
+    indices: Vec<usize>,
+    sizes: Rc<Vec<Size<Pixels>>>,
+}
+
+impl FilteredRows {
+    pub(crate) fn new(row_height: Pixels) -> Self {
+        Self {
+            row_size: Size::new(px(0.), row_height),
+            revision: None,
+            query: String::new(),
+            indices: Vec::new(),
+            sizes: Rc::default(),
+        }
+    }
+
+    pub(crate) fn update<T>(
+        &mut self,
+        rows: &[T],
+        revision: u64,
+        query: &str,
+        mut matches: impl FnMut(&T) -> bool,
+    ) {
+        if self.revision == Some(revision) && self.query == query {
+            return;
+        }
+
+        self.revision = Some(revision);
+        self.query.clear();
+        self.query.push_str(query);
+        self.indices.clear();
+        let count = if query.is_empty() {
+            rows.len()
+        } else {
+            self.indices.extend(rows.iter().enumerate().filter_map(|(index, row)| {
+                matches(row).then_some(index)
+            }));
+            self.indices.len()
+        };
+        if self.sizes.len() != count {
+            self.sizes = Rc::new(vec![self.row_size; count]);
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.sizes.len()
+    }
+
+    pub(crate) fn index(&self, visible_index: usize) -> usize {
+        if self.query.is_empty() {
+            visible_index
+        } else {
+            self.indices[visible_index]
+        }
+    }
+
+    pub(crate) fn sizes(&self) -> Rc<Vec<Size<Pixels>>> {
+        self.sizes.clone()
+    }
 }
 
 /// Compact Material 3 card used by dense dashboard tiles.
@@ -485,21 +568,30 @@ pub fn m3_text_danger_btn(id: impl Into<ElementId>, cx: &App) -> Button {
 
 /// Qt-style `M3Button::Outlined`: transparent fill with 1px `outline` border.
 pub fn m3_outlined_btn(id: impl Into<ElementId>) -> Button {
-    Button::new(id).outline()
+    Button::new(id).outline().bg(gpui_kit::transparent_black())
 }
 
 /// Qt-style `SearchField`: 38px-class height, 12px radius, leading search icon, cleanable.
 pub fn m3_search_input(state: &gpui_kit::Entity<InputState>, cx: &App) -> Input {
     let p = nyan_palette(cx);
-    Input::new(state)
+    gpui_kit::Styled::h(m3_text_input(state, cx), px(38.))
         .cleanable(true)
-        .h(rems(2.375))
-        .bg(p.surface_container)
+        .px_3()
+        .text_size(rems(0.8125))
         .prefix(
             Icon::new(IconName::Search)
-                .size(rems(1.05))
-                .text_color(p.on_surface_variant),
+                .size(px(16.))
+                .text_color(p.on_surface),
         )
+}
+
+pub(crate) fn m3_text_input(state: &gpui_kit::Entity<InputState>, cx: &App) -> Input {
+    let p = nyan_palette(cx);
+    // Input::h applies to multiline inputs. Style the single-line frame directly.
+    gpui_kit::Styled::h(Input::new(state), px(44.))
+        .px_3p5()
+        .bg(p.surface_container)
+        .border_color(p.outline_variant)
 }
 
 /// Centered empty state matching Qt `M3EmptyState`:
@@ -555,15 +647,15 @@ pub fn setting_row_with_icon(
         .w_full()
         .items_center()
         .justify_between()
-        .gap_3p5()
+        .gap(px(13.))
         .px_1()
-        .py_2p5()
+        .py(px(9.))
         .child(
             h_flex()
                 .flex_1()
                 .min_w_0()
                 .items_center()
-                .gap_3()
+                .gap(px(13.))
                 .child(m3_icon_badge(icon, 2.375, 1.25, 10.0, cx))
                 .child(
                     v_flex()
@@ -573,6 +665,7 @@ pub fn setting_row_with_icon(
                         .child(
                             div()
                                 .text_size(rems(0.8125))
+                                .line_height(px(16.))
                                 .font_semibold()
                                 .text_color(p.on_surface)
                                 .child(title.into()),
@@ -581,6 +674,7 @@ pub fn setting_row_with_icon(
                             el.child(
                                 div()
                                     .text_xs()
+                                    .line_height(px(15.))
                                     .text_color(p.on_surface_variant)
                                     .child(desc),
                             )
@@ -637,9 +731,10 @@ pub fn settings_section(
     cx: &App,
 ) -> Div {
     let p = nyan_palette(cx);
-    let mut header = v_flex().gap_0p5().child(
+    let mut header = v_flex().gap_1().child(
         div()
             .text_base()
+            .line_height(px(19.))
             .font_semibold()
             .text_color(p.on_surface)
             .child(title.into()),
@@ -648,6 +743,7 @@ pub fn settings_section(
         header = header.child(
             div()
                 .text_xs()
+                .line_height(px(15.))
                 .text_color(p.on_surface_variant)
                 .child(sub.to_string()),
         );
@@ -662,8 +758,39 @@ pub fn settings_section(
     }
 
     card(cx)
+        .flex_shrink_0()
+        .pb(px(13.))
         .gap_1p5()
         .child(header)
-        .child(div().py_1().child(hairline(cx)))
+        .child(div().pt_1().child(hairline(cx)))
         .children(body_items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filtered_rows_reuse_sizes_and_only_filter_after_changes() {
+        let mut filtered = FilteredRows::new(px(52.));
+        let rows = ["DIRECT", "REJECT", "PROXY"];
+        filtered.update(&rows, 1, "DIRECT", |row| *row == "DIRECT");
+        let sizes = filtered.sizes();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.index(0), 0);
+
+        filtered.update(&rows, 1, "DIRECT", |_| panic!("unchanged query was reapplied"));
+        assert!(Rc::ptr_eq(&filtered.sizes(), &sizes));
+
+        let changed = ["REJECT", "PROXY", "DIRECT"];
+        filtered.update(&changed, 2, "DIRECT", |row| *row == "DIRECT");
+        assert_eq!(filtered.index(0), 2);
+        assert!(Rc::ptr_eq(&filtered.sizes(), &sizes));
+
+        filtered.update(&changed, 2, "PROXY", |row| *row == "PROXY");
+        assert_eq!(filtered.index(0), 1);
+        filtered.update(&changed, 2, "", |_| panic!("empty query filtered the rows"));
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(filtered.index(2), 2);
+    }
 }

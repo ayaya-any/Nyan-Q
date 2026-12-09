@@ -4,6 +4,7 @@ use crate::theme::nyan_palette;
 use crate::ui::{
     PillTone, card, empty_state, m3_danger_icon_btn, m3_icon_badge, m3_icon_btn, m3_outlined_btn,
     m3_pill, m3_progress_bar, m3_segmented, m3_text_btn, m3_tonal_icon_btn, page_header,
+    workspace_page,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -18,7 +19,7 @@ use gpui_kit::{
 };
 use nyanq_core::formatters::{
     format_expiry, format_percent, format_quota_bytes, format_relative_time,
-    format_update_interval, url_host_display,
+    format_update_interval,
 };
 use nyanq_core::types::{LogLevel, Profile};
 use std::cell::Cell;
@@ -78,7 +79,7 @@ impl Render for ProfilesView {
             m3_outlined_btn("profiles-import-file")
                 .h_10()
                 .px_4()
-                .icon(IconName::Upload)
+                .icon(IconName::FileUp)
                 .label("导入文件")
                 .disabled(busy)
                 .on_click(cx.listener(|this, _, _, cx| this.trigger_import_file(cx)))
@@ -103,6 +104,8 @@ impl Render for ProfilesView {
             .flex_shrink_0()
             .items_center()
             .justify_between()
+            .px_0p5()
+            .line_height(px(15.))
             .child(
                 div()
                     .text_size(rems(0.6875))
@@ -162,18 +165,15 @@ impl Render for ProfilesView {
                 .w_full()
                 .overflow_y_scrollbar()
                 .gap_3()
-                .pb_2()
+                .pt_0p5()
+                .pr_1()
+                .pb_1p5()
                 .children(cards)
                 .into_any_element()
         };
 
         // Sticky header & summary row matching Qt ProfilesPage; only the card list scrolls
-        v_flex()
-            .size_full()
-            .px_8()
-            .pt_4()
-            .pb_5()
-            .gap_3p5()
+        workspace_page()
             .child(page_header("订阅与配置", "", header_actions, cx))
             .child(summary)
             .child(content)
@@ -201,22 +201,23 @@ impl ProfilesView {
         };
 
         let source_line = if is_remote {
-            url_host_display(&pr.url)
+            url::Url::parse(&pr.url)
+                .ok()
+                .and_then(|url| url.host_str().map(|host| format!("订阅 · {host}")))
+                .unwrap_or_else(|| "远程订阅".to_string())
         } else {
             format!("本地文件 · {}", pr.file_name)
         };
 
-        let mut meta_parts: Vec<String> = Vec::new();
+        let mut meta_parts = vec![format!("更新于 {}", format_relative_time(pr.updated_at))];
         if is_remote {
-            meta_parts.push(format!(
-                "自动更新：{}",
-                format_update_interval(pr.update_interval_hours)
-            ));
-            if pr.expire_at > 0 {
-                meta_parts.push(format!("到期：{}", format_expiry(pr.expire_at)));
-            }
+            meta_parts.push(format!("到期 {}", format_expiry(pr.expire_at)));
+            meta_parts.push(if pr.update_interval_hours > 0 {
+                format!("自动更新 · {}", format_update_interval(pr.update_interval_hours))
+            } else {
+                "自动更新关闭".to_string()
+            });
         }
-        meta_parts.push(format!("更新于 {}", format_relative_time(pr.updated_at)));
 
         let app_activate = self.app.clone();
         let app_copy = self.app.clone();
@@ -236,7 +237,7 @@ impl ProfilesView {
         let view_weak = cx.entity().downgrade();
 
         // Qt ProfileCard: unified 32px circular icon buttons with dangerOnHover delete
-        let mut actions = h_flex().flex_shrink_0().items_center().gap_1p5();
+        let mut actions = h_flex().flex_shrink_0().items_center().gap(px(5.));
         if !is_active {
             actions = actions.child(
                 m3_tonal_icon_btn(
@@ -365,16 +366,18 @@ impl ProfilesView {
         card(cx)
             .relative()
             .w_full()
+            .flex_shrink_0()
             .min_h(rems(7.375))
-            .px_5()
-            .py_4()
+            .pl(px(19.))
+            .pr(px(17.))
+            .py(px(15.))
             .when(is_active, |el| {
                 el.child(
                     div()
                         .absolute()
                         .left(px(2.5))
-                        .top(px(22.))
-                        .bottom(px(22.))
+                        .top(px(24.))
+                        .bottom(px(24.))
                         .w(px(3.))
                         .rounded_full()
                         .bg(p.primary),
@@ -394,7 +397,7 @@ impl ProfilesView {
                             .gap_4()
                             .child(m3_icon_badge(
                                 if is_remote {
-                                    IconName::Globe
+                                    IconName::CloudDownload
                                 } else {
                                     IconName::FileText
                                 },
@@ -414,6 +417,8 @@ impl ProfilesView {
                                             .gap_2()
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .text_size(rems(0.9375))
                                                     .font_semibold()
                                                     .text_color(p.on_surface)
@@ -429,40 +434,43 @@ impl ProfilesView {
                                                 },
                                                 false,
                                                 cx,
-                                            ))
+                                            ).flex_shrink_0())
                                             .when(is_active, |el| {
                                                 el.child(m3_pill(
                                                     "使用中",
                                                     PillTone::Primary,
                                                     true,
                                                     cx,
-                                                ))
+                                                ).flex_shrink_0())
                                             }),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
+                                            .line_height(px(15.))
                                             .text_color(p.on_surface_variant)
                                             .truncate()
                                             .child(source_line),
                                     )
                                     .child(
                                         div()
-                                            .text_size(rems(0.6875))
+                                            .text_xs()
+                                            .line_height(px(15.))
                                             .text_color(p.on_surface_variant)
                                             .truncate()
-                                            .child(meta_parts.join(" · ")),
+                                            .child(meta_parts.join("　")),
                                     )
                                     .when(pr.has_traffic_info(), |el| {
                                         el.child(
                                             v_flex()
-                                                .pt_1()
+                                                .pt_0p5()
                                                 .gap_1()
                                                 .child(
                                                     h_flex()
                                                         .w_full()
                                                         .justify_between()
                                                         .text_size(rems(0.6875))
+                                                        .line_height(px(13.))
                                                         .child(
                                                             div()
                                                                 .text_color(p.on_surface)

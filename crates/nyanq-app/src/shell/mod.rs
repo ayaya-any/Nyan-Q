@@ -19,6 +19,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, StyledExt as _, TitleBar, WindowExt as _, h_flex, v_flex,
 };
@@ -450,7 +451,11 @@ impl MainWindow {
         if self.app.read(cx).demo {
             return;
         }
-        let b = window.bounds();
+        let b = if window.is_maximized() || window.is_fullscreen() {
+            window.window_bounds().get_bounds()
+        } else {
+            window.bounds()
+        };
         let w = f32::from(b.size.width);
         let h = f32::from(b.size.height);
         if w >= 800.0 && h >= 500.0 {
@@ -527,9 +532,10 @@ impl MainWindow {
             .id("sidebar-core-status-card")
             .w_full()
             .min_h(rems(5.125))
-            .px_3p5()
-            .py_3()
-            .gap_1p5()
+            .px(px(13.))
+            .py(px(11.))
+            .gap(px(5.))
+            .justify_center()
             .rounded(px(16.))
             .bg(p.surface_container)
             .border_1()
@@ -555,6 +561,7 @@ impl MainWindow {
                     .child(
                         div()
                             .text_size(rems(0.6875))
+                            .line_height(px(13.))
                             .text_color(p.on_surface_variant)
                             .child(status_label),
                     ),
@@ -562,6 +569,7 @@ impl MainWindow {
             .child(
                 div()
                     .text_size(rems(0.8125))
+                    .line_height(px(16.))
                     .font_semibold()
                     .text_color(p.on_surface)
                     .truncate()
@@ -570,6 +578,7 @@ impl MainWindow {
             .child(
                 div()
                     .text_size(rems(0.6875))
+                    .line_height(px(13.))
                     .text_color(p.on_surface_variant)
                     .truncate()
                     .child(status_sub),
@@ -594,7 +603,7 @@ impl MainWindow {
                 .w_full()
                 .h(rems(2.75))
                 .items_center()
-                .gap_3()
+                .gap_3p5()
                 .px_3p5()
                 .rounded(radius)
                 .cursor_pointer()
@@ -635,16 +644,20 @@ impl MainWindow {
             .flex_shrink_0()
             .h_full()
             .bg(p.surface)
-            .px_4()
+            .border_r_1()
+            .border_color(p.outline_variant)
+            .pl_4()
+            .pr(px(15.))
             .pt_3()
-            .pb_4()
+            .pb(px(18.))
             .gap_1()
             .child(
                 div()
                     .px_2p5()
                     .pt_0p5()
-                    .pb_1p5()
+                    .pb(px(5.))
                     .text_size(rems(0.6875))
+                    .line_height(px(13.))
                     .text_color(p.on_surface_variant)
                     .child("工作区"),
             )
@@ -675,8 +688,8 @@ impl MainWindow {
                     .w_full()
                     .flex()
                     .justify_center()
-                    .pt_2()
                     .text_size(rems(0.6875))
+                    .line_height(px(13.))
                     .text_color(p.on_surface_variant)
                     .cursor_pointer()
                     .hover(move |s| s.text_color(p.on_surface))
@@ -693,34 +706,44 @@ impl MainWindow {
         let close_hover_bg = p.error.opacity(0.14);
         let close_active_bg = p.error.opacity(0.22);
 
-        let win_btn = |id: &'static str, icon: IconName, area: WindowControlArea, danger: bool| {
-            div()
-                .id(id)
-                .test_support()
-                .w(px(34.))
-                .h(px(34.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .text_color(p.on_surface_variant)
-                .window_control_area(area)
-                .when(!danger, |el| {
-                    el.hover(move |s| s.bg(hover_neutral).text_color(p.on_surface))
-                        .active(move |s| s.bg(active_neutral).text_color(p.on_surface))
-                })
-                .when(danger, |el| {
-                    el.hover(move |s| s.bg(close_hover_bg).text_color(p.error))
-                        .active(move |s| s.bg(close_active_bg).text_color(p.error))
-                })
-                .child(Icon::new(icon).size(px(16.)))
-        };
+        let win_btn =
+            |id: &'static str, icon: IconName, area: WindowControlArea, label: &'static str| {
+                let danger = area == WindowControlArea::Close;
+                let glyph_size = if area == WindowControlArea::Max {
+                    16.
+                } else {
+                    18.
+                };
+                div()
+                    .id(id)
+                    .test_support()
+                    .w(px(34.))
+                    .h(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .text_color(p.on_surface_variant)
+                    // Keep the containing TitleBar's drag hitbox out of the native hit test.
+                    .occlude()
+                    .window_control_area(area)
+                    .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                    .when(!danger, |el| {
+                        el.hover(move |s| s.bg(hover_neutral).text_color(p.on_surface))
+                            .active(move |s| s.bg(active_neutral).text_color(p.on_surface))
+                    })
+                    .when(danger, |el| {
+                        el.hover(move |s| s.bg(close_hover_bg).text_color(p.error))
+                            .active(move |s| s.bg(close_active_bg).text_color(p.error))
+                    })
+                    .child(Icon::new(icon).size(px(glyph_size)))
+            };
 
         TitleBar::new()
             .window_controls(false)
             .h(px(50.))
             .bg(p.surface)
-            .border_b_0()
+            .border_color(p.outline_variant)
             .pl_5()
             .pr_2p5()
             .child(
@@ -754,7 +777,7 @@ impl MainWindow {
                                 "window-minimize",
                                 IconName::WindowMinimize,
                                 WindowControlArea::Min,
-                                false,
+                                "最小化",
                             ))
                             .child(win_btn(
                                 "window-maximize",
@@ -764,13 +787,13 @@ impl MainWindow {
                                     IconName::WindowMaximize
                                 },
                                 WindowControlArea::Max,
-                                false,
+                                if is_max { "还原" } else { "最大化" },
                             ))
                             .child(win_btn(
                                 "window-close",
                                 IconName::WindowClose,
                                 WindowControlArea::Close,
-                                true,
+                                "关闭",
                             )),
                     ),
             )
@@ -819,8 +842,6 @@ impl Render for MainWindow {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .border_t_1()
-                .border_color(p.outline_variant)
                 .bg(p.background)
                 .child(match ed {
                     ActiveEditor::Config(v) => v.clone().into_any_element(),
@@ -855,9 +876,6 @@ impl Render for MainWindow {
                         .h_full()
                         .bg(p.background)
                         .rounded_tl(px(20.))
-                        .border_t_1()
-                        .border_l_1()
-                        .border_color(p.outline_variant)
                         .overflow_hidden()
                         .child(page_el),
                 )
@@ -898,6 +916,6 @@ impl Render for MainWindow {
                 this.perform_quit(window, cx);
             }))
             .child(title_bar)
-            .child(div().flex_1().min_h_0().w_full().child(body))
+            .child(body)
     }
 }

@@ -77,10 +77,12 @@ impl Render for ProxiesView {
         let chips_row = h_flex()
             .id("proxies-group-chips")
             .w_full()
+            .h(px(53.))
             .flex_shrink_0()
+            .items_start()
             .overflow_x_scrollbar()
             .gap_2()
-            .py_1()
+            .pt(px(3.))
             .children(groups.iter().map(|g| {
                 let is_sel = active_group_name.as_deref() == Some(g.name.as_str());
                 let gname = g.name.clone();
@@ -116,6 +118,9 @@ impl Render for ProxiesView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .px(px(18.))
+                .pt(px(15.))
+                .gap_2p5()
                 .child(
                     h_flex()
                         .w_full()
@@ -164,8 +169,9 @@ impl Render for ProxiesView {
                         .flex_1()
                         .min_h_0()
                         .w_full()
+                        .bg(p.background)
                         .overflow_y_scrollbar()
-                        .pt_1()
+                        .p_0p5()
                         .child(
                             div()
                                 .w_full()
@@ -317,9 +323,9 @@ impl Render for ProxiesView {
         v_flex()
             .size_full()
             .px_8()
-            .pt_4()
-            .pb_5()
-            .gap_3p5()
+            .pt(px(18.))
+            .pb(px(22.))
+            .gap_3()
             .child(page_header("代理", subtitle, header_actions, cx))
             .when(!groups.is_empty(), |el| el.child(chips_row))
             .child(body)

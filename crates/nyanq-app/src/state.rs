@@ -76,8 +76,11 @@ pub struct AppState {
     pub groups: Vec<ProxyGroup>,
     pub selected_group: Option<String>,
     pub testing_group: bool,
-    pub connections: ConnectionsSnapshot,
-    pub rules: Vec<RuleItem>,
+    // Row revisions are independent of traffic totals and other app updates.
+    connections: ConnectionsSnapshot,
+    connections_revision: u64,
+    rules: Vec<RuleItem>,
+    rules_revision: u64,
 
     pub traffic_history: VecDeque<TrafficSample>,
     pub latest_traffic: TrafficSample,
@@ -180,7 +183,9 @@ impl AppState {
             selected_group: None,
             testing_group: false,
             connections: ConnectionsSnapshot::default(),
+            connections_revision: 0,
             rules: Vec::new(),
+            rules_revision: 0,
             traffic_history: VecDeque::with_capacity(MAX_TRAFFIC_SAMPLES),
             latest_traffic: TrafficSample::default(),
             memory_history: VecDeque::with_capacity(MAX_MEMORY_SAMPLES),
@@ -225,6 +230,23 @@ impl AppState {
 
     pub fn tokio(&self) -> Arc<tokio::runtime::Runtime> {
         self.rt.clone()
+    }
+
+    pub fn connections(&self) -> &ConnectionsSnapshot {
+        &self.connections
+    }
+
+    pub(crate) fn connections_revision(&self) -> u64 {
+        self.connections_revision
+    }
+
+    pub(crate) fn rules(&self) -> (&[RuleItem], u64) {
+        (&self.rules, self.rules_revision)
+    }
+
+    fn replace_connections(&mut self, snapshot: ConnectionsSnapshot) {
+        self.connections = snapshot;
+        self.connections_revision = self.connections_revision.wrapping_add(1);
     }
 
     pub fn tray_status(&self) -> TrayStatus {
@@ -609,7 +631,7 @@ impl AppState {
                     state.connected_secs = 0;
                     state.latest_traffic = TrafficSample::default();
                     state.traffic_history.clear();
-                    state.connections = ConnectionsSnapshot::default();
+                    state.replace_connections(ConnectionsSnapshot::default());
                     state.append_log(LogLevel::Info, "Mihomo 内核已停止");
                 } else {
                     state.core_state = CoreState::Running;
@@ -1122,7 +1144,11 @@ impl AppState {
     }
 
     pub fn close_connection(&mut self, id: String, cx: &mut Context<Self>) {
+        let previous_count = self.connections.connections.len();
         self.connections.connections.retain(|c| c.id != id);
+        if self.connections.connections.len() != previous_count {
+            self.connections_revision = self.connections_revision.wrapping_add(1);
+        }
         cx.notify();
         if self.demo || self.core_state != CoreState::Running {
             return;
@@ -1141,7 +1167,10 @@ impl AppState {
     }
 
     pub fn close_all_connections(&mut self, cx: &mut Context<Self>) {
-        self.connections.connections.clear();
+        if !self.connections.connections.is_empty() {
+            self.connections.connections.clear();
+            self.connections_revision = self.connections_revision.wrapping_add(1);
+        }
         cx.notify();
         if self.demo || self.core_state != CoreState::Running {
             return;
@@ -2188,7 +2217,7 @@ impl AppState {
                 .await;
             if let Ok(snap) = res {
                 let _ = this.update(cx, |s, cx| {
-                    s.connections = snap;
+                    s.replace_connections(snap);
                     cx.notify();
                 });
             }
@@ -2206,6 +2235,7 @@ impl AppState {
             if let Ok(rules) = res {
                 let _ = this.update(cx, |s, cx| {
                     s.rules = rules;
+                    s.rules_revision = s.rules_revision.wrapping_add(1);
                     cx.notify();
                 });
             }

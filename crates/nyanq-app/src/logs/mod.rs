@@ -1,11 +1,14 @@
 use crate::state::AppState;
 use crate::theme::nyan_palette;
-use crate::ui::{card, empty_state, hairline, m3_icon_btn, m3_segmented, page_header};
+use crate::ui::{
+    empty_state, hairline, m3_icon_btn, m3_segmented, page_header, workspace_list_card,
+    workspace_page,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, StyledExt as _, VirtualListScrollHandle, h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, Sizable as _, StyledExt as _, VirtualListScrollHandle, h_flex, v_virtual_list,
 };
 use gpui_kit::{
     Context, Entity, IntoElement, ParentElement as _, Render, ScrollStrategy, Size, Styled as _,
@@ -14,6 +17,8 @@ use gpui_kit::{
 use nyanq_core::paths::AppPaths;
 use nyanq_core::types::{CoreState, LogEntry, LogLevel};
 use std::rc::Rc;
+
+const LOG_ROW_HEIGHT: f32 = 15.;
 
 pub struct LogsView {
     app: Entity<AppState>,
@@ -67,9 +72,9 @@ impl Render for LogsView {
         };
 
         let subtitle = if core_running {
-            "日志通过标准输出实时捕获，最多保留 3000 条。".to_string()
+            "Mihomo 核心与 Nyan-Q 的运行记录。"
         } else {
-            "内核未运行，将显示 Nyan-Q 应用日志及历史输出。".to_string()
+            "Mihomo 核心与应用运行记录 · 最多保留 3000 条"
         };
 
         let view_ent = cx.entity();
@@ -83,7 +88,7 @@ impl Render for LogsView {
             .child(
                 h_flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2p5()
                     .child(
                         div()
                             .text_size(rems(0.9375))
@@ -92,7 +97,7 @@ impl Render for LogsView {
                             .child("运行日志"),
                     )
                     .child(
-                        div().w(rems(15.5)).child(m3_segmented(
+                        div().w(px(360.)).child(m3_segmented(
                             "logs-level-filter",
                             &["全部", "信息", "警告", "错误"],
                             filter_ix,
@@ -124,6 +129,8 @@ impl Render for LogsView {
                     )
                     .child(
                         Switch::new("logs-auto-scroll")
+                            .large()
+                            .accessibility_label("自动滚动")
                             .checked(self.auto_scroll)
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.auto_scroll = *checked;
@@ -159,17 +166,12 @@ impl Render for LogsView {
                     ),
             );
 
-        // Qt LogsPage embeds a rounded 14px bordered log console area
         let log_body = if self.filtered.is_empty() {
             div()
                 .flex_1()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(14.))
-                .bg(p.background)
-                .border_1()
-                .border_color(p.outline_variant)
                 .child(empty_state(
                     IconName::Terminal,
                     "暂无日志输出",
@@ -178,7 +180,7 @@ impl Render for LogsView {
                     cx,
                 ))
         } else {
-            let item_sizes = Rc::new(vec![Size::new(px(0.), px(26.)); self.filtered.len()]);
+            let item_sizes = Rc::new(vec![Size::new(px(0.), px(LOG_ROW_HEIGHT)); self.filtered.len()]);
             let scroll_handle = self.scroll_handle.clone();
             let list = v_virtual_list(
                 cx.entity(),
@@ -204,21 +206,22 @@ impl Render for LogsView {
                             };
                             h_flex()
                                 .w_full()
-                                .h(px(26.))
+                                .h(px(LOG_ROW_HEIGHT))
                                 .items_center()
-                                .gap_2p5()
-                                .px_2()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_xs()
+                                .line_height(px(LOG_ROW_HEIGHT))
                                 .child(
                                     div()
                                         .flex_shrink_0()
+                                        .w(px(70.))
                                         .text_color(p.on_surface_variant.opacity(0.65))
                                         .child(ts),
                                 )
                                 .child(
                                     div()
                                         .flex_shrink_0()
+                                        .w(px(48.))
                                         .font_semibold()
                                         .text_color(lvl_color)
                                         .child(lvl_text),
@@ -242,31 +245,18 @@ impl Render for LogsView {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .p_2p5()
-                .rounded(px(14.))
-                .bg(p.background)
-                .border_1()
-                .border_color(p.outline_variant)
+                .px(px(13.))
+                .pt(px(14.))
                 .overflow_hidden()
                 .child(list)
                 .vertical_scrollbar(&scroll_handle)
         };
 
-        v_flex()
-            .size_full()
-            .px_8()
-            .pt_4()
-            .pb_5()
-            .gap_3p5()
+        workspace_page()
             .child(page_header("日志", subtitle, [], cx))
             .child(
-                card(cx)
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px_5()
-                    .py_3p5()
-                    .gap_2p5()
+                workspace_list_card(cx)
+                    .pb(px(13.))
                     .child(toolbar)
                     .child(hairline(cx))
                     .child(log_body),
