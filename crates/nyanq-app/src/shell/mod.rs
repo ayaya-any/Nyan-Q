@@ -1,3 +1,4 @@
+use crate::assets::app_icon_source;
 use crate::connections::ConnectionsView;
 use crate::dashboard::{DashboardEvent, DashboardView};
 use crate::editor::{ConfigEditorView, EditorEvent, ScriptEditorView};
@@ -732,7 +733,11 @@ impl MainWindow {
                         h_flex()
                             .items_center()
                             .gap_2p5()
-                            .child(img("app/app.png").w(px(34.)).h(px(34.)))
+                            .child(
+                                img(app_icon_source(34.0, window.scale_factor()))
+                                    .w(px(34.))
+                                    .h(px(34.)),
+                            )
                             .child(
                                 div()
                                     .text_size(rems(0.9375))

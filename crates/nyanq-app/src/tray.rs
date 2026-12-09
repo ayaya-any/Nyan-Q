@@ -1,4 +1,4 @@
-use crate::assets::tray_icon_png;
+use crate::assets::tray_icon_rgba;
 use nyanq_core::types::TrayStatus;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -157,11 +157,20 @@ impl TrayController {
     }
 }
 
+fn system_tray_icon_px() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        if cx >= 16 {
+            return cx as u32;
+        }
+    }
+    32
+}
+
 fn load_tray_icon(status: TrayStatus) -> Result<Icon, String> {
-    let bytes = tray_icon_png(status);
-    let img = image::load_from_memory(bytes)
-        .map_err(|e| format!("解码托盘图标失败：{e}"))?
-        .into_rgba8();
-    let (w, h) = img.dimensions();
-    Icon::from_rgba(img.into_raw(), w, h).map_err(|e| format!("构造托盘图标失败：{e}"))
+    let size = system_tray_icon_px();
+    let (rgba, w, h) = tray_icon_rgba(status, size)?;
+    Icon::from_rgba(rgba, w, h).map_err(|e| format!("构造托盘图标失败：{e}"))
 }

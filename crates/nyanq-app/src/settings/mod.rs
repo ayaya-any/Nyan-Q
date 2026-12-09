@@ -1,5 +1,6 @@
 pub mod update_dialog;
 
+use crate::assets::app_icon_source;
 use crate::settings::update_dialog::open_update_dialog;
 use crate::state::AppState;
 use crate::theme::nyan_palette;
@@ -165,7 +166,7 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = nyan_palette(cx);
         let state = self.app.read(cx);
         let theme_str = state.settings.theme.clone();
@@ -569,7 +570,12 @@ impl Render for SettingsView {
                 h_flex()
                     .items_center()
                     .gap_3p5()
-                    .child(img("app/app.png").w(px(48.)).h(px(48.)).rounded(px(12.)))
+                    .child(
+                        img(app_icon_source(48.0, window.scale_factor()))
+                            .w(px(48.))
+                            .h(px(48.))
+                            .rounded(px(12.)),
+                    )
                     .child(
                         v_flex()
                             .gap_0p5()
