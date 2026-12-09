@@ -1,5 +1,6 @@
 pub mod assets;
 pub mod connections;
+mod core_operations;
 pub mod dashboard;
 pub mod editor;
 pub mod logs;

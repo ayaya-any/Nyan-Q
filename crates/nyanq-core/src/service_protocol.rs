@@ -212,15 +212,22 @@ impl ServiceClient {
 
     pub fn wait_until_available(timeout_ms: u64) -> bool {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        loop {
-            if Self::ping().is_ok() {
+        while let remaining @ 1.. = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+        {
+            if Self::request_with_retry("ping", remaining.min(1200) as u64, 2, |token| {
+                ServiceRequest::Ping { token }
+            })
+            .is_ok()
+            {
                 return true;
             }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(
+                Duration::from_millis(150).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
+        false
     }
 
     pub fn ping() -> Result<String, String> {
@@ -310,7 +317,7 @@ impl ServiceClient {
                 .map_err(|e| format!("序列化 Helper 请求失败：{e}"))?;
             payload.push(b'\n');
 
-            match send_pipe_roundtrip(&full_pipe_path(), &payload, remaining) {
+            match send_pipe_roundtrip(&full_pipe_path(), &payload, start + deadline) {
                 Ok(line) => {
                     let resp: ServiceResponse = match serde_json::from_slice(&line) {
                         Ok(r) => r,
@@ -347,7 +354,9 @@ impl ServiceClient {
                         start.elapsed().as_millis()
                     ));
                     if attempt < max_attempts {
-                        std::thread::sleep(Duration::from_millis(50));
+                        std::thread::sleep(
+                            Duration::from_millis(50).min(deadline.saturating_sub(start.elapsed())),
+                        );
                     }
                 }
             }
@@ -360,83 +369,136 @@ impl ServiceClient {
 fn send_pipe_roundtrip(
     pipe_path: &str,
     payload: &[u8],
-    timeout: Duration,
+    deadline: Instant,
 ) -> Result<Vec<u8>, (&'static str, String, usize, usize)> {
-    use std::ffi::OsStr;
-    use std::fs::OpenOptions;
-    use std::io::{Read, Write};
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-
-    let start = Instant::now();
-    let pipe_w: Vec<u16> = OsStr::new(pipe_path).encode_wide().chain(Some(0)).collect();
-
-    let mut file = loop {
-        match OpenOptions::new().read(true).write(true).open(pipe_path) {
-            Ok(f) => break f,
-            Err(e) => {
-                let remaining = timeout.saturating_sub(start.elapsed());
-                if remaining.is_zero() {
-                    return Err(("connect", e.to_string(), payload.len(), 0));
-                }
-                let wait_ms = remaining.as_millis().min(200) as u32;
-                let waited = unsafe { WaitNamedPipeW(pipe_w.as_ptr(), wait_ms) };
-                if waited == 0 {
-                    std::thread::sleep(Duration::from_millis(25).min(remaining));
-                }
-            }
-        }
+    use std::sync::OnceLock;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use tokio::runtime::{Builder, Runtime};
+    use tokio::time::{Instant as TokioInstant, sleep, timeout_at};
+    use windows_sys::Win32::Foundation::{
+        ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY,
     };
 
-    if let Err(e) = file.write_all(payload) {
-        return Err(("write", e.to_string(), payload.len(), 0));
-    }
-    let _ = file.flush();
+    static PIPE_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+    let pending = payload.len();
+    let runtime = PIPE_RUNTIME
+        .get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|e| ("connect", e.clone(), pending, 0))?;
+    let path = pipe_path.to_owned();
+    let payload = payload.to_vec();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    runtime.spawn(async move {
+        let roundtrip = async {
+            let deadline = TokioInstant::from_std(deadline);
+            let mut pipe = timeout_at(deadline, async {
+                loop {
+                    match ClientOptions::new().open(&path) {
+                        Ok(pipe) => return Ok(pipe),
+                        Err(e)
+                            if matches!(
+                                e.raw_os_error().map(|code| code as u32),
+                                Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+                            ) =>
+                        {
+                            sleep(Duration::from_millis(25)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            })
+            .await
+            .map_err(|_| ("connect", "timeout".to_string(), pending, 0))?
+            .map_err(|e| ("connect", e.to_string(), pending, 0))?;
 
-    let mut response = Vec::with_capacity(512);
-    let mut chunk = [0u8; 4096];
-    loop {
-        if start.elapsed() >= timeout {
-            return Err(("read", "timeout".to_string(), 0, response.len()));
-        }
-        match file.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                response.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = response.iter().position(|&b| b == b'\n') {
-                    response.truncate(pos);
-                    return Ok(response);
-                }
-                if response.len() > MAX_REQUEST_BYTES * 8 {
-                    return Err(("read", "response too large".to_string(), 0, response.len()));
-                }
-            }
-            Err(e) => {
-                if !response.is_empty() && e.raw_os_error() == Some(109) {
-                    // ERROR_BROKEN_PIPE after server closed cleanly
-                    break;
-                }
+            timeout_at(deadline, pipe.write_all(&payload))
+                .await
+                .map_err(|_| ("write", "timeout".to_string(), pending, 0))?
+                .map_err(|e| ("write", e.to_string(), pending, 0))?;
+
+            const MAX_RESPONSE_BYTES: usize = MAX_REQUEST_BYTES * 8;
+            let mut response = Vec::with_capacity(512);
+            let mut reader = BufReader::new(pipe.take((MAX_RESPONSE_BYTES + 1) as u64));
+            let read = timeout_at(deadline, reader.read_until(b'\n', &mut response))
+                .await
+                .map_err(|_| ("read", "timeout".to_string(), 0, response.len()))?;
+            if let Err(e) = read
+                && (response.is_empty() || e.raw_os_error() != Some(ERROR_BROKEN_PIPE as i32))
+            {
                 return Err(("read", e.to_string(), 0, response.len()));
             }
-        }
-    }
-
-    if response.is_empty() {
-        return Err(("read", "empty response".to_string(), 0, 0));
-    }
-    if let Some(pos) = response.iter().position(|&b| b == b'\n') {
-        response.truncate(pos);
-    }
-    Ok(response)
+            if response.last() == Some(&b'\n') {
+                response.pop();
+            }
+            if response.len() > MAX_RESPONSE_BYTES {
+                return Err(("read", "response too large".to_string(), 0, response.len()));
+            }
+            if response.is_empty() {
+                return Err(("read", "empty response".to_string(), 0, 0));
+            }
+            Ok(response)
+        };
+        let _ = send.send(roundtrip.await);
+    });
+    receive
+        .recv()
+        .map_err(|e| ("io", e.to_string(), pending, 0))?
 }
 
 #[cfg(not(windows))]
 fn send_pipe_roundtrip(
     _pipe_path: &str,
     payload: &[u8],
-    _timeout: Duration,
+    _deadline: Instant,
 ) -> Result<Vec<u8>, (&'static str, String, usize, usize)> {
     Err(("connect", "unsupported platform".to_string(), payload.len(), 0))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn pipe_client_times_out_when_connected_peer_never_replies() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let path = format!(r"\\.\pipe\NyanQ-client-test-{}", uuid::Uuid::new_v4());
+    let (ready, listening) = std::sync::mpsc::channel();
+    let (release, finish) = tokio::sync::oneshot::channel();
+    let worker = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let mut pipe = ServerOptions::new().create(&path).unwrap();
+                    ready.send(()).unwrap();
+                    pipe.connect().await.unwrap();
+                    let mut frame = [0u8; 5];
+                    pipe.read_exact(&mut frame).await.unwrap();
+                    assert_eq!(&frame, b"ping\n");
+                    let _ = tokio::time::timeout(Duration::from_secs(3), finish).await;
+                });
+        }
+    });
+    listening.recv_timeout(Duration::from_secs(3)).unwrap();
+    let started = Instant::now();
+    let response = send_pipe_roundtrip(&path, b"ping\n", started + Duration::from_millis(350));
+    let elapsed = started.elapsed();
+    let _ = release.send(());
+    worker.join().unwrap();
+    assert!(
+        matches!(response, Err(("read", ref detail, 0, 0)) if detail == "timeout"),
+        "{response:?}"
+    );
+    assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
 
 pub struct ServiceInstaller;

@@ -7,6 +7,7 @@ use nyanq_core::formatters::write_file_atomic;
 use nyanq_core::runtime_config::RuntimeConfig;
 use nyanq_core::types::AppSettings;
 use nyanq_core::yaml_doc::{DiffResult, YamlDocument, YamlNode, diff_yaml};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -465,10 +466,9 @@ impl MihomoConfigValidator {
 pub struct ConfigComposer;
 
 impl ConfigComposer {
-    pub fn compose_and_commit(
+    pub fn compose_validated(
         request: PipelineRequest,
-        candidate_path: &Path,
-        target_path: &Path,
+        candidate_dir: &Path,
         validate_core: Option<(&Path, &Path, u64)>,
         control: Option<ExecutionControl>,
     ) -> PipelineResult {
@@ -476,40 +476,46 @@ impl ConfigComposer {
         if !result.ok {
             return result;
         }
-
-        if let Err(e) = write_file_atomic(candidate_path, result.final_yaml.as_bytes()) {
-            result.ok = false;
-            result.error = format!("写入候选运行时配置失败：{e}");
-            return result;
-        }
-
-        if let Some((core_path, data_dir, timeout_ms)) = validate_core
-            && let Err(e) = MihomoConfigValidator::validate(core_path, candidate_path, data_dir, timeout_ms)
-        {
-            let _ = std::fs::remove_file(candidate_path);
-            result.ok = false;
-            result.error = e;
-            return result;
-        }
-
-        let bytes = match std::fs::read(candidate_path) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = std::fs::remove_file(candidate_path);
+        if let Some((core_path, data_dir, timeout_ms)) = validate_core {
+            let validated = (|| {
+                std::fs::create_dir_all(candidate_dir).map_err(|e| e.to_string())?;
+                let mut candidate = tempfile::Builder::new()
+                    .prefix("config-candidate-")
+                    .suffix(".yaml")
+                    .tempfile_in(candidate_dir)
+                    .map_err(|e| format!("创建候选运行时配置失败：{e}"))?;
+                candidate
+                    .write_all(result.final_yaml.as_bytes())
+                    .map_err(|e| format!("写入候选运行时配置失败：{e}"))?;
+                let candidate = candidate.into_temp_path();
+                MihomoConfigValidator::validate(core_path, &candidate, data_dir, timeout_ms)
+            })();
+            if let Err(error) = validated {
                 result.ok = false;
-                result.error = format!("读取候选配置失败：{e}");
-                return result;
+                result.error = error;
             }
-        };
+        }
+        result
+    }
 
-        if let Err(e) = write_file_atomic(target_path, &bytes) {
-            let _ = std::fs::remove_file(candidate_path);
+    pub fn compose_and_commit(
+        request: PipelineRequest,
+        candidate_path: &Path,
+        target_path: &Path,
+        validate_core: Option<(&Path, &Path, u64)>,
+        control: Option<ExecutionControl>,
+    ) -> PipelineResult {
+        let candidate_dir = candidate_path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut result = Self::compose_validated(request, candidate_dir, validate_core, control);
+        if result.ok
+            && let Err(e) = write_file_atomic(target_path, result.final_yaml.as_bytes())
+        {
             result.ok = false;
             result.error = format!("提交运行时配置失败：{e}");
-            return result;
         }
-
-        let _ = std::fs::remove_file(candidate_path);
         result
     }
 }

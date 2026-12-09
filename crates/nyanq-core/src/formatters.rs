@@ -222,66 +222,38 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 pub fn write_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tmp");
-    let tmp_name = format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        // On Windows, rename fails if destination already exists; replace atomically or remove+rename
-        #[cfg(windows)]
-        {
-            if replace_file_windows(&tmp_path, path).is_ok() {
-                return Ok(());
-            }
-        }
-        let _ = std::fs::remove_file(path);
-        if let Err(err2) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(if err2.kind() == std::io::ErrorKind::NotFound {
-                err
-            } else {
-                err2
-            });
-        }
-    }
-    Ok(())
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map(|_| ()).map_err(|err| err.error)
 }
 
-#[cfg(windows)]
-fn replace_file_windows(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{
-        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-    };
+#[cfg(all(test, windows))]
+#[test]
+fn atomic_write_preserves_existing_file_when_replace_is_denied() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
-    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    let ok = unsafe {
-        MoveFileExW(
-            from_w.as_ptr(),
-            to_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    write_file_atomic(&path, b"original").unwrap();
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&path)
+        .unwrap();
+    assert!(write_file_atomic(&path, b"replaced").is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+    drop(reader);
+    write_file_atomic(&path, b"replaced").unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"replaced");
 }
 
 pub fn local_lan_ip() -> String {

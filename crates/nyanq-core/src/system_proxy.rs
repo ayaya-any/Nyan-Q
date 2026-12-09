@@ -19,6 +19,17 @@ struct Inner {
     snapshot: ProxySnapshot,
 }
 
+impl Inner {
+    fn restore(
+        &mut self,
+        restore: impl FnOnce(&ProxySnapshot) -> Result<(), String>,
+    ) -> Result<(), String> {
+        restore(&self.snapshot)?;
+        *self = Self::default();
+        Ok(())
+    }
+}
+
 /// Manages Windows per-user Internet Settings system proxy with snapshot/restore.
 #[derive(Debug, Default)]
 pub struct SystemProxy {
@@ -52,9 +63,7 @@ impl SystemProxy {
             .inner
             .lock()
             .map_err(|_| "系统代理锁状态异常".to_string())?;
-        restore_snapshot(&inner.snapshot)?;
-        inner.applied_by_us = false;
-        Ok(())
+        inner.restore(restore_snapshot)
     }
 
     pub fn restore_original(&self) {
@@ -311,6 +320,7 @@ fn apply_system_proxy(port: u16) -> Result<(), String> {
 
 #[cfg(windows)]
 fn restore_snapshot(snap: &ProxySnapshot) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, RegCloseKey,
         RegDeleteValueW, RegOpenKeyExW, RegSetValueExW,
@@ -331,98 +341,60 @@ fn restore_snapshot(snap: &ProxySnapshot) -> Result<(), String> {
         return Err(format!("无法打开系统代理注册表项（错误码 {rc}）"));
     }
 
-    if !snap.captured {
-        if let Some(cur_server) = reg_read_string(hkey, "ProxyServer")
-            && is_loopback_proxy(&cur_server)
-        {
-            let zero: u32 = 0;
-            let name = wide("ProxyEnable");
+    let set_enable = |enable: u32| {
+        let name = wide("ProxyEnable");
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                name.as_ptr(),
+                0,
+                REG_DWORD,
+                (&enable as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        }
+    };
+    let restore_string = |key: &str, exists: bool, value: &str| {
+        let key = wide(key);
+        if exists {
+            let value = wide(value);
             unsafe {
                 RegSetValueExW(
                     hkey,
-                    name.as_ptr(),
+                    key.as_ptr(),
                     0,
-                    REG_DWORD,
-                    (&zero as *const u32).cast(),
-                    std::mem::size_of::<u32>() as u32,
-                );
+                    REG_SZ,
+                    value.as_ptr().cast(),
+                    (value.len() * 2) as u32,
+                )
+            }
+        } else {
+            match unsafe { RegDeleteValueW(hkey, key.as_ptr()) } {
+                ERROR_FILE_NOT_FOUND => 0,
+                rc => rc,
             }
         }
-        unsafe {
-            RegCloseKey(hkey);
-        }
-        notify_wininet();
-        return Ok(());
-    }
-
-    let enable_name = wide("ProxyEnable");
-    if snap.enable_exists {
-        unsafe {
-            RegSetValueExW(
-                hkey,
-                enable_name.as_ptr(),
-                0,
-                REG_DWORD,
-                (&snap.enable as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-        }
+    };
+    let results = if snap.captured {
+        [
+            restore_string("ProxyServer", snap.server_exists, &snap.server),
+            restore_string("ProxyOverride", snap.override_exists, &snap.override_list),
+            set_enable(if snap.enable_exists { snap.enable } else { 0 }),
+        ]
+    } else if reg_read_string(hkey, "ProxyServer").is_some_and(|server| is_loopback_proxy(&server))
+    {
+        [0, 0, set_enable(0)]
     } else {
-        let zero: u32 = 0;
-        unsafe {
-            RegSetValueExW(
-                hkey,
-                enable_name.as_ptr(),
-                0,
-                REG_DWORD,
-                (&zero as *const u32).cast(),
-                std::mem::size_of::<u32>() as u32,
-            );
-        }
-    }
-
-    let server_name = wide("ProxyServer");
-    if snap.server_exists {
-        let val = wide(&snap.server);
-        unsafe {
-            RegSetValueExW(
-                hkey,
-                server_name.as_ptr(),
-                0,
-                REG_SZ,
-                val.as_ptr().cast(),
-                (val.len() * 2) as u32,
-            );
-        }
-    } else {
-        unsafe {
-            RegDeleteValueW(hkey, server_name.as_ptr());
-        }
-    }
-
-    let override_name = wide("ProxyOverride");
-    if snap.override_exists {
-        let val = wide(&snap.override_list);
-        unsafe {
-            RegSetValueExW(
-                hkey,
-                override_name.as_ptr(),
-                0,
-                REG_SZ,
-                val.as_ptr().cast(),
-                (val.len() * 2) as u32,
-            );
-        }
-    } else {
-        unsafe {
-            RegDeleteValueW(hkey, override_name.as_ptr());
-        }
-    }
+        [0; 3]
+    };
 
     unsafe {
         RegCloseKey(hkey);
     }
     notify_wininet();
+    if let Some(rc) = results.into_iter().find(|rc| *rc != 0) {
+        return Err(format!("无法恢复系统代理注册表项（错误码 {rc}）"));
+    }
     Ok(())
 }
 
@@ -442,4 +414,36 @@ fn apply_system_proxy(_port: u16) -> Result<(), String> {
 #[cfg(not(windows))]
 fn restore_snapshot(_snap: &ProxySnapshot) -> Result<(), String> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_is_retained_for_retry_and_cleared_after_restore() {
+        let mut active = Inner {
+            applied_by_us: true,
+            snapshot: ProxySnapshot {
+                captured: true,
+                server: "original:3128".into(),
+                ..Default::default()
+            },
+        };
+        assert!(
+            active
+                .restore(|_| Err("registry unavailable".into()))
+                .is_err()
+        );
+        assert!(active.applied_by_us);
+        assert!(active.snapshot.captured);
+        active
+            .restore(|snapshot| {
+                assert_eq!(snapshot.server, "original:3128");
+                Ok(())
+            })
+            .unwrap();
+        assert!(!active.applied_by_us);
+        assert!(!active.snapshot.captured);
+    }
 }

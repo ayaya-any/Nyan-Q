@@ -33,7 +33,7 @@ pub enum KernelHandleState {
 /// Manages Mihomo in either direct child-process mode (with Windows Job Object & graceful CTRL_BREAK)
 /// or privileged Helper Service mode (with disconnect backoff & independent controller/PID verification).
 pub struct MihomoProcess {
-    inner: Mutex<Inner>,
+    inner: Arc<Mutex<Inner>>,
     running: Arc<AtomicBool>,
     service_mode: Arc<AtomicBool>,
     pid: Arc<AtomicU32>,
@@ -67,7 +67,7 @@ impl Default for MihomoProcess {
 impl MihomoProcess {
     pub fn new() -> Self {
         Self {
-            inner: Mutex::new(Inner {
+            inner: Arc::new(Mutex::new(Inner {
                 child: None,
                 #[cfg(windows)]
                 job_handle: create_kill_on_close_job(),
@@ -81,7 +81,7 @@ impl MihomoProcess {
                 secret: String::new(),
                 log_cb: None,
                 exit_cb: None,
-            }),
+            })),
             running: Arc::new(AtomicBool::new(false)),
             service_mode: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(AtomicU32::new(0)),
@@ -139,7 +139,9 @@ impl MihomoProcess {
         controller_port: u16,
         secret: &str,
     ) -> Result<u32, String> {
-        self.stop_and_wait(3000);
+        if !self.stop_and_wait(3000) {
+            return Err("未能确认旧的 Mihomo 内核已停止".to_string());
+        }
         self.stopping.store(false, Ordering::SeqCst);
 
         let mut cmd = Command::new(core_path);
@@ -179,12 +181,11 @@ impl MihomoProcess {
             g.controller_port = controller_port;
             g.secret = secret.to_string();
             g.child = Some(child);
+            self.service_mode.store(false, Ordering::SeqCst);
+            self.pid.store(pid, Ordering::SeqCst);
+            self.running.store(true, Ordering::SeqCst);
             (g.log_cb.clone(), g.exit_cb.clone())
         };
-
-        self.service_mode.store(false, Ordering::SeqCst);
-        self.pid.store(pid, Ordering::SeqCst);
-        self.running.store(true, Ordering::SeqCst);
 
         if let Some(out) = stdout {
             let cb = log_cb.clone();
@@ -204,22 +205,38 @@ impl MihomoProcess {
         // Watch process exit asynchronously
         let running_flag = self.running.clone();
         let pid_atomic = self.pid.clone();
-        let stopping_flag = self.stopping.clone();
+        let inner = Arc::downgrade(&self.inner);
         std::thread::Builder::new()
             .name("mihomo-exit-watcher".into())
             .spawn(move || {
-                wait_for_pid_exit(pid);
-                let was_running = running_flag.swap(false, Ordering::SeqCst);
-                pid_atomic.store(0, Ordering::SeqCst);
-                if was_running
-                    && let Some(cb) = exit_cb
-                {
-                    if stopping_flag.load(Ordering::SeqCst) {
-                        cb(ProcessExitReason::Normal(0));
-                    } else {
-                        cb(ProcessExitReason::Crashed(
-                            "Mihomo 内核进程意外退出".to_string(),
-                        ));
+                loop {
+                    {
+                        let Some(inner) = inner.upgrade() else {
+                            break;
+                        };
+                        let Ok(mut state) = inner.lock() else {
+                            break;
+                        };
+                        let Some(child) = state.child.as_mut().filter(|child| child.id() == pid)
+                        else {
+                            break;
+                        };
+                        match child.try_wait() {
+                            Ok(None) => {}
+                            Ok(Some(_)) => {
+                                state.child.take();
+                                pid_atomic.store(0, Ordering::SeqCst);
+                                running_flag.store(false, Ordering::SeqCst);
+                                drop(state);
+                                if let Some(cb) = exit_cb {
+                                    cb(ProcessExitReason::Crashed(
+                                        "Mihomo 内核进程意外退出".into(),
+                                    ));
+                                }
+                                break;
+                            }
+                            Err(_) => break,
+                        }
                     }
                 }
             })
@@ -235,7 +252,9 @@ impl MihomoProcess {
         controller_port: u16,
         secret: &str,
     ) -> Result<(), String> {
-        self.stop_and_wait(3000);
+        if !self.stop_and_wait(3000) {
+            return Err("未能确认旧的 Mihomo 内核已停止".to_string());
+        }
         self.stopping.store(false, Ordering::SeqCst);
 
         ServiceClient::start(config_path, data_dir, controller_port, secret)?;
@@ -639,22 +658,6 @@ fn send_ctrl_break(_pid: u32) -> bool {
 
 #[cfg(windows)]
 const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
-
-#[cfg(windows)]
-fn wait_for_pid_exit(pid: u32) {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{INFINITE, OpenProcess, WaitForSingleObject};
-    unsafe {
-        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if !h.is_null() {
-            WaitForSingleObject(h, INFINITE);
-            CloseHandle(h);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn wait_for_pid_exit(_pid: u32) {}
 
 #[cfg(windows)]
 fn open_sync_handle(pid: u32) -> isize {

@@ -1,7 +1,8 @@
 use crate::assets::STARTER_YAML;
+use crate::core_operations::{CoreOperations, CoreRequest};
 use chrono::{Local, Utc};
 use gpui_kit::{AppContext as _, AsyncApp, Context, EventEmitter, Task};
-use nyanq_core::formatters::{format_rate, local_lan_ip};
+use nyanq_core::formatters::{format_rate, local_lan_ip, write_file_atomic};
 use nyanq_core::mihomo_api::MihomoApi;
 use nyanq_core::mihomo_process::{
     MihomoProcess, ProcessExitReason, current_process_working_set_bytes,
@@ -9,7 +10,7 @@ use nyanq_core::mihomo_process::{
 use nyanq_core::network_probe::{NetworkProbe, initial_site_latencies};
 use nyanq_core::paths::AppPaths;
 use nyanq_core::profile_store::{ProfileStore, download_subscription};
-use nyanq_core::runtime_config::RuntimeConfig;
+use nyanq_core::runtime_config::{RuntimeConfig, RuntimeConfigResult};
 use nyanq_core::service_protocol::{ServiceClient, ServiceInstaller, token_path};
 use nyanq_core::settings::SettingsStore;
 use nyanq_core::system_proxy::SystemProxy;
@@ -24,12 +25,12 @@ use nyanq_scripting::pipeline::{ConfigComposer, PipelineRequest};
 use nyanq_scripting::repository::ScriptRepository;
 use nyanq_scripting::types::{
     ScriptExecutionLimits, ScriptLogLevel, ScriptMetadata, ScriptSettings, ScriptSourceKind,
+    ScriptStep,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -38,6 +39,53 @@ const MAX_TRAFFIC_SAMPLES: usize = 60;
 const MAX_MEMORY_SAMPLES: usize = 24;
 const MAX_LOG_ENTRIES: usize = 3000;
 const APP_LOG_ROTATE_BYTES: u64 = 2 * 1024 * 1024;
+
+type ConfigError = (String, Option<String>);
+
+struct CoreConfig {
+    raw_yaml: String,
+    profile_name: String,
+    settings: AppSettings,
+    steps: Vec<ScriptStep>,
+    script_settings: ScriptSettings,
+}
+
+impl CoreConfig {
+    fn prepare(
+        self,
+        core_path: Option<&Path>,
+        data_dir: &Path,
+        runtime: &Path,
+    ) -> Result<RuntimeConfigResult, ConfigError> {
+        if self.steps.is_empty() {
+            return RuntimeConfig::build(&self.raw_yaml, &self.settings).map_err(|e| (e, None));
+        }
+        let pipeline = PipelineRequest {
+            raw_yaml: self.raw_yaml,
+            profile_name: self.profile_name,
+            settings: self.settings,
+            steps: self.steps,
+            limits: ScriptExecutionLimits::from(&self.script_settings),
+            stop_on_error: self.script_settings.stop_on_error,
+            apply_client_settings: true,
+            compute_diff: false,
+        };
+        let validator = core_path.map(|core| (core, data_dir, 20_000));
+        let candidate_dir = runtime.parent().unwrap_or_else(|| Path::new("."));
+        let result = ConfigComposer::compose_validated(pipeline, candidate_dir, validator, None);
+        if !result.ok {
+            return Err((result.error, result.failing_script_id));
+        }
+        Ok(RuntimeConfigResult {
+            yaml: result.final_yaml,
+            warnings: result.warnings,
+        })
+    }
+}
+
+fn commit_runtime_config(path: &Path, yaml: &str) -> Result<(), ConfigError> {
+    write_file_atomic(path, yaml.as_bytes()).map_err(|e| (format!("写入运行时配置失败：{e}"), None))
+}
 
 #[derive(Debug, Clone)]
 pub enum AppEvent {
@@ -111,7 +159,7 @@ pub struct AppState {
     pending_probe_refresh: bool,
     last_sub_attempt: HashMap<String, Instant>,
     pending_script_rollback: HashMap<String, String>,
-    reload_generation: Arc<AtomicU64>,
+    core_operations: Arc<CoreOperations>,
     shutting_down: bool,
 
     _tasks: Vec<Task<()>>,
@@ -210,7 +258,7 @@ impl AppState {
             pending_probe_refresh: false,
             last_sub_attempt: HashMap::new(),
             pending_script_rollback: HashMap::new(),
-            reload_generation: Arc::new(AtomicU64::new(0)),
+            core_operations: Arc::default(),
             shutting_down: false,
             _tasks: Vec::new(),
         };
@@ -345,6 +393,9 @@ impl AppState {
     // =========================================================================
 
     pub fn start_core(&mut self, cx: &mut Context<Self>) {
+        if self.shutting_down {
+            return;
+        }
         if self.demo {
             self.core_state = CoreState::Running;
             cx.notify();
@@ -394,74 +445,45 @@ impl AppState {
         );
         cx.notify();
 
-        let steps = self.scripts.resolve_steps(&active.id);
-        let script_settings = self.scripts.settings().clone();
-        let settings = self.settings.clone();
+        let operations = self.core_operations.clone();
+        let request = operations.begin_lifecycle();
+        let config = self.core_config(active, raw_yaml);
         let data_dir = AppPaths::data_dir();
         let runtime_cfg = AppPaths::runtime_config_file();
-        let candidate_cfg = AppPaths::candidate_config_file();
         let process = self.process.clone();
-        let profile_name = active.name.clone();
-        let tun = settings.tun_enabled;
-        let controller_port = settings.controller_port;
-        let secret = settings.secret.clone();
+        let tun = self.settings.tun_enabled;
+        let controller_port = self.settings.controller_port;
+        let secret = self.settings.secret.clone();
+        let api = self.api();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let build_res: Result<(Vec<String>, bool), (String, Option<String>)> = cx
+            let build_res = cx
                 .background_spawn(async move {
-                    let warnings = if !steps.is_empty() {
-                        let req = PipelineRequest {
-                            raw_yaml,
-                            profile_name,
-                            settings: settings.clone(),
-                            steps,
-                            limits: ScriptExecutionLimits::from(&script_settings),
-                            stop_on_error: script_settings.stop_on_error,
-                            apply_client_settings: true,
-                            compute_diff: false,
-                        };
-                        let res = ConfigComposer::compose_and_commit(
-                            req,
-                            &candidate_cfg,
-                            &runtime_cfg,
-                            Some((&core_path, &data_dir, 20_000)),
-                            None,
-                        );
-                        if !res.ok {
-                            return Err((res.error, res.failing_script_id));
-                        }
-                        res.warnings
-                    } else {
-                        match RuntimeConfig::write(&raw_yaml, &settings, &runtime_cfg) {
-                            Ok(built) => built.warnings,
-                            Err(e) => return Err((e, None)),
-                        }
-                    };
+                    let prepared = config.prepare(Some(&core_path), &data_dir, &runtime_cfg);
+                    operations.run(request, || {
+                        let built = prepared?;
+                        commit_runtime_config(&runtime_cfg, &built.yaml)?;
 
-                    // Launch via Helper Service when TUN is enabled and available; else direct
-                    let use_service = tun && ServiceClient::is_available();
-                    if use_service {
-                        process
-                            .start_via_service(&data_dir, &runtime_cfg, controller_port, &secret)
-                            .map_err(|e| (e, None))?;
-                    } else {
-                        process
-                            .start_direct(
-                                &core_path,
-                                &data_dir,
-                                &runtime_cfg,
-                                controller_port,
-                                &secret,
-                            )
-                            .map_err(|e| (e, None))?;
-                    }
-                    Ok((warnings, use_service))
+                        let use_service = tun && ServiceClient::is_available();
+                        if use_service {
+                            process.start_via_service(&data_dir, &runtime_cfg, controller_port, &secret)
+                                .map_err(|e| (e, None))?;
+                        } else {
+                            process.start_direct(&core_path, &data_dir, &runtime_cfg, controller_port, &secret)
+                                .map_err(|e| (e, None))?;
+                        }
+                        Ok::<_, ConfigError>((built.warnings, use_service))
+                    })
                 })
                 .await;
 
-            match build_res {
-                Ok((warnings, use_service)) => {
-                    let _ = this.update(cx, |state, cx| {
+            let Some(build_res) = build_res else { return; };
+            let _ = this.update(cx, |state, cx| {
+                if !state.core_operations.is_current(request) {
+                    return;
+                }
+                match build_res {
+                    Ok((warnings, use_service)) => {
                         for w in warnings {
                             state.append_log(LogLevel::Warning, w);
                         }
@@ -474,31 +496,40 @@ impl AppState {
                                 "Mihomo 进程已启动，正在等待控制器就绪…"
                             },
                         );
-                        state.poll_until_core_ready(cx);
+                        state.poll_until_core_ready(request, api, cx);
                         cx.notify();
-                    });
-                }
-                Err((err, failing_sid)) => {
-                    let _ = this.update(cx, |state, cx| {
+                    }
+                    Err((err, failing_sid)) => {
                         state.core_state = CoreState::Failed;
                         if let Some(sid) = failing_sid {
                             state.try_auto_rollback_script(&sid);
                         }
                         state.emit_notify(LogLevel::Error, format!("启动失败：{err}"), cx);
                         cx.notify();
-                    });
+                    }
                 }
-            }
+            });
         })
         .detach();
     }
 
-    fn poll_until_core_ready(&mut self, cx: &mut Context<Self>) {
-        let api = self.api();
+    fn poll_until_core_ready(
+        &mut self,
+        request: CoreRequest,
+        api: MihomoApi,
+        cx: &mut Context<Self>,
+    ) {
         let rt = self.rt.clone();
+        let operations = self.core_operations.clone();
+        let process = self.process.clone();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let deadline = Instant::now() + Duration::from_secs(35);
-            while Instant::now() < deadline {
+            let mut exited = false;
+            while operations.is_current(request) && Instant::now() < deadline {
+                if !process.is_running() {
+                    exited = true;
+                    break;
+                }
                 let version_res = cx
                     .background_spawn({
                         let api = api.clone();
@@ -508,39 +539,48 @@ impl AppState {
                     .await;
 
                 if let Ok((ver, _meta)) = version_res {
-                    let _ = this.update(cx, |state, cx| {
-                        if state.core_state != CoreState::Starting {
-                            return;
-                        }
-                        state.on_core_ready(ver, cx);
-                    });
-                    return;
-                }
-
-                let still_starting = this
-                    .read_with(cx, |s, _| {
-                        s.core_state == CoreState::Starting && s.process.is_running()
-                    })
-                    .unwrap_or(false);
-                if !still_starting {
-                    return;
+                    let finished = this
+                        .update(cx, |state, cx| {
+                            if !state.core_operations.is_current(request) {
+                                return true;
+                            }
+                            if !state.process.is_running() {
+                                return false;
+                            }
+                            state.on_core_ready(ver, cx);
+                            true
+                        })
+                        .unwrap_or(true);
+                    if finished {
+                        return;
+                    }
                 }
                 cx.background_executor()
                     .timer(Duration::from_millis(800))
                     .await;
             }
 
+            if !operations.is_current(request) {
+                return;
+            }
+            if !exited {
+                cx.background_spawn(async move {
+                    operations.run(request, || process.stop_and_wait(2500))
+                })
+                .await;
+            }
             let _ = this.update(cx, |state, cx| {
-                if state.core_state == CoreState::Starting {
-                    state.core_state = CoreState::Failed;
-                    state.process.stop_and_wait(2500);
-                    state.emit_notify(
-                        LogLevel::Error,
-                        "等待 Mihomo 控制器就绪超时（35 秒），请检查日志或端口占用",
-                        cx,
-                    );
-                    cx.notify();
+                if !state.core_operations.is_current(request) {
+                    return;
                 }
+                state.core_state = CoreState::Failed;
+                let message = if exited {
+                    "Mihomo 内核在控制器就绪前退出，请检查日志"
+                } else {
+                    "等待 Mihomo 控制器就绪超时（35 秒），请检查日志或端口占用"
+                };
+                state.emit_notify(LogLevel::Error, message, cx);
+                cx.notify();
             });
         })
         .detach();
@@ -596,6 +636,9 @@ impl AppState {
     }
 
     pub fn stop_core(&mut self, restart_after: bool, cx: &mut Context<Self>) {
+        if self.shutting_down {
+            return;
+        }
         if self.demo {
             self.core_state = if restart_after {
                 CoreState::Running
@@ -605,6 +648,8 @@ impl AppState {
             cx.notify();
             return;
         }
+        let operations = self.core_operations.clone();
+        let request = operations.begin_lifecycle();
         if self.core_state == CoreState::Stopped {
             if restart_after {
                 self.start_core(cx);
@@ -621,10 +666,18 @@ impl AppState {
 
         let process = self.process.clone();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let ok = cx
-                .background_spawn(async move { process.stop_and_wait(4000) })
-                .await;
+            let Some(ok) = cx
+                .background_spawn(
+                    async move { operations.run(request, || process.stop_and_wait(4000)) },
+                )
+                .await
+            else {
+                return;
+            };
             let _ = this.update(cx, |state, cx| {
+                if !state.core_operations.is_current(request) {
+                    return;
+                }
                 if ok {
                     state.core_state = CoreState::Stopped;
                     state.started_at = None;
@@ -647,7 +700,11 @@ impl AppState {
                 cx.background_executor()
                     .timer(Duration::from_millis(220))
                     .await;
-                let _ = this.update(cx, |state, cx| state.start_core(cx));
+                let _ = this.update(cx, |state, cx| {
+                    if state.core_operations.is_current(request) {
+                        state.start_core(cx);
+                    }
+                });
             }
         })
         .detach();
@@ -658,25 +715,31 @@ impl AppState {
     }
 
     pub fn schedule_config_reload(&mut self, cx: &mut Context<Self>) {
-        if self.demo || self.core_state != CoreState::Running {
+        if self.shutting_down || self.demo || self.core_state != CoreState::Running {
             return;
         }
-        let reload_gen = self.reload_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let gen_ref = self.reload_generation.clone();
+        let request = self.core_operations.begin_reload();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(Duration::from_millis(160))
                 .await;
-            if gen_ref.load(Ordering::SeqCst) != reload_gen {
-                return;
-            }
-            let _ = this.update(cx, |state, cx| state.perform_config_reload(cx));
+            let _ = this.update(cx, |state, cx| state.perform_config_reload(request, cx));
         })
         .detach();
     }
 
-    fn perform_config_reload(&mut self, cx: &mut Context<Self>) {
-        if self.core_state != CoreState::Running {
+    fn core_config(&self, active: Profile, raw_yaml: String) -> CoreConfig {
+        CoreConfig {
+            raw_yaml,
+            profile_name: active.name,
+            settings: self.settings.clone(),
+            steps: self.scripts.resolve_steps(&active.id),
+            script_settings: self.scripts.settings().clone(),
+        }
+    }
+
+    fn perform_config_reload(&mut self, request: CoreRequest, cx: &mut Context<Self>) {
+        if self.core_state != CoreState::Running || !self.core_operations.is_current(request) {
             return;
         }
         let Some(active) = self.profiles.active_profile().cloned() else {
@@ -685,79 +748,61 @@ impl AppState {
         let Ok(raw_yaml) = self.profiles.read_config_content(&active.id) else {
             return;
         };
-        let steps = self.scripts.resolve_steps(&active.id);
-        let script_settings = self.scripts.settings().clone();
-        let settings = self.settings.clone();
+        let config = self.core_config(active, raw_yaml);
         let data_dir = AppPaths::data_dir();
         let runtime_cfg = AppPaths::runtime_config_file();
-        let candidate_cfg = AppPaths::candidate_config_file();
-        let core_path = AppPaths::resolve_core_path(&settings.core_path);
+        let core_path = AppPaths::resolve_core_path(&self.settings.core_path);
         let api = self.api();
         let rt = self.rt.clone();
-        let profile_name = active.name.clone();
+        let operations = self.core_operations.clone();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let outcome: Result<Vec<String>, (String, Option<String>)> = cx
+            let outcome = cx
                 .background_spawn(async move {
-                    let warnings = if !steps.is_empty() {
-                        let req = PipelineRequest {
-                            raw_yaml,
-                            profile_name,
-                            settings: settings.clone(),
-                            steps,
-                            limits: ScriptExecutionLimits::from(&script_settings),
-                            stop_on_error: script_settings.stop_on_error,
-                            apply_client_settings: true,
-                            compute_diff: false,
-                        };
-                        let validator = core_path.as_deref().map(|p| (p, data_dir.as_path(), 20_000));
-                        let res = ConfigComposer::compose_and_commit(
-                            req,
-                            &candidate_cfg,
-                            &runtime_cfg,
-                            validator,
-                            None,
-                        );
-                        if !res.ok {
-                            return Err((res.error, res.failing_script_id));
-                        }
-                        res.warnings
-                    } else {
-                        match RuntimeConfig::write(&raw_yaml, &settings, &runtime_cfg) {
-                            Ok(built) => built.warnings,
-                            Err(e) => return Err((e, None)),
-                        }
-                    };
-
-                    rt.block_on(api.reload_config(&runtime_cfg))
-                        .map_err(|e| (e, None))?;
-                    Ok(warnings)
+                    let prepared = config.prepare(core_path.as_deref(), &data_dir, &runtime_cfg);
+                    operations.run(request, || {
+                        let built = prepared?;
+                        commit_runtime_config(&runtime_cfg, &built.yaml)?;
+                        rt.block_on(api.reload_config(&runtime_cfg))
+                            .map_err(|e| (e, None))?;
+                        Ok::<_, ConfigError>(built.warnings)
+                    })
                 })
                 .await;
 
-            let _ = this.update(cx, |state, cx| match outcome {
-                Ok(warnings) => {
-                    for w in warnings {
-                        state.append_log(LogLevel::Warning, w);
-                    }
-                    state.pending_script_rollback.clear();
-                    state.append_log(LogLevel::Info, "运行时配置已热重载");
-                    if state.settings.system_proxy_enabled && state.system_proxy.applied_by_us() {
-                        let _ = state.system_proxy.enable(state.settings.mixed_port);
-                    }
-                    state.refresh_api_snapshot(cx);
-                    state.refresh_rules(cx);
-                    if state.window_visible {
-                        state.refresh_network_probes(cx);
-                    }
-                    cx.notify();
+            let Some(outcome) = outcome else {
+                return;
+            };
+            let _ = this.update(cx, |state, cx| {
+                if state.core_state != CoreState::Running
+                    || !state.core_operations.is_current(request)
+                {
+                    return;
                 }
-                Err((err, failing_sid)) => {
-                    if let Some(sid) = failing_sid {
-                        state.try_auto_rollback_script(&sid);
+                match outcome {
+                    Ok(warnings) => {
+                        for w in warnings {
+                            state.append_log(LogLevel::Warning, w);
+                        }
+                        state.pending_script_rollback.clear();
+                        state.append_log(LogLevel::Info, "运行时配置已热重载");
+                        if state.settings.system_proxy_enabled && state.system_proxy.applied_by_us() {
+                            let _ = state.system_proxy.enable(state.settings.mixed_port);
+                        }
+                        state.refresh_api_snapshot(cx);
+                        state.refresh_rules(cx);
+                        if state.window_visible {
+                            state.refresh_network_probes(cx);
+                        }
+                        cx.notify();
                     }
-                    state.emit_notify(LogLevel::Error, format!("热重载配置失败：{err}"), cx);
-                    cx.notify();
+                    Err((err, failing_sid)) => {
+                        if let Some(sid) = failing_sid {
+                            state.try_auto_rollback_script(&sid);
+                        }
+                        state.emit_notify(LogLevel::Error, format!("热重载配置失败：{err}"), cx);
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -1972,7 +2017,9 @@ impl AppState {
                             .and_then(|mut g| g.take());
                         if let Some(reason) = exit_reason
                             && state.core_state == CoreState::Running
+                            && !state.process.is_running()
                         {
+                            state.core_operations.begin_lifecycle();
                             state.stop_traffic_stream();
                             if state.system_proxy.applied_by_us() {
                                 let _ = state.system_proxy.disable();
@@ -2072,6 +2119,17 @@ impl AppState {
                             state.maybe_auto_update_subscription(cx);
                         }
 
+                        if !state.demo
+                            && tick_count.is_multiple_of(60)
+                            && !state.script_busy
+                            && let Some(id) = state
+                                .scripts
+                                .next_due_update(Utc::now())
+                                .map(|s| s.id.clone())
+                        {
+                            state.check_script_remote_update(id, false, cx);
+                        }
+
                         if changed {
                             cx.notify();
                         }
@@ -2087,19 +2145,37 @@ impl AppState {
 
         // Helper service status poll loop (only active when running in service mode)
         let proc_c = self.process.clone();
-        let t2 = cx.spawn(async move |this, cx: &mut AsyncApp| loop {
-            let sleep_ms = if proc_c.is_running() && proc_c.is_service_mode() {
-                let p = proc_c.clone();
-                cx.background_spawn(async move { p.poll_service_tick() }).await
-            } else {
-                1000
-            };
-            if this.upgrade().is_none() {
-                break;
+        let t2 = cx.spawn(async move |this, cx: &mut AsyncApp| {
+            loop {
+                let Ok(active) = this.read_with(cx, |state, _| {
+                    (!state.shutting_down
+                        && matches!(state.core_state, CoreState::Starting | CoreState::Running))
+                    .then(|| {
+                        (
+                            state.core_operations.clone(),
+                            state.core_operations.current_lifecycle(),
+                        )
+                    })
+                }) else {
+                    break;
+                };
+                let sleep_ms = if proc_c.is_running()
+                    && proc_c.is_service_mode()
+                    && let Some((operations, request)) = active
+                {
+                    let p = proc_c.clone();
+                    cx.background_spawn(
+                        async move { operations.run(request, || p.poll_service_tick()) },
+                    )
+                    .await
+                    .unwrap_or(1000)
+                } else {
+                    1000
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(sleep_ms))
+                    .await;
             }
-            cx.background_executor()
-                .timer(Duration::from_millis(sleep_ms))
-                .await;
         });
         self._tasks.push(t2);
     }
@@ -2254,14 +2330,14 @@ impl AppState {
             return;
         }
         self.shutting_down = true;
+        let request = self.core_operations.begin_lifecycle();
         self.stop_traffic_stream();
         if !self.demo {
             if self.system_proxy.applied_by_us() {
                 let _ = self.system_proxy.disable();
             }
-            if self.process.is_running() {
-                self.process.stop_and_wait(4000);
-            }
+            self.core_operations
+                .run(request, || self.process.stop_and_wait(4000));
         }
     }
 

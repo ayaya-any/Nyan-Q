@@ -9,7 +9,9 @@ pub struct ServiceServer {
     pipe_path: String,
     token: Vec<u8>,
     runtime: Arc<ServiceRuntime>,
-    stop_flag: Arc<AtomicBool>,
+    stop_flag: AtomicBool,
+    #[cfg(windows)]
+    stop_notify: tokio::sync::Notify,
 }
 
 impl ServiceServer {
@@ -18,20 +20,16 @@ impl ServiceServer {
             pipe_path: format!(r"\\.\pipe\{pipe_name}"),
             token: token.into_bytes(),
             runtime,
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_flag: AtomicBool::new(false),
+            #[cfg(windows)]
+            stop_notify: tokio::sync::Notify::new(),
         }
     }
 
     pub fn signal_stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        // Connect once to unblock ConnectNamedPipe cleanly
         #[cfg(windows)]
-        {
-            let _ = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.pipe_path);
-        }
+        self.stop_notify.notify_one();
     }
 
     pub fn handle_raw_frame(&self, raw: &[u8]) -> ServiceResponse {
@@ -95,152 +93,195 @@ impl ServiceServer {
 
     #[cfg(windows)]
     pub fn run_blocking(self: Arc<Self>) -> Result<(), String> {
-        use std::ffi::OsStr;
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Foundation::{
-            CloseHandle, ERROR_PIPE_CONNECTED, GetLastError, INVALID_HANDLE_VALUE, LocalFree,
-        };
+        self.run_with_timeout(std::time::Duration::from_millis(
+            nyanq_core::service_protocol::CLIENT_TIMEOUT_MS,
+        ))
+    }
+
+    #[cfg(windows)]
+    fn run_with_timeout(&self, io_timeout: std::time::Duration) -> Result<(), String> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
         use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-        use windows_sys::Win32::Storage::FileSystem::{
-            FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
-        };
-        use windows_sys::Win32::System::Pipes::{
-            ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-            PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-        };
 
-        let pipe_w: Vec<u16> = OsStr::new(&self.pipe_path)
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        // World read/write access on pipe; per-request 256-bit constant-time token enforces authorization.
-        let sddl_w: Vec<u16> = OsStr::new("D:(A;;GRGW;;;WD)")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        let sd_ok = unsafe {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("无法初始化 Helper 命名管道：{e}"))?;
+        // The pipe ACL permits local clients to connect. The request token authorizes commands.
+        let sddl: Vec<u16> = "D:(A;;GRGW;;;WD)".encode_utf16().chain(Some(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_w.as_ptr(),
-                1, // SDDL_REVISION_1
-                &mut sd,
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
                 std::ptr::null_mut(),
             )
         };
-        if sd_ok == 0 {
+        if ok == 0 {
             return Err("无法创建命名管道安全描述符".to_string());
         }
-
-        let sa = SECURITY_ATTRIBUTES {
+        let mut attributes = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
+            lpSecurityDescriptor: descriptor,
             bInheritHandle: 0,
         };
-
-        while !self.stop_flag.load(Ordering::SeqCst) {
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    pipe_w.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
-                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                    PIPE_UNLIMITED_INSTANCES,
-                    65536,
-                    65536,
-                    5000,
-                    &sa,
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE {
-                unsafe {
-                    LocalFree(sd);
+        let result = executor.block_on(async {
+            while !self.stop_flag.load(Ordering::SeqCst) {
+                let mut pipe = unsafe {
+                    ServerOptions::new()
+                        .in_buffer_size(65_536)
+                        .out_buffer_size(65_536)
+                        .create_with_security_attributes_raw(
+                            &self.pipe_path,
+                            std::ptr::from_mut(&mut attributes).cast(),
+                        )
                 }
-                return Err(format!("CreateNamedPipeW 失败（错误码 {}）", unsafe {
-                    GetLastError()
-                }));
-            }
-
-            let connected = unsafe { ConnectNamedPipe(handle, std::ptr::null_mut()) };
-            if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-                unsafe {
-                    CloseHandle(handle);
+                .map_err(|e| format!("创建 Helper 命名管道失败：{e}"))?;
+                tokio::select! {
+                    biased;
+                    _ = self.stop_notify.notified() => break,
+                    connected = pipe.connect() => {
+                        if connected.is_err() {
+                            continue;
+                        }
+                    }
                 }
-                continue;
-            }
-
-            if self.stop_flag.load(Ordering::SeqCst) {
-                unsafe {
-                    DisconnectNamedPipe(handle);
-                    CloseHandle(handle);
-                }
-                break;
-            }
-
-            // Read one NDJSON request line (capped at MAX_REQUEST_BYTES + 1)
-            let mut req_buf = Vec::with_capacity(512);
-            let mut chunk = [0u8; 4096];
-            let mut too_large = false;
-            loop {
-                let mut read = 0u32;
-                let ok = unsafe {
-                    ReadFile(
-                        handle,
-                        chunk.as_mut_ptr(),
-                        chunk.len() as u32,
-                        &mut read,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if ok == 0 || read == 0 {
-                    break;
-                }
-                req_buf.extend_from_slice(&chunk[..read as usize]);
-                if let Some(pos) = req_buf.iter().position(|&b| b == b'\n') {
-                    req_buf.truncate(pos);
-                    break;
-                }
-                if req_buf.len() > MAX_REQUEST_BYTES {
-                    too_large = true;
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = self.stop_notify.notified() => break,
+                    _ = self.serve_connection(&mut pipe, io_timeout) => {}
                 }
             }
-
-            let resp = if too_large {
-                ServiceResponse::err("请求体过大")
-            } else {
-                self.handle_raw_frame(&req_buf)
-            };
-
-            if let Ok(mut out) = serde_json::to_vec(&resp) {
-                out.push(b'\n');
-                let mut written = 0u32;
-                unsafe {
-                    WriteFile(
-                        handle,
-                        out.as_ptr(),
-                        out.len() as u32,
-                        &mut written,
-                        std::ptr::null_mut(),
-                    );
-                    FlushFileBuffers(handle);
-                }
-            }
-
-            unsafe {
-                DisconnectNamedPipe(handle);
-                CloseHandle(handle);
-            }
-        }
-
+            Ok(())
+        });
         unsafe {
-            LocalFree(sd);
+            LocalFree(descriptor);
         }
-        Ok(())
+        result
+    }
+
+    #[cfg(windows)]
+    async fn serve_connection(
+        &self,
+        pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer,
+        io_timeout: std::time::Duration,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::time::timeout;
+
+        let mut request = Vec::with_capacity(512);
+        let read = {
+            // Allow one extra byte for the newline and one for detecting overlong frames.
+            let mut reader = BufReader::new((&mut *pipe).take((MAX_REQUEST_BYTES + 2) as u64));
+            timeout(io_timeout, reader.read_until(b'\n', &mut request)).await
+        };
+        if !matches!(read, Ok(Ok(1..))) {
+            return;
+        }
+        if request.last() == Some(&b'\n') {
+            request.pop();
+        }
+        let response = self.handle_raw_frame(&request);
+        if let Ok(mut out) = serde_json::to_vec(&response) {
+            out.push(b'\n');
+            let _ = timeout(io_timeout, async {
+                pipe.write_all(&out).await?;
+                // Protocol clients close after reading one response. Keep the pipe alive until
+                // then so Windows can deliver pending output.
+                tokio::io::copy(pipe, &mut tokio::io::sink()).await
+            })
+            .await;
+        }
     }
 
     #[cfg(not(windows))]
     pub fn run_blocking(self: Arc<Self>) -> Result<(), String> {
         Err("仅支持 Windows 命名管道服务".to_string())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+    use tokio::time::{sleep, timeout};
+
+    async fn connect(path: &str) -> NamedPipeClient {
+        use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY};
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                match ClientOptions::new().open(path) {
+                    Ok(pipe) => return pipe,
+                    Err(e) if matches!(e.raw_os_error().map(|code| code as u32), Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)) => {}
+                    Err(e) => panic!("failed to connect to test pipe: {e}"),
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn pipe_server_recovers_from_an_incomplete_request_and_stops_with_an_open_client() {
+        let pipe_name = format!("NyanQ-server-test-{}", std::process::id());
+        let token = nyanq_core::service_protocol::generate_token();
+        let server = Arc::new(ServiceServer::new(
+            &pipe_name,
+            token.clone(),
+            Arc::new(ServiceRuntime::new()),
+        ));
+        let (finished, stop_result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn({
+            let server = server.clone();
+            move || {
+                let result = server.run_with_timeout(Duration::from_millis(400));
+                if let Err(error) = &result {
+                    eprintln!("failed to start test pipe server: {error}");
+                }
+                let _ = finished.send(result);
+            }
+        });
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut idle = connect(&server.pipe_path).await;
+                idle.write_all(b"{").await.unwrap();
+                let read = timeout(Duration::from_secs(2), idle.read_u8())
+                    .await
+                    .unwrap();
+                assert!(read.is_err(), "incomplete client should have been closed");
+
+                let mut pipe = connect(&server.pipe_path).await;
+                let mut request = serde_json::to_vec(&ServiceRequest::Ping { token }).unwrap();
+                request.push(b'\n');
+                pipe.write_all(&request).await.unwrap();
+                {
+                    let mut reader = BufReader::new(&mut pipe);
+                    let mut line = Vec::new();
+                    timeout(Duration::from_secs(2), reader.read_until(b'\n', &mut line))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    let response: ServiceResponse = serde_json::from_slice(&line).unwrap();
+                    assert!(response.ok);
+                    assert_eq!(response.protocol, PROTOCOL_VERSION);
+                }
+                server.signal_stop();
+                stop_result
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap()
+                    .unwrap();
+            });
+        worker.join().unwrap();
     }
 }

@@ -2,7 +2,7 @@ use crate::types::{
     CATALOG_VERSION, MAX_SCRIPT_SIZE, MAX_VERSIONS, ScriptBinding, ScriptLogEntry, ScriptLogLevel,
     ScriptMetadata, ScriptScope, ScriptSettings, ScriptSourceKind, ScriptStep, ScriptVersion,
 };
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use nyanq_core::formatters::{sha256_hex, write_file_atomic};
 use nyanq_core::paths::AppPaths;
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,25 @@ impl ScriptRepository {
 
     pub fn scripts(&self) -> &[ScriptMetadata] {
         &self.scripts
+    }
+
+    pub fn next_due_update(&self, now: DateTime<Utc>) -> Option<&ScriptMetadata> {
+        if !self.settings.auto_update_enabled {
+            return None;
+        }
+        self.scripts
+            .iter()
+            .filter(|script| {
+                script.is_remote()
+                    && script.enabled
+                    && script.auto_update
+                    && !script.url.trim().is_empty()
+                    && script.update_interval_hours > 0
+                    && script.last_checked_at.is_none_or(|checked| {
+                        now - checked >= TimeDelta::hours(i64::from(script.update_interval_hours))
+                    })
+            })
+            .min_by_key(|script| script.last_checked_at)
     }
 
     pub fn bindings(&self) -> &[ScriptBinding] {
@@ -810,6 +829,51 @@ impl ScriptRepository {
         }
         format!("{base}-{}", uuid::Uuid::new_v4().simple())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn auto_update_selects_only_due_enabled_remote_scripts_and_rechecks_after_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut repo = ScriptRepository::open(dir.path());
+    let now = Utc::now();
+    let original: ScriptMetadata = serde_json::from_value(serde_json::json!({
+        "id": "due", "name": "Due", "kind": "remote", "url": "https://example.test/remote.js",
+        "autoUpdate": true, "updateIntervalHours": 2, "lastCheckedAt": now - TimeDelta::hours(2),
+    }))
+    .unwrap();
+    let mut recent = original.clone();
+    recent.id = "recent".into();
+    recent.last_checked_at = Some(now - TimeDelta::hours(1));
+    let mut disabled = original.clone();
+    disabled.id = "disabled".into();
+    disabled.enabled = false;
+    disabled.last_checked_at = None;
+    let mut manual = disabled.clone();
+    manual.id = "manual".into();
+    manual.enabled = true;
+    manual.auto_update = false;
+    let mut local = original.clone();
+    local.id = "local".into();
+    local.kind = ScriptSourceKind::Local;
+    local.last_checked_at = None;
+    let mut never_checked = original.clone();
+    never_checked.id = "never_checked".into();
+    never_checked.last_checked_at = None;
+    repo.scripts = vec![disabled, manual, local, recent, original, never_checked];
+
+    assert!(repo.next_due_update(now).is_none());
+    repo.settings.auto_update_enabled = true;
+    assert_eq!(repo.next_due_update(now).unwrap().id, "never_checked");
+    repo.set_remote_check_meta("never_checked", None, None, Some("network error".into()))
+        .unwrap();
+    assert_eq!(repo.next_due_update(now).unwrap().id, "due");
+    repo.set_remote_check_meta("due", None, None, None).unwrap();
+    assert!(repo.next_due_update(now).is_none());
+    assert_eq!(
+        repo.next_due_update(now + TimeDelta::hours(1)).unwrap().id,
+        "recent"
+    );
 }
 
 fn is_valid_script_id(id: &str) -> bool {
