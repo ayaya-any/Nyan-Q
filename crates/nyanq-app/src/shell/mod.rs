@@ -35,6 +35,31 @@ use nyanq_core::types::{CoreState, LogLevel};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(windows)]
+fn set_window_shown(window: &Window, shown: bool) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOW, ShowWindowAsync};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    let command = if shown { SW_SHOW } else { SW_HIDE };
+    // SAFETY: The handle comes from the live window on the UI thread.
+    unsafe { ShowWindowAsync(handle.hwnd.get() as HWND, command) != 0 }
+}
+
+#[cfg(not(windows))]
+fn set_window_shown(window: &Window, shown: bool) -> bool {
+    if !shown {
+        window.minimize_window();
+    }
+    true
+}
+
 actions!(
     nyanq,
     [
@@ -168,6 +193,7 @@ pub struct MainWindow {
 
     tray: Option<TrayController>,
     single_instance: Option<Arc<SingleInstanceGuard>>,
+    hidden_to_tray: bool,
     force_quit: bool,
     focus_handle: FocusHandle,
     _tray_task: Task<()>,
@@ -269,7 +295,7 @@ impl MainWindow {
 
         // Track window foreground / background visibility for power-saving polling
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
-            let active = window.is_window_active();
+            let active = !this.hidden_to_tray && window.is_window_active();
             this.app.update(cx, |s, cx| s.set_window_visible(active, cx));
         }));
 
@@ -297,11 +323,16 @@ impl MainWindow {
             };
 
             if !force_quit && !demo && close_to_tray && has_tray {
-                // Hide window into tray and pause foreground polling
                 entity.update(cx, |this, cx| {
-                    this.app.update(cx, |s, cx| s.set_window_visible(false, cx));
+                    if set_window_shown(window, false) {
+                        this.hidden_to_tray = true;
+                        this.app.update(cx, |s, cx| s.set_window_visible(false, cx));
+                    } else {
+                        this.app.update(cx, |s, cx| {
+                            s.emit_notify(LogLevel::Error, "无法将主窗口隐藏到托盘", cx);
+                        });
+                    }
                 });
-                window.minimize_window();
                 return false;
             }
 
@@ -381,6 +412,7 @@ impl MainWindow {
             settings,
             tray,
             single_instance,
+            hidden_to_tray: false,
             force_quit: false,
             focus_handle: cx.focus_handle(),
             _tray_task: tray_task,
@@ -416,8 +448,7 @@ impl MainWindow {
         if let Some(guard) = &self.single_instance
             && guard.take_wake_request()
         {
-            window.activate_window();
-            self.app.update(cx, |s, cx| s.set_window_visible(true, cx));
+            self.show_main_window(window, cx);
         }
 
         let actions = self
@@ -426,25 +457,56 @@ impl MainWindow {
             .map(|t| t.poll_actions())
             .unwrap_or_default();
         for action in actions {
-            match action {
-                TrayAction::ShowWindow => {
-                    window.activate_window();
-                    self.app.update(cx, |s, cx| s.set_window_visible(true, cx));
-                }
-                TrayAction::SetMode(mode) => {
-                    self.app.update(cx, |s, cx| s.set_mode(&mode, cx));
-                }
-                TrayAction::ToggleSystemProxy(enabled) => {
-                    self.app.update(cx, |s, cx| s.set_system_proxy(enabled, cx));
-                }
-                TrayAction::ToggleTun(enabled) => {
-                    self.app.update(cx, |s, cx| s.set_tun_enabled(enabled, cx));
-                }
-                TrayAction::Quit => {
-                    self.perform_quit(window, cx);
+            self.handle_tray_action(action, window, cx);
+        }
+    }
+
+    fn handle_tray_action(&mut self, action: TrayAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            TrayAction::ShowWindow => self.show_main_window(window, cx),
+            #[cfg(windows)]
+            TrayAction::OpenMenu { x, y } => {
+                if let Some(tray) = &self.tray {
+                    let settings = self.app.read(cx).settings.clone();
+                    let owner = cx.weak_entity();
+                    let window = window.window_handle();
+                    tray.show_menu((x, y), &settings, cx, move |action, cx| {
+                        let _ = window.update(cx, |_, window, cx| {
+                            let _ = owner.update(cx, |view, cx| {
+                                view.handle_tray_action(action, window, cx);
+                            });
+                        });
+                    });
                 }
             }
+            TrayAction::SetMode(mode) => {
+                self.app.update(cx, |s, cx| s.set_mode(&mode, cx));
+            }
+            TrayAction::ToggleSystemProxy(enabled) => {
+                self.app.update(cx, |s, cx| s.set_system_proxy(enabled, cx));
+            }
+            TrayAction::ToggleTun(enabled) => {
+                self.app.update(cx, |s, cx| s.set_tun_enabled(enabled, cx));
+            }
+            TrayAction::Quit => self.perform_quit(window, cx),
         }
+    }
+
+    fn show_main_window(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if let Some(tray) = &self.tray {
+            tray.dismiss_menu(cx);
+        }
+        // A window created hidden is shown by GPUI when it applies the initial placement.
+        if self.hidden_to_tray {
+            if !set_window_shown(window, true) {
+                tracing::warn!("failed to reopen the main window from the tray");
+                return;
+            }
+            self.hidden_to_tray = false;
+        }
+        window.activate_window();
+        self.app.update(cx, |s, cx| s.set_window_visible(true, cx));
     }
 
     fn persist_window_bounds(&self, window: &Window, cx: &App) {

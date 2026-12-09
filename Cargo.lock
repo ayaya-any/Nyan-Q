@@ -5157,6 +5157,7 @@ dependencies = [
  "nyanq-core",
  "nyanq-lang",
  "nyanq-scripting",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "sha1",

@@ -353,11 +353,11 @@ impl Render for SettingsView {
                 .into_any_element(),
                 setting_row_with_icon(
                     IconName::PanelLeftClose,
-                    "关闭窗口时最小化到托盘",
+                    "关闭窗口时隐藏到托盘",
                     "点击关闭按钮时保持代理在后台运行而非退出应用",
                     Switch::new("settings-close-tray")
                         .large()
-                        .accessibility_label("关闭窗口时最小化到托盘")
+                        .accessibility_label("关闭窗口时隐藏到托盘")
                         .checked(self.draft.close_to_tray)
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
                             this.draft.close_to_tray = *c;

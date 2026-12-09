@@ -256,7 +256,8 @@ pub fn apply_app_theme(mode_str: &str, window: Option<&mut Window>, cx: &mut App
         // Neutral / muted / borders / inputs
         theme.colors.muted = p.surface_container_high;
         theme.colors.muted_foreground = p.on_surface_variant;
-        theme.colors.accent = p.surface_container_high;
+        // Menus paint this accent over the popover color for pointer and keyboard highlights.
+        theme.colors.accent = p.surface_container_highest.blend(p.primary.opacity(0.10));
         theme.colors.accent_foreground = p.on_surface;
         theme.colors.border = p.outline_variant;
         theme.colors.input = p.outline;

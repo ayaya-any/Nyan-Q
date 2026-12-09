@@ -30,7 +30,8 @@ tray-icon.workspace = true
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+raw-window-handle = "0.6"
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
