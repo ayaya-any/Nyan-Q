@@ -32,12 +32,14 @@ impl ProxySnapshot {
 #[derive(Debug, Default)]
 struct Inner {
     applied_by_us: bool,
+    applied_port: Option<u16>,
     snapshot: ProxySnapshot,
 }
 
 impl Inner {
     fn apply(
         &mut self,
+        port: u16,
         before_attempt: ProxySnapshot,
         apply: impl FnOnce() -> Result<(), String>,
         restore: impl FnOnce(&ProxySnapshot) -> Result<(), String>,
@@ -50,6 +52,7 @@ impl Inner {
                         self.snapshot = before_attempt;
                     }
                     self.applied_by_us = true;
+                    self.applied_port = None;
                     Err(format!(
                         "{error}。恢复系统代理失败，将保留原设置以供重试：{recovery}"
                     ))
@@ -60,6 +63,35 @@ impl Inner {
             self.snapshot = before_attempt.original_after_success();
         }
         self.applied_by_us = true;
+        self.applied_port = Some(port);
+        Ok(())
+    }
+
+    fn rebind(
+        &mut self,
+        port: u16,
+        capture: impl FnOnce() -> Result<ProxySnapshot, String>,
+        apply: impl FnOnce() -> Result<(), String>,
+        restore: impl Fn(&ProxySnapshot) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if self.applied_port.is_none_or(|current| current == port) {
+            return Ok(());
+        }
+        if let Err(error) =
+            capture().and_then(|snapshot| self.apply(port, snapshot, apply, &restore))
+        {
+            // The old local listener may already be gone. Release our proxy instead of
+            // leaving Windows pointed at it after the registry update failed.
+            self.applied_port = None;
+            return match self.restore(&restore) {
+                Ok(()) => Err(format!(
+                    "更新 Windows 系统代理端口失败，已恢复接管前的代理设置：{error}"
+                )),
+                Err(recovery) => Err(format!(
+                    "更新 Windows 系统代理端口失败：{error}。恢复原代理设置失败，将保留快照供重试：{recovery}"
+                )),
+            };
+        }
         Ok(())
     }
 
@@ -67,7 +99,10 @@ impl Inner {
         &mut self,
         restore: impl FnOnce(&ProxySnapshot) -> Result<(), String>,
     ) -> Result<(), String> {
-        restore(&self.snapshot)?;
+        if let Err(error) = restore(&self.snapshot) {
+            self.applied_port = None;
+            return Err(error);
+        }
         *self = Self::default();
         Ok(())
     }
@@ -88,6 +123,10 @@ impl SystemProxy {
         self.inner.lock().map(|g| g.applied_by_us).unwrap_or(false)
     }
 
+    pub fn applied_port(&self) -> Option<u16> {
+        self.inner.lock().ok().and_then(|state| state.applied_port)
+    }
+
     pub fn enable(&self, port: u16) -> Result<(), String> {
         let mut inner = self
             .inner
@@ -95,10 +134,24 @@ impl SystemProxy {
             .map_err(|_| "系统代理锁状态异常".to_string())?;
         let before_attempt = capture_proxy_settings()?;
         inner.apply(
+            port,
             before_attempt,
             || apply_system_proxy(port),
             restore_snapshot,
         )
+    }
+
+    /// Moves an active Windows proxy to the new listener after a core reload.
+    pub fn rebind(&self, port: u16) -> Result<(), String> {
+        self.inner
+            .lock()
+            .map_err(|_| "系统代理锁状态异常".to_string())?
+            .rebind(
+                port,
+                capture_proxy_settings,
+                || apply_system_proxy(port),
+                restore_snapshot,
+            )
     }
 
     pub fn disable(&self) -> Result<(), String> {
@@ -452,6 +505,7 @@ mod tests {
     fn snapshot_is_retained_for_retry_and_cleared_after_restore() {
         let mut active = Inner {
             applied_by_us: true,
+            applied_port: Some(7890),
             snapshot: ProxySnapshot {
                 captured: true,
                 server: "original:3128".into(),
@@ -486,7 +540,7 @@ mod tests {
         let apply = || Err("failed to write ProxyServer".to_string());
         assert!(
             state
-                .apply(original.clone(), apply, |snapshot| {
+                .apply(7890, original.clone(), apply, |snapshot| {
                     assert_eq!(snapshot.server, "original:3128");
                     Ok(())
                 })
@@ -496,7 +550,7 @@ mod tests {
 
         assert!(
             state
-                .apply(original, apply, |_| Err("registry busy".into()))
+                .apply(7890, original, apply, |_| Err("registry busy".into()))
                 .is_err()
         );
         assert!(state.applied_by_us);
@@ -513,6 +567,7 @@ mod tests {
     fn failed_port_change_restores_the_live_proxy_and_preserves_the_original() {
         let mut state = Inner {
             applied_by_us: true,
+            applied_port: Some(7890),
             snapshot: ProxySnapshot {
                 captured: true,
                 server: "original:3128".into(),
@@ -527,6 +582,7 @@ mod tests {
         assert!(
             state
                 .apply(
+                    7891,
                     current,
                     || Err("failed to write ProxyOverride".into()),
                     |snapshot| {
@@ -537,6 +593,67 @@ mod tests {
                 .is_err()
         );
         assert!(state.applied_by_us);
+        assert_eq!(state.snapshot.server, "original:3128");
+    }
+
+    #[test]
+    fn a_failed_rebind_releases_the_proxy_to_the_previous_windows_settings() {
+        let original = ProxySnapshot {
+            captured: true,
+            server: "original:3128".into(),
+            ..Default::default()
+        };
+        let mut state = Inner {
+            applied_by_us: true,
+            applied_port: Some(7890),
+            snapshot: original,
+        };
+        let old_listener = ProxySnapshot {
+            captured: true,
+            server: "127.0.0.1:7890".into(),
+            ..Default::default()
+        };
+        let writes = std::cell::RefCell::new(Vec::new());
+        let failure = state
+            .rebind(
+                8890,
+                || Ok(old_listener),
+                || Err("cannot write new port".into()),
+                |snapshot| {
+                    writes.borrow_mut().push(snapshot.server.clone());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert_eq!(writes.into_inner(), ["127.0.0.1:7890", "original:3128"]);
+        assert!(failure.contains("已恢复接管前"));
+        assert!(!state.applied_by_us);
+        assert_eq!(state.applied_port, None);
+    }
+
+    #[test]
+    fn a_failed_rebind_with_failed_restore_keeps_the_snapshot_for_retry() {
+        let original = ProxySnapshot {
+            captured: true,
+            server: "original:3128".into(),
+            ..Default::default()
+        };
+        let mut state = Inner {
+            applied_by_us: true,
+            applied_port: Some(7890),
+            snapshot: original,
+        };
+        let failure = state
+            .rebind(
+                8890,
+                || Err("cannot query current proxy".into()),
+                || panic!("capture failed"),
+                |_| Err("registry is locked".into()),
+            )
+            .unwrap_err();
+        assert!(failure.contains("恢复原代理设置失败"));
+        assert!(state.applied_by_us);
+        assert_eq!(state.applied_port, None);
         assert_eq!(state.snapshot.server, "original:3128");
     }
 }

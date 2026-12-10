@@ -1,11 +1,11 @@
 use crate::assets::STARTER_YAML;
-use crate::core_operations::{CoreOperations, CoreRequest};
+use crate::core_operations::{CoreOperations, CoreRequest, CoreSession};
 use chrono::{Local, Utc};
 use gpui_kit::{AppContext as _, AsyncApp, Context, EventEmitter, Task};
 use nyanq_core::formatters::{format_rate, local_lan_ip, write_file_atomic};
 use nyanq_core::mihomo_api::MihomoApi;
 use nyanq_core::mihomo_process::{
-    MihomoProcess, ProcessExitReason, current_process_working_set_bytes,
+    CoreStopOutcome, MihomoProcess, ProcessExitReason, current_process_working_set_bytes,
 };
 use nyanq_core::network_probe::{NetworkProbe, initial_site_latencies};
 use nyanq_core::paths::AppPaths;
@@ -48,12 +48,120 @@ struct PendingCoreUpdate {
     mode: bool,
 }
 
+struct ScriptRollback {
+    remote_version: String,
+    previous_version: String,
+}
+
+impl ScriptRollback {
+    fn restore_if_current(&self, repository: &mut ScriptRepository, script_id: &str) -> bool {
+        let current = repository
+            .find(script_id)
+            .and_then(ScriptMetadata::current_version);
+        current.is_some_and(|version| version.id == self.remote_version)
+            && repository
+                .restore_version(script_id, &self.previous_version)
+                .is_ok()
+    }
+}
+
 struct CoreConfig {
     raw_yaml: String,
     profile_name: String,
     settings: AppSettings,
     steps: Vec<ScriptStep>,
     script_settings: ScriptSettings,
+}
+
+#[derive(Clone)]
+struct CoreReady {
+    api: MihomoApi,
+    mixed_port: u16,
+    mode_override: Option<String>,
+    restore_proxy: bool,
+}
+
+impl CoreReady {
+    fn new(session: &CoreSession, restore_proxy: bool) -> Self {
+        Self {
+            api: session.api(),
+            mixed_port: session.mixed_port,
+            mode_override: session.mode_override.clone(),
+            restore_proxy,
+        }
+    }
+}
+
+enum QuitRecovery {
+    Continue,
+    Stopped,
+    Unconfirmed,
+    Restarting(CoreReady),
+    RestartFailed,
+}
+
+struct QuitError {
+    message: String,
+    recovery: QuitRecovery,
+}
+
+fn launch_update_or_recover(
+    installer: impl FnOnce() -> Result<(), String>,
+    previous: Option<CoreSession>,
+    restore_proxy: bool,
+    launch_core: impl FnOnce(&CoreSession) -> Result<(), String>,
+    session: &mut Option<CoreSession>,
+) -> Result<(), QuitError> {
+    let Err(error) = installer() else {
+        return Ok(());
+    };
+    let Some(previous) = previous else {
+        return Err(QuitError {
+            message: error,
+            recovery: QuitRecovery::Stopped,
+        });
+    };
+    match launch_core(&previous) {
+        Ok(()) => {
+            let ready = CoreReady::new(&previous, restore_proxy);
+            *session = Some(previous);
+            Err(QuitError {
+                message: error,
+                recovery: QuitRecovery::Restarting(ready),
+            })
+        }
+        Err(restart) => Err(QuitError {
+            message: format!("{error}。恢复原 Mihomo 内核失败：{restart}"),
+            recovery: QuitRecovery::RestartFailed,
+        }),
+    }
+}
+
+fn restore_proxy_on_failed_stop(
+    outcome: CoreStopOutcome,
+    had_proxy: bool,
+    live_port: impl FnOnce() -> Result<u16, String>,
+    enable_proxy: impl FnOnce(u16) -> Result<(), String>,
+) -> Result<(), String> {
+    if had_proxy && outcome == CoreStopOutcome::StillRunning {
+        enable_proxy(live_port()?)?;
+    }
+    Ok(())
+}
+
+fn read_live_proxy_port(
+    runtime: &tokio::runtime::Runtime,
+    configs: impl std::future::Future<Output = Result<serde_json::Value, String>>,
+) -> Result<u16, String> {
+    let config = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(2), configs).await })
+        .map_err(|_| "读取内核当前端口超时".to_string())??;
+    config
+        .get("mixed-port")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .filter(|port| *port > 0)
+        .ok_or_else(|| "无法确认内核当前代理端口".to_string())
 }
 
 impl CoreConfig {
@@ -164,8 +272,9 @@ pub struct AppState {
     last_probe_at: Option<Instant>,
     pending_probe_refresh: bool,
     last_sub_attempt: HashMap<String, Instant>,
-    pending_script_rollback: HashMap<String, String>,
+    pending_script_rollback: HashMap<String, ScriptRollback>,
     core_operations: Arc<CoreOperations>,
+    active_core_api: Option<MihomoApi>,
     pending_core_update: PendingCoreUpdate,
     shutting_down: bool,
 
@@ -266,6 +375,7 @@ impl AppState {
             last_sub_attempt: HashMap::new(),
             pending_script_rollback: HashMap::new(),
             core_operations: Arc::default(),
+            active_core_api: None,
             pending_core_update: PendingCoreUpdate::default(),
             shutting_down: false,
             _tasks: Vec::new(),
@@ -334,7 +444,15 @@ impl AppState {
     }
 
     pub fn api(&self) -> MihomoApi {
-        MihomoApi::new(self.settings.controller_port, self.settings.secret.clone())
+        self.active_core_api.clone().unwrap_or_else(|| {
+            MihomoApi::new(self.settings.controller_port, self.settings.secret.clone())
+        })
+    }
+
+    fn core_mixed_port(&self) -> u16 {
+        self.core_operations
+            .mixed_port()
+            .unwrap_or(self.settings.mixed_port)
     }
 
     pub fn has_visible_update(&self) -> Option<&UpdateInfo> {
@@ -447,6 +565,7 @@ impl AppState {
         };
 
         self.core_state = CoreState::Starting;
+        self.active_core_api = None;
         self.append_log(
             LogLevel::Info,
             format!("正在为配置「{}」构建运行时配置并启动 Mihomo…", active.name),
@@ -463,25 +582,23 @@ impl AppState {
         let tun = self.settings.tun_enabled;
         let controller_port = self.settings.controller_port;
         let secret = self.settings.secret.clone();
-        let api = self.api();
+        let mixed_port = self.settings.mixed_port;
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let build_res = cx
                 .background_spawn(async move {
                     let prepared = config.prepare(Some(&core_path), &data_dir, &runtime_cfg);
-                    operations.run(request, || {
+                    operations.with_session(request, |active| {
                         let built = prepared?;
-                        commit_runtime_config(&runtime_cfg, &built.yaml)?;
-
                         let use_service = tun && ServiceClient::is_available();
-                        if use_service {
-                            process.start_via_service(&data_dir, &runtime_cfg, controller_port, &secret)
-                                .map_err(|e| (e, None))?;
-                        } else {
-                            process.start_direct(&core_path, &data_dir, &runtime_cfg, controller_port, &secret)
-                                .map_err(|e| (e, None))?;
-                        }
-                        Ok::<_, ConfigError>((built.warnings, use_service))
+                        let session = CoreSession {
+                            executable: (!use_service).then_some(core_path), data_dir, runtime_path: runtime_cfg,
+                            controller_port, secret, mixed_port, yaml: built.yaml, mode_override: None,
+                        };
+                        session.launch(&process).map_err(|error| (error, None))?;
+                        let ready = CoreReady::new(&session, true);
+                        *active = Some(session);
+                        Ok::<_, ConfigError>((built.warnings, use_service, ready))
                     })
                 })
                 .await;
@@ -492,7 +609,7 @@ impl AppState {
                     return;
                 }
                 match build_res {
-                    Ok((warnings, use_service)) => {
+                    Ok((warnings, use_service, ready)) => {
                         for w in warnings {
                             state.append_log(LogLevel::Warning, w);
                         }
@@ -505,7 +622,7 @@ impl AppState {
                                 "Mihomo 进程已启动，正在等待控制器就绪…"
                             },
                         );
-                        state.poll_until_core_ready(request, api, cx);
+                        state.poll_until_core_ready(request, ready, cx);
                         cx.notify();
                     }
                     Err((err, failing_sid)) => {
@@ -525,7 +642,7 @@ impl AppState {
     fn poll_until_core_ready(
         &mut self,
         request: CoreRequest,
-        api: MihomoApi,
+        ready: CoreReady,
         cx: &mut Context<Self>,
     ) {
         let rt = self.rt.clone();
@@ -541,13 +658,29 @@ impl AppState {
                 }
                 let version_res = cx
                     .background_spawn({
-                        let api = api.clone();
+                        let api = ready.api.clone();
+                        let override_mode = ready.mode_override.clone();
                         let rt = rt.clone();
-                        async move { rt.block_on(api.get_version()) }
+                        let operations = operations.clone();
+                        async move {
+                            let (version, _) = rt.block_on(api.get_version())?;
+                            if let Some(mode) = override_mode {
+                                operations
+                                    .run(request, || {
+                                        rt.block_on(operations.until_lifecycle_changes(
+                                            request,
+                                            api.patch_mode(&mode),
+                                        ))
+                                    })
+                                    .flatten()
+                                    .ok_or_else(|| "启动请求已过期".to_string())??;
+                            }
+                            Ok::<_, String>(version)
+                        }
                     })
                     .await;
 
-                if let Ok((ver, _meta)) = version_res {
+                if let Ok(version) = version_res {
                     let finished = this
                         .update(cx, |state, cx| {
                             if !state.core_operations.is_current(request) {
@@ -556,7 +689,7 @@ impl AppState {
                             if !state.process.is_running() {
                                 return false;
                             }
-                            state.on_core_ready(ver, cx);
+                            state.on_core_ready(version, ready.clone(), cx);
                             true
                         })
                         .unwrap_or(true);
@@ -574,7 +707,11 @@ impl AppState {
             }
             if !exited {
                 cx.background_spawn(async move {
-                    operations.run(request, || process.stop_and_wait(2500))
+                    operations.with_session(request, |session| {
+                        if process.stop_and_wait(2500) {
+                            *session = None;
+                        }
+                    })
                 })
                 .await;
             }
@@ -595,16 +732,21 @@ impl AppState {
         .detach();
     }
 
-    fn on_core_ready(&mut self, version: String, cx: &mut Context<Self>) {
+    fn on_core_ready(&mut self, version: String, ready: CoreReady, cx: &mut Context<Self>) {
         self.core_state = CoreState::Running;
+        self.active_core_api = Some(ready.api);
         self.core_version = version.clone();
         self.started_at = Some(Instant::now());
         self.connected_secs = 0;
         self.traffic_history.clear();
-        self.append_log(LogLevel::Info, format!("Mihomo {version} 已就绪并进入保护状态"));
+        self.append_log(
+            LogLevel::Info,
+            format!("Mihomo {version} 已就绪并进入保护状态"),
+        );
 
-        if self.settings.system_proxy_enabled
-            && let Err(e) = self.system_proxy.enable(self.settings.mixed_port)
+        if ready.restore_proxy
+            && self.settings.system_proxy_enabled
+            && let Err(e) = self.system_proxy.enable(ready.mixed_port)
         {
             self.settings.system_proxy_enabled = false;
             let _ = SettingsStore::default_store().save(&self.settings);
@@ -676,9 +818,15 @@ impl AppState {
         let process = self.process.clone();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let Some(ok) = cx
-                .background_spawn(
-                    async move { operations.run(request, || process.stop_and_wait(4000)) },
-                )
+                .background_spawn(async move {
+                    operations.with_session(request, |session| {
+                        let stopped = process.stop_and_wait(4000);
+                        if stopped {
+                            *session = None;
+                        }
+                        stopped
+                    })
+                })
                 .await
             else {
                 return;
@@ -689,6 +837,7 @@ impl AppState {
                 }
                 if ok {
                     state.core_state = CoreState::Stopped;
+                    state.active_core_api = None;
                     state.started_at = None;
                     state.connected_secs = 0;
                     state.latest_traffic = TrafficSample::default();
@@ -696,7 +845,11 @@ impl AppState {
                     state.replace_connections(ConnectionsSnapshot::default());
                     state.append_log(LogLevel::Info, "Mihomo 内核已停止");
                 } else {
-                    state.core_state = if state.process.is_running() { CoreState::Running } else { CoreState::Failed };
+                    state.core_state = if state.process.is_running() {
+                        CoreState::Running
+                    } else {
+                        CoreState::Failed
+                    };
                     if state.core_state == CoreState::Running {
                         state.start_traffic_stream();
                     }
@@ -780,6 +933,7 @@ impl AppState {
             Ok(self.core_config(active, raw_yaml))
         });
         let desired_mode = self.settings.mode.clone();
+        let mixed_port = self.settings.mixed_port;
         let data_dir = AppPaths::data_dir();
         let runtime_cfg = AppPaths::runtime_config_file();
         let core_path = AppPaths::resolve_core_path(&self.settings.core_path);
@@ -796,7 +950,7 @@ impl AppState {
                         })
                     });
                     operations
-                        .run(request, || {
+                        .with_session(request, |session| {
                             rt.block_on(operations.until_lifecycle_changes(request, async {
                                 let reload = if let Some(prepared) = prepared {
                                     Some(
@@ -806,6 +960,11 @@ impl AppState {
                                             api.reload_config(&runtime_cfg)
                                                 .await
                                                 .map_err(|e| (e, None))?;
+                                            if let Some(session) = session.as_mut() {
+                                                session.yaml = built.yaml;
+                                                session.mixed_port = mixed_port;
+                                                session.mode_override = None;
+                                            }
                                             Ok::<_, ConfigError>(built.warnings)
                                         }
                                         .await,
@@ -815,7 +974,13 @@ impl AppState {
                                 };
                                 // A successful reload already applied the mode from the same snapshot.
                                 let mode = if pending.mode && !matches!(reload, Some(Ok(_))) {
-                                    Some(api.patch_mode(&desired_mode).await)
+                                    let result = api.patch_mode(&desired_mode).await;
+                                    if result.is_ok()
+                                        && let Some(session) = session.as_mut()
+                                    {
+                                        session.mode_override = Some(desired_mode);
+                                    }
+                                    Some(result)
                                 } else {
                                     None
                                 };
@@ -830,6 +995,17 @@ impl AppState {
                 return;
             };
             let _ = this.update(cx, |state, cx| {
+                if matches!(reload, Some(Ok(_)))
+                    && state.core_operations.is_current_lifecycle(request)
+                    && let Err(error) = state.system_proxy.rebind(state.core_mixed_port())
+                {
+                    if state.system_proxy.applied_port().is_none() {
+                        state.settings.system_proxy_enabled = false;
+                        let _ = SettingsStore::default_store().save(&state.settings);
+                    }
+                    state.emit_notify(LogLevel::Error, error, cx);
+                    cx.notify();
+                }
                 if state.core_state != CoreState::Running
                     || !state.core_operations.is_current(request)
                 {
@@ -843,10 +1019,6 @@ impl AppState {
                         }
                         state.pending_script_rollback.clear();
                         state.append_log(LogLevel::Info, "运行时配置已热重载");
-                        if state.settings.system_proxy_enabled && state.system_proxy.applied_by_us()
-                        {
-                            let _ = state.system_proxy.enable(state.settings.mixed_port);
-                        }
                         state.refresh_api_snapshot(cx);
                         state.refresh_rules(cx);
                         if state.window_visible {
@@ -874,9 +1046,10 @@ impl AppState {
     }
 
     fn try_auto_rollback_script(&mut self, script_id: &str) {
-        if let Some(prev_vid) = self.pending_script_rollback.remove(script_id)
-            && self.scripts.restore_version(script_id, &prev_vid).is_ok()
+        if let Some(rollback) = self.pending_script_rollback.remove(script_id)
+            && rollback.restore_if_current(&mut self.scripts, script_id)
         {
+            let prev_vid = rollback.previous_version;
             self.append_log(
                 LogLevel::Warning,
                 format!("远程脚本更新导致配置生成失败，已自动回滚到版本 {prev_vid}"),
@@ -918,6 +1091,9 @@ impl AppState {
     }
 
     pub fn set_system_proxy(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.shutting_down {
+            return;
+        }
         self.settings.system_proxy_enabled = enabled;
         if self.demo {
             cx.notify();
@@ -925,8 +1101,9 @@ impl AppState {
         }
         let _ = SettingsStore::default_store().save(&self.settings);
         if self.core_state == CoreState::Running {
+            let port = self.core_mixed_port();
             let res = if enabled {
-                self.system_proxy.enable(self.settings.mixed_port)
+                self.system_proxy.enable(port)
             } else {
                 self.system_proxy.disable()
             };
@@ -938,7 +1115,7 @@ impl AppState {
                 self.append_log(
                     LogLevel::Info,
                     if enabled {
-                        format!("已开启 Windows 系统代理（127.0.0.1:{}）", self.settings.mixed_port)
+                        format!("已开启 Windows 系统代理（127.0.0.1:{port}）")
                     } else {
                         "已关闭 Windows 系统代理".to_string()
                     },
@@ -1589,7 +1766,7 @@ impl AppState {
         cx.notify();
         let rt = self.rt.clone();
         let proxy_port = if self.core_state == CoreState::Running {
-            Some(self.settings.mixed_port)
+            Some(self.core_mixed_port())
         } else {
             None
         };
@@ -1662,7 +1839,7 @@ impl AppState {
         cx.notify();
         let rt = self.rt.clone();
         let proxy_port = if self.core_state == CoreState::Running {
-            Some(self.settings.mixed_port)
+            Some(self.core_mixed_port())
         } else {
             None
         };
@@ -1693,8 +1870,16 @@ impl AppState {
                         let not_modified = out.not_modified;
                         match state.scripts.apply_remote_download(&meta, out, manual) {
                             Ok(RemoteCheckResult::Updated(updated)) => {
-                                if let Some(pv) = prev_vid {
-                                    state.pending_script_rollback.insert(id.clone(), pv);
+                                if let (Some(previous_version), Some(current)) =
+                                    (prev_vid, updated.current_version())
+                                {
+                                    state.pending_script_rollback.insert(
+                                        id.clone(),
+                                        ScriptRollback {
+                                            previous_version,
+                                            remote_version: current.id.clone(),
+                                        },
+                                    );
                                 }
                                 let note = format!("远程更新 {}", &updated.client_sha256[..12]);
                                 state.scripts.append_log(
@@ -1792,6 +1977,7 @@ impl AppState {
         }
         let (meta, changed) = self.scripts.update_content(id, content, "手动保存", true)?;
         if changed {
+            self.pending_script_rollback.remove(id);
             self.scripts
                 .append_log(ScriptLogLevel::Info, &meta.id, &meta.name, "手动保存");
             self.schedule_config_reload(cx);
@@ -1807,6 +1993,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Result<ScriptMetadata, String> {
         let meta = self.scripts.restore_version(id, version_id)?;
+        self.pending_script_rollback.remove(id);
         self.scripts.append_log(
             ScriptLogLevel::Info,
             &meta.id,
@@ -1882,7 +2069,7 @@ impl AppState {
         self.exit_info.probing = true;
         cx.notify();
         let rt = self.rt.clone();
-        let port = Some(self.settings.mixed_port);
+        let port = Some(self.core_mixed_port());
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let info = cx
                 .background_spawn(async move { rt.block_on(NetworkProbe::probe_exit_ip(port)) })
@@ -1905,7 +2092,7 @@ impl AppState {
         }
         cx.notify();
         let rt = self.rt.clone();
-        let port = Some(self.settings.mixed_port);
+        let port = Some(self.core_mixed_port());
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let results = cx
                 .background_spawn(async move { rt.block_on(NetworkProbe::probe_all_sites(port)) })
@@ -1936,7 +2123,7 @@ impl AppState {
 
         let rt = self.rt.clone();
         let proxy_port = if self.core_state == CoreState::Running {
-            Some(self.settings.mixed_port)
+            Some(self.core_mixed_port())
         } else {
             None
         };
@@ -2006,7 +2193,7 @@ impl AppState {
 
         let rt = self.rt.clone();
         let proxy_port = if self.core_state == CoreState::Running {
-            Some(self.settings.mixed_port)
+            Some(self.core_mixed_port())
         } else {
             None
         };
@@ -2096,6 +2283,7 @@ impl AppState {
                         {
                             state.core_operations.begin_lifecycle();
                             state.stop_traffic_stream();
+                            state.active_core_api = None;
                             if state.system_proxy.applied_by_us() {
                                 let _ = state.system_proxy.disable();
                             }
@@ -2226,6 +2414,7 @@ impl AppState {
                     (!state.shutting_down
                         && state.core_state != CoreState::Stopping
                         && (matches!(state.core_state, CoreState::Starting | CoreState::Running)
+                            || (state.process.is_running() && state.process.is_service_mode())
                             || state.process.has_pending_service_start()))
                     .then(|| {
                         (
@@ -2417,55 +2606,108 @@ impl AppState {
         let demo = self.demo;
         let process = self.process.clone();
         let proxy = self.system_proxy.clone();
-        let proxy_port = self.settings.mixed_port;
-        let resume_running = self.core_state == CoreState::Running;
+        let proxy_was_enabled = proxy.applied_port().is_some();
+        let previous_state = self.core_state;
+        let api = self.api();
+        let rt = self.rt.clone();
         self.core_state = CoreState::Stopping;
         cx.notify();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let cleaned = cx
                 .background_spawn(async move {
-                    if !demo {
-                        operations
-                            .run(request, || {
-                                let had_proxy = proxy.applied_by_us();
-                                if had_proxy {
-                                    proxy.disable()?;
+                    operations
+                        .with_session(request, |session| {
+                            let restore_proxy = proxy.applied_port().is_some();
+                            if !demo {
+                                if proxy.applied_by_us() {
+                                    proxy.disable().map_err(|message| QuitError {
+                                        message,
+                                        recovery: QuitRecovery::Continue,
+                                    })?;
                                 }
-                                if !process.stop_and_wait(4000) {
-                                    if had_proxy && process.is_running() {
-                                        proxy.enable(proxy_port)?;
+                                let outcome = process.stop_and_confirm(4000);
+                                if outcome != CoreStopOutcome::Stopped {
+                                    let mut message =
+                                        "未能确认 Mihomo 已停止，请稍后重试退出".to_string();
+                                    if let Err(error) = restore_proxy_on_failed_stop(
+                                        outcome,
+                                        restore_proxy,
+                                        || read_live_proxy_port(&rt, api.get_configs()),
+                                        |port| proxy.enable(port),
+                                    ) {
+                                        message =
+                                            format!("{message}。无法重新启用系统代理：{error}");
                                     }
-                                    return Err(
-                                        "未能确认 Mihomo 已停止，请稍后重试退出".to_string()
-                                    );
+                                    let recovery = if outcome == CoreStopOutcome::StillRunning {
+                                        QuitRecovery::Continue
+                                    } else {
+                                        QuitRecovery::Unconfirmed
+                                    };
+                                    return Err(QuitError { message, recovery });
                                 }
-                                Ok(())
+                            }
+                            let previous = session
+                                .take()
+                                .filter(|_| previous_state == CoreState::Running);
+                            if let Some(path) = installer {
+                                launch_update_or_recover(
+                                    || UpdateChecker::launch_installer(&path),
+                                    previous,
+                                    restore_proxy,
+                                    |last| last.launch(&process),
+                                    session,
+                                )?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap_or_else(|| {
+                            Err(QuitError {
+                                message: "退出请求已过期".to_string(),
+                                recovery: QuitRecovery::Continue,
                             })
-                            .ok_or_else(|| "退出请求已过期".to_string())??;
-                    }
-                    if let Some(path) = installer {
-                        UpdateChecker::launch_installer(&path)?;
-                    }
-                    Ok::<_, String>(())
+                        })
                 })
                 .await;
             match cleaned {
                 Ok(()) => cx.update(|cx| cx.quit()),
-                Err(error) => {
+                Err(QuitError { message, recovery }) => {
                     let _ = this.update(cx, |state, cx| {
                         state.shutting_down = false;
-                        state.core_state = if state.process.is_running() && resume_running {
-                            state.start_traffic_stream();
-                            CoreState::Running
-                        } else if state.process.is_running()
-                            || state.process.has_pending_service_start()
+                        if proxy_was_enabled
+                            && state.system_proxy.applied_port().is_none()
+                            && !matches!(recovery, QuitRecovery::Restarting(_))
                         {
-                            CoreState::Failed
-                        } else {
-                            CoreState::Stopped
-                        };
-                        state.emit_notify(LogLevel::Error, error, cx);
+                            state.settings.system_proxy_enabled = false;
+                            let _ = SettingsStore::default_store().save(&state.settings);
+                        }
+                        match recovery {
+                            QuitRecovery::Restarting(ready) => {
+                                state.core_state = CoreState::Starting;
+                                state.poll_until_core_ready(request, ready, cx);
+                            }
+                            QuitRecovery::Continue if previous_state == CoreState::Running => {
+                                state.core_state = CoreState::Running;
+                                if !state.demo {
+                                    state.start_traffic_stream();
+                                }
+                            }
+                            QuitRecovery::Unconfirmed | QuitRecovery::RestartFailed => {
+                                state.core_state = CoreState::Failed
+                            }
+                            QuitRecovery::Continue => state.core_state = previous_state,
+                            QuitRecovery::Stopped => {
+                                state.active_core_api = None;
+                                state.started_at = None;
+                                state.connected_secs = 0;
+                                state.core_state = if state.demo {
+                                    previous_state
+                                } else {
+                                    CoreState::Stopped
+                                };
+                            }
+                        }
+                        state.emit_notify(LogLevel::Error, message, cx);
                         cx.notify();
                     });
                 }
@@ -2649,6 +2891,134 @@ impl Drop for AppState {
 mod core_state_tests {
     use super::*;
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn uncertain_or_confirmed_stop_does_not_restore_a_cached_proxy() {
+        for outcome in [CoreStopOutcome::Stopped, CoreStopOutcome::Unconfirmed] {
+            restore_proxy_on_failed_stop(
+                outcome,
+                true,
+                || panic!("cannot use a controller after this stop outcome"),
+                |_| panic!("Windows proxy must stay released"),
+            )
+            .unwrap();
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        assert!(
+            restore_proxy_on_failed_stop(
+                CoreStopOutcome::StillRunning,
+                true,
+                || read_live_proxy_port(&runtime, async {
+                    Ok(serde_json::json!({"mixed-port": 0}))
+                }),
+                |_| panic!("must not use the saved port when the live lookup fails"),
+            )
+            .is_err()
+        );
+        restore_proxy_on_failed_stop(
+            CoreStopOutcome::StillRunning,
+            true,
+            || {
+                read_live_proxy_port(&runtime, async {
+                    Ok(serde_json::json!({"mixed-port": 8891}))
+                })
+            },
+            |port| {
+                assert_eq!(port, 8891);
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unavailable_installer_relaunches_the_last_applied_session_with_its_proxy() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = CoreSession {
+            executable: Some(directory.path().join("mihomo.exe")),
+            data_dir: directory.path().to_path_buf(),
+            runtime_path: directory.path().join("runtime.yaml"),
+            controller_port: 19090,
+            secret: "test-secret".into(),
+            mixed_port: 17890,
+            yaml: "# last accepted runtime configuration\nmode: rule\n".into(),
+            mode_override: Some("global".into()),
+        };
+        std::fs::write(&saved.runtime_path, "# a later rejected config\n").unwrap();
+        let mut active = None;
+        let install_result = launch_update_or_recover(
+            || UpdateChecker::launch_installer(&directory.path().join("unavailable.exe")),
+            Some(saved),
+            true,
+            |session| {
+                assert!(session.executable.as_ref().unwrap().ends_with("mihomo.exe"));
+                assert_eq!(session.controller_port, 19090);
+                assert!(session.yaml.contains("last accepted runtime configuration"));
+                assert_eq!(session.mode_override.as_deref(), Some("global"));
+                Ok(())
+            },
+            &mut active,
+        );
+        let Err(QuitError {
+            message,
+            recovery: QuitRecovery::Restarting(ready),
+        }) = install_result
+        else {
+            panic!("failed update should recover the previous core");
+        };
+        assert!(message.contains("未找到安装包"));
+        assert_eq!(ready.mixed_port, 17890);
+        assert!(ready.restore_proxy);
+        assert!(
+            active
+                .unwrap()
+                .yaml
+                .contains("last accepted runtime configuration")
+        );
+    }
+
+    #[test]
+    fn remote_rollback_preserves_a_later_local_version_and_recovers_the_matching_remote_version() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut repository = ScriptRepository::open(directory.path());
+        let initial = repository
+            .create_script(
+                "remote",
+                "initial",
+                ScriptSourceKind::Remote,
+                "",
+                "https://example.test/script.js",
+                true,
+                "",
+                "",
+            )
+            .unwrap();
+        let (remote, _) = repository
+            .update_content(&initial.id, "remote change", "download", false)
+            .unwrap();
+        let rollback = ScriptRollback {
+            previous_version: initial.current_version().unwrap().id.clone(),
+            remote_version: remote.current_version().unwrap().id.clone(),
+        };
+        repository
+            .update_content(&initial.id, "my edit", "save", true)
+            .unwrap();
+        assert!(!rollback.restore_if_current(&mut repository, &initial.id));
+        assert_eq!(repository.read_content(&initial.id).unwrap(), "my edit");
+
+        let (remote_retry, _) = repository
+            .update_content(&initial.id, "retry", "download", false)
+            .unwrap();
+        let rollback = ScriptRollback {
+            remote_version: remote_retry.current_version().unwrap().id.clone(),
+            ..rollback
+        };
+        assert!(rollback.restore_if_current(&mut repository, &initial.id));
+        assert_eq!(repository.read_content(&initial.id).unwrap(), "initial");
+    }
 
     #[gpui_kit::test]
     fn controller_changes_invalidate_start_and_mode_changes_keep_the_pending_reload(

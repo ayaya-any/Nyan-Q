@@ -1,4 +1,4 @@
-use crate::service_protocol::ServiceClient;
+use crate::service_protocol::{ServiceClient, ServiceStatus};
 use regex::Regex;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,13 @@ pub enum KernelHandleState {
     Running,
     Exited,
     Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoreStopOutcome {
+    Stopped,
+    StillRunning,
+    Unconfirmed,
 }
 
 /// Manages Mihomo in either direct child-process mode (with Windows Job Object & graceful CTRL_BREAK)
@@ -78,7 +85,7 @@ enum StartObservation {
 impl ServiceRun {
     fn observe(
         &self,
-        status: &crate::service_protocol::ServiceStatus,
+        status: &ServiceStatus,
         verify_controller: impl FnOnce() -> bool,
     ) -> StartObservation {
         if !status.running {
@@ -96,12 +103,41 @@ impl ServiceRun {
             Self::Legacy { .. } => StartObservation::Unverified,
         }
     }
+
+    fn confirm_stop(
+        &self,
+        response: Result<(), String>,
+        status: impl FnOnce() -> Result<ServiceStatus, String>,
+        process_state: impl FnOnce() -> KernelHandleState,
+        controller_alive: impl FnOnce() -> bool,
+    ) -> CoreStopOutcome {
+        if response.is_ok() {
+            return CoreStopOutcome::Stopped;
+        }
+        match status() {
+            Ok(status) if !status.running => CoreStopOutcome::Stopped,
+            Ok(status) if status.tracks_starts && matches!(self, Self::Tracked(_)) => {
+                match self.observe(&status, || false) {
+                    StartObservation::Absent => CoreStopOutcome::Stopped,
+                    StartObservation::Owned if controller_alive() => CoreStopOutcome::StillRunning,
+                    _ => CoreStopOutcome::Unconfirmed,
+                }
+            }
+            Ok(status) if matches!(self, Self::Legacy { .. }) => {
+                match self.observe(&status, controller_alive) {
+                    StartObservation::Owned => CoreStopOutcome::StillRunning,
+                    _ => CoreStopOutcome::Unconfirmed,
+                }
+            }
+            _ if process_state() == KernelHandleState::Exited => CoreStopOutcome::Stopped,
+            _ => CoreStopOutcome::Unconfirmed,
+        }
+    }
 }
 
 #[cfg(test)]
 mod service_run_tests {
     use super::*;
-    use crate::service_protocol::ServiceStatus;
 
     #[test]
     fn a_lost_start_response_only_adopts_the_matching_service_instance() {
@@ -143,6 +179,84 @@ mod service_run_tests {
             StartObservation::Unverified
         );
         assert_eq!(request.observe(&status, || true), StartObservation::Owned);
+    }
+
+    #[test]
+    fn lost_stop_response_is_recovered_from_the_helpers_current_instance() {
+        let run = ServiceRun::Tracked("start-a".into());
+        let after_stop = ServiceStatus {
+            tracks_starts: true,
+            ..Default::default()
+        };
+        let lost = || Err("read timed out".into());
+        assert_eq!(
+            run.confirm_stop(
+                lost(),
+                || Ok(after_stop),
+                || panic!("Helper confirmed stop"),
+                || panic!("stopped core has no controller")
+            ),
+            CoreStopOutcome::Stopped,
+        );
+
+        let foreign = ServiceStatus {
+            running: true,
+            tracks_starts: true,
+            start_id: Some("start-b".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run.confirm_stop(
+                lost(),
+                || Ok(foreign),
+                || KernelHandleState::Unknown,
+                || panic!("foreign controller must not be accepted")
+            ),
+            CoreStopOutcome::Stopped,
+        );
+
+        let owned = ServiceStatus {
+            running: true,
+            tracks_starts: true,
+            start_id: Some("start-a".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run.confirm_stop(
+                lost(),
+                || Ok(owned.clone()),
+                || KernelHandleState::Unknown,
+                || false
+            ),
+            CoreStopOutcome::Unconfirmed
+        );
+        assert_eq!(
+            run.confirm_stop(lost(), || Ok(owned), || KernelHandleState::Unknown, || true),
+            CoreStopOutcome::StillRunning
+        );
+    }
+
+    #[test]
+    fn an_unreachable_helper_never_reuses_cached_liveness_after_stop() {
+        let run = ServiceRun::Tracked("start-a".into());
+        assert_eq!(
+            run.confirm_stop(
+                Err("stop response lost".into()),
+                || Err("status unavailable".into()),
+                || KernelHandleState::Running,
+                || true
+            ),
+            CoreStopOutcome::Unconfirmed,
+        );
+        assert_eq!(
+            run.confirm_stop(
+                Err("stop response lost".into()),
+                || Err("status unavailable".into()),
+                || KernelHandleState::Exited,
+                || false
+            ),
+            CoreStopOutcome::Stopped,
+        );
     }
 }
 
@@ -563,15 +677,19 @@ impl MihomoProcess {
     }
 
     pub fn stop_and_wait(&self, timeout_ms: u64) -> bool {
+        self.stop_and_confirm(timeout_ms) == CoreStopOutcome::Stopped
+    }
+
+    pub fn stop_and_confirm(&self, timeout_ms: u64) -> CoreStopOutcome {
         let Ok(state) = self.inner.lock() else {
-            return false;
+            return CoreStopOutcome::Unconfirmed;
         };
         let owned_service = state.service_run.clone();
         let port = state.controller_port;
         let secret = state.secret.clone();
         drop(state);
         if !self.is_running() && owned_service.is_none() {
-            return true;
+            return CoreStopOutcome::Stopped;
         }
         self.stopping.store(true, Ordering::SeqCst);
 
@@ -593,22 +711,23 @@ impl MihomoProcess {
                     }
                 }),
             };
-            match result {
-                Ok(()) => {
-                    self.clear_service_run();
-                    return true;
-                }
-                Err(_) => {
-                    // Do not get stuck in Stopping if Helper did not confirm stop
-                    self.stopping.store(false, Ordering::SeqCst);
-                    return false;
-                }
+            let outcome = instance.confirm_stop(
+                result,
+                || ServiceClient::status(0),
+                || self.service_process_state(),
+                || probe_controller_sync(port, &secret),
+            );
+            if outcome == CoreStopOutcome::Stopped {
+                self.clear_service_run();
             }
+            self.stopping.store(false, Ordering::SeqCst);
+            return outcome;
         }
 
         let mut child_opt = {
             let Ok(mut g) = self.inner.lock() else {
-                return false;
+                self.stopping.store(false, Ordering::SeqCst);
+                return CoreStopOutcome::Unconfirmed;
             };
             g.child.take()
         };
@@ -616,7 +735,7 @@ impl MihomoProcess {
         let Some(ref mut child) = child_opt else {
             self.running.store(false, Ordering::SeqCst);
             self.pid.store(0, Ordering::SeqCst);
-            return true;
+            return CoreStopOutcome::Stopped;
         };
 
         let pid = child.id();
@@ -631,7 +750,7 @@ impl MihomoProcess {
                 Ok(Some(_)) => {
                     self.running.store(false, Ordering::SeqCst);
                     self.pid.store(0, Ordering::SeqCst);
-                    return true;
+                    return CoreStopOutcome::Stopped;
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
@@ -647,7 +766,21 @@ impl MihomoProcess {
         let _ = child.wait();
         self.running.store(false, Ordering::SeqCst);
         self.pid.store(0, Ordering::SeqCst);
-        true
+        CoreStopOutcome::Stopped
+    }
+
+    #[cfg(windows)]
+    fn service_process_state(&self) -> KernelHandleState {
+        self.inner
+            .lock()
+            .map_or(KernelHandleState::Unknown, |state| {
+                check_sync_handle_state(state.watched_service_pid_handle, self.pid())
+            })
+    }
+
+    #[cfg(not(windows))]
+    fn service_process_state(&self) -> KernelHandleState {
+        KernelHandleState::Unknown
     }
 
     fn clear_service_run(&self) {

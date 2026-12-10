@@ -1,6 +1,10 @@
+use nyanq_core::formatters::write_file_atomic;
+use nyanq_core::mihomo_api::MihomoApi;
+use nyanq_core::mihomo_process::MihomoProcess;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use tokio::sync::watch;
 
 #[derive(Clone, Copy)]
@@ -12,7 +16,47 @@ pub(crate) struct CoreRequest {
 pub(crate) struct CoreOperations {
     lifecycle: watch::Sender<u64>,
     update: AtomicU64,
-    effects: Mutex<()>,
+    effects: Mutex<Option<CoreSession>>,
+    mixed_port: AtomicU32,
+}
+
+pub(crate) struct CoreSession {
+    pub executable: Option<PathBuf>,
+    pub data_dir: PathBuf,
+    pub runtime_path: PathBuf,
+    pub controller_port: u16,
+    pub secret: String,
+    pub mixed_port: u16,
+    pub yaml: String,
+    pub mode_override: Option<String>,
+}
+
+impl CoreSession {
+    pub(crate) fn api(&self) -> MihomoApi {
+        MihomoApi::new(self.controller_port, self.secret.clone())
+    }
+
+    pub(crate) fn launch(&self, process: &MihomoProcess) -> Result<(), String> {
+        write_file_atomic(&self.runtime_path, self.yaml.as_bytes())
+            .map_err(|error| format!("写入运行时配置失败：{error}"))?;
+        if let Some(executable) = &self.executable {
+            process.start_direct(
+                executable,
+                &self.data_dir,
+                &self.runtime_path,
+                self.controller_port,
+                &self.secret,
+            )?;
+        } else {
+            process.start_via_service(
+                &self.data_dir,
+                &self.runtime_path,
+                self.controller_port,
+                &self.secret,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 impl Default for CoreOperations {
@@ -20,7 +64,8 @@ impl Default for CoreOperations {
         Self {
             lifecycle: watch::Sender::new(0),
             update: AtomicU64::new(0),
-            effects: Mutex::new(()),
+            effects: Mutex::new(None),
+            mixed_port: AtomicU32::new(u32::MAX),
         }
     }
 }
@@ -46,15 +91,38 @@ impl CoreOperations {
     }
 
     pub(crate) fn is_current(&self, request: CoreRequest) -> bool {
-        request.lifecycle == *self.lifecycle.borrow()
+        self.is_current_lifecycle(request)
             && request
                 .update
                 .is_none_or(|rev| rev == self.update.load(Ordering::SeqCst))
     }
 
+    pub(crate) fn is_current_lifecycle(&self, request: CoreRequest) -> bool {
+        request.lifecycle == *self.lifecycle.borrow()
+    }
+
+    pub(crate) fn mixed_port(&self) -> Option<u16> {
+        u16::try_from(self.mixed_port.load(Ordering::Acquire)).ok()
+    }
+
     pub(crate) fn run<T>(&self, request: CoreRequest, action: impl FnOnce() -> T) -> Option<T> {
-        let _guard = self.effects.lock().unwrap_or_else(|err| err.into_inner());
-        self.is_current(request).then(action)
+        self.with_session(request, |_| action())
+    }
+
+    pub(crate) fn with_session<T>(
+        &self,
+        request: CoreRequest,
+        action: impl FnOnce(&mut Option<CoreSession>) -> T,
+    ) -> Option<T> {
+        let mut session = self.effects.lock().unwrap_or_else(|err| err.into_inner());
+        self.is_current(request).then(|| {
+            let result = action(&mut session);
+            let port = session
+                .as_ref()
+                .map_or(u32::MAX, |session| u32::from(session.mixed_port));
+            self.mixed_port.store(port, Ordering::Release);
+            result
+        })
     }
 
     pub(crate) async fn until_lifecycle_changes<T>(
