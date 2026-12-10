@@ -367,10 +367,7 @@ impl ProfileStore {
         };
         Self::validate_content(normalized.as_bytes())?;
         let index = self.profile_index(id)?;
-        let path = self.profile_path(&self.profiles[index]);
-        write_file_atomic(&path, normalized.as_bytes())
-            .map_err(|e| format!("写入配置文件失败：{e}"))?;
-        self.commit_profile(index, |p| p.updated_at = Some(Utc::now()))
+        self.replace_yaml(index, normalized.as_bytes(), |_| {})
     }
 
     pub fn apply_remote_download(
@@ -382,11 +379,8 @@ impl ProfileStore {
         self.ensure_catalog_loaded()?;
         Self::validate_content(data)?;
         let index = self.profile_index(id)?;
-        let path = self.profile_path(&self.profiles[index]);
         // A successful subscription refresh replaces the local YAML, including any edits saved while downloading.
-        write_file_atomic(&path, data).map_err(|e| format!("写入订阅文件失败：{e}"))?;
-        self.commit_profile(index, |p| {
-            p.updated_at = Some(Utc::now());
+        self.replace_yaml(index, data, |p| {
             if let Some(ui) = user_info {
                 p.upload = ui.upload;
                 p.download = ui.download;
@@ -394,6 +388,30 @@ impl ProfileStore {
                 p.expire_at = ui.expire_at;
             }
         })
+    }
+
+    fn replace_yaml(
+        &mut self,
+        index: usize,
+        data: &[u8],
+        edit: impl FnOnce(&mut Profile),
+    ) -> Result<Profile, String> {
+        let previous_file = self.profiles[index].file_name.clone();
+        let file_name = format!("profile-{}.yaml", uuid::Uuid::new_v4().simple());
+        let candidate = self.dir.join(&file_name);
+        // Publishing the catalog switches the YAML and its metadata together.
+        write_file_atomic(&candidate, data).map_err(|e| format!("写入配置文件失败：{e}"))?;
+        let result = self.commit_profile(index, |profile| {
+            profile.file_name = file_name;
+            profile.updated_at = Some(Utc::now());
+            edit(profile);
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(candidate);
+        } else if self.profiles.iter().all(|p| p.file_name != previous_file) {
+            let _ = std::fs::remove_file(self.dir.join(previous_file));
+        }
+        result
     }
 
     pub fn delete_profile(&mut self, id: &str) -> Result<(), String> {

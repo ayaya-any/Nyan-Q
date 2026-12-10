@@ -39,11 +39,15 @@ impl SettingsStore {
         hex::encode(bytes)
     }
 
+    fn read_saved(&self) -> io::Result<StoredSettings> {
+        let bytes = std::fs::read(&self.path)?;
+        serde_json::from_slice(&bytes).map_err(io::Error::from)
+    }
+
     fn read(&self) -> io::Result<StoredSettings> {
-        match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::from),
+        match self.read_saved() {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(StoredSettings::default()),
-            Err(error) => Err(error),
+            result => result,
         }
     }
 
@@ -54,6 +58,33 @@ impl SettingsStore {
 
     pub fn load(&self) -> AppSettings {
         normalize_settings(self.read().unwrap_or_default().settings)
+    }
+
+    pub fn load_for_startup(&self, sync_registry: bool) -> (AppSettings, Option<String>) {
+        self.load_for_startup_with(|enabled| {
+            if sync_registry {
+                Self::apply_launch_at_login(enabled)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn load_for_startup_with(
+        &self,
+        sync_login: impl FnOnce(bool) -> Result<(), String>,
+    ) -> (AppSettings, Option<String>) {
+        match self.read_saved() {
+            Ok(saved) => {
+                let settings = normalize_settings(saved.settings);
+                let error = sync_login(settings.auto_launch).err();
+                (settings, error)
+            }
+            Err(error) => {
+                let message = (error.kind() != io::ErrorKind::NotFound)
+                    .then(|| format!("读取设置失败：{error}"));
+                (normalize_settings(AppSettings::default()), message)
+            }
+        }
     }
 
     pub fn save(&self, settings: &AppSettings) -> io::Result<()> {
@@ -77,11 +108,19 @@ impl SettingsStore {
     pub fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
         #[cfg(windows)]
         {
+            use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
             use windows_sys::Win32::System::Registry::{
                 HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
                 RegOpenKeyExW, RegSetValueExW,
             };
 
+            let command = if enabled {
+                let path =
+                    std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+                Some(wide(&format!("\"{}\" --autostart", path.to_string_lossy())))
+            } else {
+                None
+            };
             let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
             let mut hkey: HKEY = std::ptr::null_mut();
             let rc = unsafe {
@@ -93,18 +132,17 @@ impl SettingsStore {
                     &mut hkey,
                 )
             };
-            if rc != 0 {
+            if rc == ERROR_FILE_NOT_FOUND && !enabled {
+                return Ok(());
+            }
+            if rc != ERROR_SUCCESS {
                 return Err(format!("无法打开开机启动注册表项（错误码 {rc}）"));
             }
 
             let name = wide(crate::paths::APP_NAME);
-            let result = if enabled {
-                let exe = std::env::current_exe()
-                    .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-                let cmd = format!("\"{}\" --autostart", exe.to_string_lossy());
-                let cmd_w = wide(&cmd);
+            let result = if let Some(cmd_w) = command {
                 let byte_len = (cmd_w.len() * 2) as u32;
-                let rc = unsafe {
+                unsafe {
                     RegSetValueExW(
                         hkey,
                         name.as_ptr(),
@@ -113,23 +151,15 @@ impl SettingsStore {
                         cmd_w.as_ptr().cast(),
                         byte_len,
                     )
-                };
-                if rc == 0 {
-                    Ok(())
-                } else {
-                    Err(format!("写入开机启动失败（错误码 {rc}）"))
                 }
             } else {
-                unsafe {
-                    RegDeleteValueW(hkey, name.as_ptr());
-                }
-                Ok(())
+                unsafe { RegDeleteValueW(hkey, name.as_ptr()) }
             };
 
             unsafe {
                 RegCloseKey(hkey);
             }
-            result
+            launch_registry_result(enabled, result)
         }
 
         #[cfg(not(windows))]
@@ -174,6 +204,17 @@ impl SettingsStore {
 }
 
 #[cfg(windows)]
+fn launch_registry_result(enabled: bool, result: u32) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+
+    if result == ERROR_SUCCESS || (!enabled && result == ERROR_FILE_NOT_FOUND) {
+        return Ok(());
+    }
+    let action = if enabled { "启用" } else { "关闭" };
+    Err(format!("{action}开机启动失败（错误码 {result}）"))
+}
+
+#[cfg(windows)]
 fn wide(s: &str) -> Vec<u16> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -212,6 +253,60 @@ pub fn normalize_theme(raw: &str) -> String {
         "light" => "light".to_string(),
         "system" => "system".to_string(),
         _ => "dark".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_sync_requires_saved_settings_and_reports_registry_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let store = SettingsStore::new(&path);
+
+        let (settings, error) = store.load_for_startup_with(|_| panic!("settings file missing"));
+        assert!(!settings.auto_launch);
+        assert!(error.is_none());
+
+        let malformed = b"{unfinished";
+        std::fs::write(&path, malformed).unwrap();
+        let (settings, error) = store.load_for_startup_with(|_| panic!("settings file unreadable"));
+        assert!(!settings.auto_launch);
+        assert!(error.unwrap().contains("读取设置失败"));
+        assert_eq!(std::fs::read(&path).unwrap(), malformed);
+
+        std::fs::remove_file(&path).unwrap();
+        store
+            .save(&AppSettings {
+                auto_launch: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let (settings, error) = store.load_for_startup_with(|enabled| {
+            assert!(enabled);
+            Err("无法更新注册表".to_string())
+        });
+        assert!(settings.auto_launch);
+        assert_eq!(error.as_deref(), Some("无法更新注册表"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn removing_launch_at_login_tolerates_an_absent_value_and_reports_access_denied() {
+        use windows_sys::Win32::Foundation::{
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
+        };
+
+        assert!(launch_registry_result(false, ERROR_SUCCESS).is_ok());
+        assert!(launch_registry_result(false, ERROR_FILE_NOT_FOUND).is_ok());
+        assert!(
+            launch_registry_result(false, ERROR_ACCESS_DENIED)
+                .unwrap_err()
+                .contains("关闭开机启动失败")
+        );
+        assert!(launch_registry_result(true, ERROR_FILE_NOT_FOUND).is_err());
     }
 }
 

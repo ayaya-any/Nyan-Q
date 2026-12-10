@@ -220,7 +220,7 @@ impl MainWindow {
         let profiles = cx.new(|cx| ProfilesView::new(app.clone(), cx));
         let connections = cx.new(|cx| ConnectionsView::new(app.clone(), window, cx));
         let rules = cx.new(|cx| RulesView::new(app.clone(), window, cx));
-        let logs = cx.new(|cx| LogsView::new(app.clone(), cx));
+        let logs = cx.new(|cx| LogsView::new(app.clone(), window, cx));
         let scripts = cx.new(|cx| ScriptsView::new(app.clone(), cx));
         let settings = cx.new(|cx| SettingsView::new(app.clone(), window, cx));
 

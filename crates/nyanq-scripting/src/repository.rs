@@ -927,26 +927,41 @@ impl ScriptRepository {
         script_name: impl Into<String>,
         message: impl Into<String>,
     ) {
-        let entry = ScriptLogEntry::now(level, script_id, script_name, message);
-        let cap = self.settings.clamped().log_retention;
-        self.logs.push(entry.clone());
-        if self.logs.len() > cap {
-            let drain = self.logs.len() - cap;
-            self.logs.drain(..drain);
-        }
+        self.append_logs(vec![ScriptLogEntry::now(level, script_id, script_name, message)]);
+    }
 
-        let log_path = self.log_file_path();
-        if let Ok(meta) = std::fs::metadata(&log_path)
-            && meta.len() >= LOG_ROTATE_BYTES
-        {
-            let rotated = self.root.join("script.log.1");
-            let _ = std::fs::remove_file(&rotated);
-            let _ = std::fs::rename(&log_path, &rotated);
+    pub fn append_logs(&mut self, entries: Vec<ScriptLogEntry>) {
+        if entries.is_empty() {
+            return;
         }
-        if let Ok(line) = serde_json::to_string(&entry)
-            && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path)
-        {
-            let _ = writeln!(file, "{line}");
+        let log_path = self.log_file_path();
+        let mut size = std::fs::metadata(&log_path).map_or(0, |meta| meta.len());
+        let mut file = None;
+        for entry in &entries {
+            let Ok(line) = serde_json::to_string(entry) else {
+                continue;
+            };
+            if size >= LOG_ROTATE_BYTES {
+                drop(file.take());
+                let rotated = self.root.join("script.log.1");
+                let _ = std::fs::remove_file(&rotated);
+                if std::fs::rename(&log_path, &rotated).is_ok() {
+                    size = 0;
+                }
+            }
+            if file.is_none() {
+                file = OpenOptions::new().create(true).append(true).open(&log_path).ok();
+            }
+            if let Some(file) = &mut file
+                && writeln!(file, "{line}").is_ok()
+            {
+                size += (line.len() + 1) as u64;
+            }
+        }
+        self.logs.extend(entries);
+        let cap = self.settings.clamped().log_retention;
+        if self.logs.len() > cap {
+            self.logs.drain(..self.logs.len() - cap);
         }
     }
 

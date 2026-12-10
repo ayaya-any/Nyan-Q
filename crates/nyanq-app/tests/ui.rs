@@ -11,6 +11,7 @@ use nyanq_app::rules::RulesView;
 use nyanq_app::shell::{MainWindow, NavPage};
 use nyanq_app::state::AppState;
 use nyanq_core::paths::AppPaths;
+use nyanq_core::types::LogLevel;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -117,6 +118,55 @@ async fn saving_one_setting_preserves_live_proxy_and_tun_changes(cx: &mut TestAp
         assert_eq!(settings.allow_lan, !allow_lan);
         assert_eq!(settings.system_proxy_enabled, !proxy);
         assert_eq!(settings.tun_enabled, !tun);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn long_log_lines_can_be_copied_while_new_entries_arrive(cx: &mut TestAppContext) {
+    let (_directory, handle, app, _) = open_test_window(cx, true).await;
+    let message = format!("{} 日志结尾", "diagnostic ".repeat(160));
+    app.update(cx, |state, cx| {
+        state.clear_logs(cx);
+        state.append_log(LogLevel::Error, message.clone());
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-logs", cx);
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("logs-auto-scroll", cx);
+        window.within("logs-content").click("input-state", cx);
+        window.press("ctrl-home", cx);
+        window.press("shift-end", cx);
+        window.press("ctrl-c", cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(copied.contains(&message), "initial selection copied {} bytes", copied.len());
+    })
+    .unwrap();
+
+    app.update(cx, |state, cx| {
+        state.append_log(LogLevel::Info, "新到达的日志");
+        cx.notify();
+    });
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
+        window.press("ctrl-c", cx);
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(copied.contains(&message), "retained selection copied {} bytes", copied.len());
+        assert!(!copied.contains("新到达的日志"));
     })
     .unwrap();
 }

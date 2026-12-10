@@ -24,8 +24,8 @@ use nyanq_scripting::downloader::download_script;
 use nyanq_scripting::pipeline::{ConfigComposer, PipelineRequest};
 use nyanq_scripting::repository::{RemoteCheckResult, ScriptRepository};
 use nyanq_scripting::types::{
-    ScriptExecutionLimits, ScriptLogLevel, ScriptMetadata, ScriptSettings, ScriptSourceKind,
-    ScriptStep,
+    ScriptExecutionLimits, ScriptLogEntry, ScriptLogLevel, ScriptMetadata, ScriptRunStatus,
+    ScriptSettings, ScriptSourceKind, ScriptStep, StepOutcome,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -229,19 +229,67 @@ fn read_live_proxy_port(
         .ok_or_else(|| "无法确认内核当前代理端口".to_string())
 }
 
+struct ScriptRunReport {
+    profile_name: String,
+    steps: Vec<StepOutcome>,
+    pipeline_error: Option<String>,
+}
+
+impl ScriptRunReport {
+    fn record(self, repository: &mut ScriptRepository) {
+        let mut entries = Vec::new();
+        for step in self.steps {
+            let (level, summary) = if step.status == ScriptRunStatus::Success {
+                (
+                    ScriptLogLevel::Info,
+                    format!("执行成功 · {} ms", step.elapsed_ms),
+                )
+            } else if step.skipped {
+                (
+                    ScriptLogLevel::Warning,
+                    format!("执行失败，已跳过 · {}", step.error),
+                )
+            } else {
+                (ScriptLogLevel::Error, format!("执行失败 · {}", step.error))
+            };
+            entries.push(ScriptLogEntry::now(
+                level,
+                &step.script_id,
+                &step.script_name,
+                format!("[{}] {summary}", self.profile_name),
+            ));
+            entries.extend(step.logs.into_iter().map(|log| {
+                ScriptLogEntry::now(log.level, &step.script_id, &step.script_name, log.message)
+            }));
+        }
+        if let Some(error) = self.pipeline_error {
+            entries.push(ScriptLogEntry::now(
+                ScriptLogLevel::Error,
+                "",
+                "",
+                format!("[{}] {error}", self.profile_name),
+            ));
+        }
+        repository.append_logs(entries);
+    }
+}
+
 impl CoreConfig {
     fn prepare(
         self,
         core_path: Option<&Path>,
         data_dir: &Path,
         runtime: &Path,
-    ) -> Result<RuntimeConfigResult, ConfigError> {
+    ) -> (Result<RuntimeConfigResult, ConfigError>, Option<ScriptRunReport>) {
         if self.steps.is_empty() {
-            return RuntimeConfig::build(&self.raw_yaml, &self.settings).map_err(|e| (e, None));
+            return (
+                RuntimeConfig::build(&self.raw_yaml, &self.settings).map_err(|e| (e, None)),
+                None,
+            );
         }
         let pipeline = PipelineRequest {
             raw_yaml: self.raw_yaml,
-            profile_name: self.profile_name,
+            profile_name: self.profile_name.clone(),
             settings: self.settings,
             steps: self.steps,
             limits: ScriptExecutionLimits::from(&self.script_settings),
@@ -252,13 +300,21 @@ impl CoreConfig {
         let validator = core_path.map(|core| (core, data_dir, 20_000));
         let candidate_dir = runtime.parent().unwrap_or_else(|| Path::new("."));
         let result = ConfigComposer::compose_validated(pipeline, candidate_dir, validator, None);
-        if !result.ok {
-            return Err((result.error, result.failing_script_id));
-        }
-        Ok(RuntimeConfigResult {
-            yaml: result.final_yaml,
-            warnings: result.warnings,
-        })
+        let report = ScriptRunReport {
+            profile_name: self.profile_name,
+            steps: result.steps,
+            pipeline_error: (!result.ok && result.failing_script_id.is_none())
+                .then(|| result.error.clone()),
+        };
+        let prepared = if result.ok {
+            Ok(RuntimeConfigResult {
+                yaml: result.final_yaml,
+                warnings: result.warnings,
+            })
+        } else {
+            Err((result.error, result.failing_script_id))
+        };
+        (prepared, Some(report))
     }
 }
 
@@ -360,10 +416,8 @@ impl AppState {
                 .expect("build tokio runtime"),
         );
 
-        let settings = SettingsStore::default_store().load();
-        if !demo && !smoke_test {
-            let _ = SettingsStore::apply_launch_at_login(settings.auto_launch);
-        }
+        let (settings, settings_error) =
+            SettingsStore::default_store().load_for_startup(!demo && !smoke_test);
 
         let profiles = ProfileStore::open_default();
         let scripts = ScriptRepository::open_default();
@@ -451,6 +505,9 @@ impl AppState {
         if demo {
             state.populate_demo_data();
         } else {
+            if let Some(error) = settings_error {
+                state.append_log(LogLevel::Error, error);
+            }
             if let Some(error) = state.profiles.load_error() {
                 let message = format!("配置目录索引未能加载，已保留原文件：{error}");
                 state.append_log(LogLevel::Error, message);
@@ -692,7 +749,8 @@ impl AppState {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let build_res = cx
                 .background_spawn(async move {
-                    let prepared = config.prepare(Some(&core_path), &data_dir, &runtime_cfg);
+                    let (prepared, script_run) =
+                        config.prepare(Some(&core_path), &data_dir, &runtime_cfg);
                     operations.with_session(request, |active| {
                         let built = prepared?;
                         let use_service = tun && ServiceClient::is_available();
@@ -704,14 +762,17 @@ impl AppState {
                         let ready = CoreReady::new(&session, true);
                         *active = Some(session);
                         Ok::<_, ConfigError>((built.warnings, use_service, ready))
-                    })
+                    }).map(|result| (result, script_run))
                 })
                 .await;
 
-            let Some(build_res) = build_res else { return; };
+            let Some((build_res, script_run)) = build_res else { return; };
             let _ = this.update(cx, |state, cx| {
                 if !state.core_operations.is_current(request) {
                     return;
+                }
+                if let Some(report) = script_run {
+                    report.record(&mut state.scripts);
                 }
                 match build_res {
                     Ok((warnings, use_service, ready)) => {
@@ -1068,11 +1129,15 @@ impl AppState {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let outcome = cx
                 .background_spawn(async move {
-                    let prepared = config.map(|config| {
-                        config.and_then(|config| {
-                            config.prepare(core_path.as_deref(), &data_dir, &runtime_cfg)
-                        })
-                    });
+                    let (prepared, script_run) = match config {
+                        Some(Ok(config)) => {
+                            let (prepared, report) =
+                                config.prepare(core_path.as_deref(), &data_dir, &runtime_cfg);
+                            (Some(prepared), report)
+                        }
+                        Some(Err(error)) => (Some(Err(error)), None),
+                        None => (None, None),
+                    };
                     operations
                         .with_session(request, |session| {
                             rt.block_on(operations.until_lifecycle_changes(request, async {
@@ -1112,10 +1177,11 @@ impl AppState {
                             }))
                         })
                         .flatten()
+                        .map(|(reload, mode)| (reload, mode, script_run))
                 })
                 .await;
 
-            let Some((reload, mode)) = outcome else {
+            let Some((reload, mode, script_run)) = outcome else {
                 return;
             };
             let _ = this.update(cx, |state, cx| {
@@ -1134,6 +1200,9 @@ impl AppState {
                     || !state.core_operations.is_current(request)
                 {
                     return;
+                }
+                if let Some(report) = script_run {
+                    report.record(&mut state.scripts);
                 }
                 state.pending_core_update = PendingCoreUpdate::default();
                 match reload {
@@ -1392,7 +1461,7 @@ impl AppState {
             next.delay_test_url = nyanq_core::types::DEFAULT_DELAY_TEST_URL.to_string();
         }
         if next.controller_port == next.mixed_port {
-            next.controller_port = if next.mixed_port == 9090 { 9091 } else { 9090 };
+            return Err("混合端口和控制器端口不能相同".to_string());
         }
         let prev = self.settings.clone();
         if next.core_path != prev.core_path
@@ -1804,7 +1873,7 @@ impl AppState {
                 let _ = self.scripts.retain_profiles(&known);
                 if was_active && !self.demo {
                     if self.profiles.active_profile().is_some() {
-                        self.schedule_config_reload(cx);
+                        self.apply_active_profile(cx);
                     } else if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
                         self.stop_core(false, cx);
                     }
@@ -1823,7 +1892,7 @@ impl AppState {
     ) -> Result<bool, String> {
         let saved = self.profiles.save_config_content(id, content)?;
         let is_active = saved.active;
-        if is_active && !self.demo && self.core_state == CoreState::Running {
+        if is_active {
             self.schedule_config_reload(cx);
         }
         cx.notify();
@@ -3472,6 +3541,122 @@ mod core_state_tests {
         });
         drop(entity);
         AppPaths::clear_data_dir_override();
+    }
+
+    #[gpui_kit::test]
+    fn saving_the_active_yaml_invalidates_an_in_progress_start(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path());
+        let entity = cx.new(|cx| AppState::new(false, true, cx));
+        entity.update(cx, |state, cx| {
+            let active = state
+                .profiles
+                .import_raw_content("Active", b"rules: [MATCH,DIRECT]\n", ProfileKind::Local, "", 0, None)
+                .unwrap();
+            state.core_state = CoreState::Starting;
+            let old_start = state.core_operations.begin_lifecycle();
+
+            assert!(state
+                .save_profile_content(&active.id, "rules: [MATCH,REJECT]\n", cx)
+                .unwrap());
+            assert!(!state.core_operations.is_current(old_start));
+            assert_eq!(state.core_state, CoreState::Stopping);
+        });
+        drop(entity);
+        AppPaths::clear_data_dir_override();
+    }
+
+    #[gpui_kit::test]
+    fn deleting_a_failed_active_profile_attempts_to_start_its_replacement(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path());
+        let entity = cx.new(|cx| AppState::new(false, true, cx));
+        entity.update(cx, |state, cx| {
+            let yaml = b"rules: [MATCH,DIRECT]\n";
+            let fallback = state.profiles
+                .import_raw_content("Fallback", yaml, ProfileKind::Local, "", 0, None)
+                .unwrap();
+            let active = state.profiles
+                .import_raw_content("Active", yaml, ProfileKind::Local, "", 0, None)
+                .unwrap();
+            state.core_state = CoreState::Failed;
+            state.settings.core_path = directory.path().join("missing.exe").display().to_string();
+
+            state.delete_profile(active.id, cx);
+
+            assert_eq!(state.profiles.active_id(), fallback.id);
+            assert!(state.logs.iter().any(|entry| entry.message.contains("未找到 mihomo.exe")));
+        });
+        AppPaths::clear_data_dir_override();
+    }
+
+    #[gpui_kit::test]
+    fn equal_ports_leave_saved_settings_and_running_core_untouched(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path());
+        let entity = cx.new(|cx| AppState::new(false, true, cx));
+        entity.update(cx, |state, cx| {
+            state.core_state = CoreState::Running;
+            let prev = state.settings.clone();
+            let store = SettingsStore::default_store();
+            store.save(&prev).unwrap();
+
+            let mut next = prev.clone();
+            next.mixed_port = 17890;
+            next.controller_port = 17890;
+            let error = state.update_settings(next, cx).unwrap_err();
+
+            assert!(error.contains("端口不能相同"));
+            assert_eq!(state.settings, prev);
+            assert_eq!(state.core_state, CoreState::Running);
+            assert_eq!(store.load(), prev);
+        });
+        AppPaths::clear_data_dir_override();
+    }
+
+    #[gpui_kit::test]
+    fn failed_runtime_override_records_its_console_output_and_error(cx: &mut TestAppContext) {
+        for starting in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            AppPaths::set_data_dir_override(directory.path());
+            let entity = cx.new(|cx| AppState::new(false, true, cx));
+            let core_path = directory.path().join("mihomo.exe");
+            // The script fails before the executable can be validated or launched.
+            std::fs::write(&core_path, []).unwrap();
+            let id = entity.update(cx, |state, cx| {
+                state.settings.core_path = core_path.display().to_string();
+                state.profiles.import_raw_content(
+                    "Active", b"rules: [MATCH,DIRECT]\n", ProfileKind::Local, "", 0, None,
+                ).unwrap();
+                let script = state.scripts.create_script(
+                    "Broken override",
+                    "function main(config) { console.warn('runtime console output'); throw new Error('runtime test failure'); }",
+                    ScriptSourceKind::Local, "", "", false, "", "",
+                ).unwrap();
+                if starting {
+                    state.start_core(cx);
+                } else {
+                    state.core_state = CoreState::Running;
+                    state.pending_core_update.reload = true;
+                    let request = state.core_operations.begin_update();
+                    state.perform_core_update(request, cx);
+                }
+                script.id
+            });
+            cx.run_until_parked();
+
+            let persisted = ScriptRepository::open_default();
+            drop(entity);
+            AppPaths::clear_data_dir_override();
+            let logs = persisted.logs();
+            assert!(logs.iter().any(|entry| entry.script_id == id
+                && entry.level == ScriptLogLevel::Warning
+                && entry.message.contains("runtime console output")));
+            assert!(logs.iter().any(|entry| entry.script_id == id
+                && entry.level == ScriptLogLevel::Error
+                && entry.message.contains("runtime test failure")
+                && entry.message.contains("Active")));
+        }
     }
 }
 

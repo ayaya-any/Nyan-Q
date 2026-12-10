@@ -190,6 +190,62 @@ mod tests {
         assert_eq!(store.read_config_content(&profile.id).unwrap(), downloaded);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn yaml_replacement_is_committed_only_when_the_catalog_can_be_written() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::open(dir.path());
+        let initial = "rules:\n  - MATCH,DIRECT\n";
+        let edited = "rules:\n  - MATCH,REJECT\n";
+        let downloaded = "rules:\n  - MATCH,REJECT-DROP\n";
+        let usage = parse_subscription_userinfo("upload=11; download=12; total=100");
+        let profile = store
+            .import_raw_content(
+                "Remote",
+                initial.as_bytes(),
+                ProfileKind::Remote,
+                "https://example.test/profile",
+                24,
+                None,
+            )
+            .unwrap();
+        let catalog = store.metadata_path();
+        let original = std::fs::read(&catalog).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&catalog)
+            .unwrap();
+
+        let edit_error = store.save_config_content(&profile.id, edited).unwrap_err();
+        assert!(edit_error.contains("写入配置目录索引失败"));
+        assert_eq!(store.read_config_content(&profile.id).unwrap(), initial);
+        let refresh_error = store
+            .apply_remote_download(&profile.id, downloaded.as_bytes(), Some(usage.clone()))
+            .unwrap_err();
+        assert!(refresh_error.contains("写入配置目录索引失败"));
+        assert_eq!(store.read_config_content(&profile.id).unwrap(), initial);
+        assert_eq!(store.find(&profile.id).unwrap().total, 0);
+        drop(lock);
+
+        assert_eq!(std::fs::read(&catalog).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let saved = store.save_config_content(&profile.id, edited).unwrap();
+        assert_eq!(ProfileStore::open(dir.path()).read_config_content(&profile.id).unwrap(), edited);
+        assert!(!store.profile_path(&profile).exists());
+        store
+            .apply_remote_download(&profile.id, downloaded.as_bytes(), Some(usage))
+            .unwrap();
+        let reopened = ProfileStore::open(dir.path());
+        assert_eq!(reopened.active_id(), profile.id);
+        assert_eq!(reopened.read_config_content(&profile.id).unwrap(), downloaded);
+        assert_eq!(reopened.find(&profile.id).unwrap().total, 100);
+        assert!(!store.profile_path(&saved).exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
     #[test]
     fn imported_profile_becomes_active_even_with_an_existing_profile() {
         let dir = tempfile::tempdir().unwrap();

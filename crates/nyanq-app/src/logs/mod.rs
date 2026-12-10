@@ -5,64 +5,171 @@ use crate::ui::{
     workspace_page,
 };
 use gpui_kit::assets::IconName;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::input::{Editor, EditorState, TextDecoration, TextDecorationCollection};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, StyledExt as _, VirtualListScrollHandle, h_flex, v_virtual_list,
-};
+use gpui_kit::component::{Sizable as _, StyledExt as _, h_flex};
 use gpui_kit::{
-    Context, Entity, IntoElement, ParentElement as _, Render, ScrollStrategy, Size, Styled as _,
-    Window, div, px, rems,
+    App, AppContext as _, Context, Entity, HighlightStyle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Window, div, px, rems,
 };
 use nyanq_core::paths::AppPaths;
-use nyanq_core::types::{CoreState, LogEntry, LogLevel};
-use std::rc::Rc;
+use nyanq_core::types::{CoreState, LogLevel};
+use std::fmt::Write as _;
 
 const LOG_ROW_HEIGHT: f32 = 15.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LogDocumentRevision {
+    newest: Option<u64>,
+    min_level: LogLevel,
+    dark: bool,
+}
 
 pub struct LogsView {
     app: Entity<AppState>,
     min_level: LogLevel,
     auto_scroll: bool,
-    scroll_handle: VirtualListScrollHandle,
-    filtered: Vec<LogEntry>,
-    last_count: usize,
+    editor: Entity<EditorState>,
+    decorations: TextDecorationCollection,
+    document_revision: Option<LogDocumentRevision>,
+    entry_offsets: Vec<(u64, usize)>,
 }
 
 impl LogsView {
-    pub fn new(app: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(false)
+                .soft_wrap(false)
+                .scroll_beyond_last_line(Some(0))
+        });
+        let decorations = editor.update(cx, |editor, cx| {
+            editor.create_decorations_collection(Vec::new(), cx)
+        });
+        let mut view = Self {
             app,
             min_level: LogLevel::Debug,
             auto_scroll: true,
-            scroll_handle: VirtualListScrollHandle::new(),
-            filtered: Vec::new(),
-            last_count: 0,
+            editor,
+            decorations,
+            document_revision: None,
+            entry_offsets: Vec::new(),
+        };
+        view.sync_document(window, cx);
+        view
+    }
+
+    fn log_revision(&self, cx: &App) -> LogDocumentRevision {
+        LogDocumentRevision {
+            newest: self.app.read(cx).logs.back().map(|entry| entry.id),
+            min_level: self.min_level,
+            dark: nyan_palette(cx).dark,
         }
+    }
+
+    fn sync_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let revision = self.log_revision(cx);
+        if self.document_revision == Some(revision) {
+            return;
+        }
+
+        let p = nyan_palette(cx);
+        let mut text = String::new();
+        let mut decorations = Vec::new();
+        let mut offsets = Vec::new();
+        for entry in self
+            .app
+            .read(cx)
+            .logs
+            .iter()
+            .filter(|e| e.level >= self.min_level)
+        {
+            let start = text.len();
+            offsets.push((entry.id, start));
+            let (level, color) = match entry.level {
+                LogLevel::Debug => ("DEBUG", p.on_surface_variant.opacity(0.75)),
+                LogLevel::Info => ("INFO", p.primary),
+                LogLevel::Warning => ("WARN", p.warning),
+                LogLevel::Error => ("ERROR", p.error),
+            };
+            let _ = write!(text, "{}  ", entry.timestamp.format("%H:%M:%S"));
+            let level_start = text.len();
+            let _ = writeln!(
+                text,
+                "{level:<5}  {}",
+                entry.message.replace("\r\n", "\n").replace('\r', "\n")
+            );
+            decorations.push(TextDecoration::new(
+                start..start + 8,
+                HighlightStyle {
+                    color: Some(p.on_surface_variant.opacity(0.65)),
+                    ..Default::default()
+                },
+            ));
+            let color_end = if entry.level == LogLevel::Error {
+                text.len() - 1
+            } else {
+                level_start + level.len()
+            };
+            decorations.push(TextDecoration::new(
+                level_start..color_end,
+                HighlightStyle {
+                    color: Some(color),
+                    ..Default::default()
+                },
+            ));
+        }
+
+        let same_filter = self
+            .document_revision
+            .is_some_and(|old| old.min_level == self.min_level);
+        let removed_bytes = if same_filter {
+            offsets.first().and_then(|(first, _)| {
+                self.entry_offsets
+                    .iter()
+                    .find(|(id, _)| id == first)
+                    .map(|(_, offset)| *offset)
+            })
+        } else {
+            None
+        };
+        self.editor.update(cx, |editor, cx| {
+            let selection = editor.selected_range();
+            let reversed = editor.is_selection_reversed();
+            let scroll = editor.scroll_offset();
+            editor.set_value(text, window, cx);
+            if let Some(removed) = removed_bytes {
+                let retained =
+                    selection.start.saturating_sub(removed)..selection.end.saturating_sub(removed);
+                editor.set_selected_range_with_direction(retained, reversed, cx);
+                editor.set_scroll_offset(scroll, cx);
+            }
+            if self.auto_scroll && (selection.is_empty() || removed_bytes.is_none()) {
+                // The editor clamps the deferred offset against the new document height.
+                editor.set_scroll_y_f64(-f64::from(f32::MAX), cx);
+            }
+        });
+        self.decorations.set(decorations, cx);
+        self.entry_offsets = offsets;
+        self.document_revision = Some(revision);
+        cx.notify();
     }
 }
 
 impl Render for LogsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.document_revision != Some(self.log_revision(cx)) {
+            let view = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |view, cx| view.sync_document(window, cx));
+            });
+        }
         let p = nyan_palette(cx);
         let state = self.app.read(cx);
         let core_running = state.core_state == CoreState::Running;
         let total_logs = state.logs.len();
-        let min_lvl = self.min_level;
-        self.filtered = state
-            .logs
-            .iter()
-            .filter(|e| e.level >= min_lvl)
-            .cloned()
-            .collect();
-
-        let count = self.filtered.len();
-        if self.auto_scroll && count > 0 && count != self.last_count {
-            self.scroll_handle
-                .scroll_to_item(count - 1, ScrollStrategy::Bottom);
-        }
-        self.last_count = count;
+        let count = self.entry_offsets.len();
 
         let filter_ix = match self.min_level {
             LogLevel::Debug => 0,
@@ -96,26 +203,24 @@ impl Render for LogsView {
                             .text_color(p.on_surface)
                             .child("运行日志"),
                     )
-                    .child(
-                        div().w(px(360.)).child(m3_segmented(
-                            "logs-level-filter",
-                            &["全部", "信息", "警告", "错误"],
-                            filter_ix,
-                            true,
-                            move |ix, _, cx| {
-                                view_ent.update(cx, |this, cx| {
-                                    this.min_level = match ix {
-                                        1 => LogLevel::Info,
-                                        2 => LogLevel::Warning,
-                                        3 => LogLevel::Error,
-                                        _ => LogLevel::Debug,
-                                    };
-                                    cx.notify();
-                                });
-                            },
-                            cx,
-                        )),
-                    ),
+                    .child(div().w(px(360.)).child(m3_segmented(
+                        "logs-level-filter",
+                        &["全部", "信息", "警告", "错误"],
+                        filter_ix,
+                        true,
+                        move |ix, window, cx| {
+                            view_ent.update(cx, |this, cx| {
+                                this.min_level = match ix {
+                                    1 => LogLevel::Info,
+                                    2 => LogLevel::Warning,
+                                    3 => LogLevel::Error,
+                                    _ => LogLevel::Debug,
+                                };
+                                this.sync_document(window, cx);
+                            });
+                        },
+                        cx,
+                    ))),
             )
             .child(
                 h_flex()
@@ -134,6 +239,11 @@ impl Render for LogsView {
                             .checked(self.auto_scroll)
                             .on_change(cx.listener(|this, checked: &bool, _, cx| {
                                 this.auto_scroll = *checked;
+                                if *checked {
+                                    this.editor.update(cx, |editor, cx| {
+                                        editor.set_scroll_y_f64(-f64::from(f32::MAX), cx);
+                                    });
+                                }
                                 cx.notify();
                             })),
                     )
@@ -159,14 +269,15 @@ impl Render for LogsView {
                                 } else {
                                     AppPaths::data_dir()
                                 };
-                                let _ = nyanq_core::update_checker::UpdateChecker::reveal_in_explorer(
-                                    &target,
-                                );
+                                let _ =
+                                    nyanq_core::update_checker::UpdateChecker::reveal_in_explorer(
+                                        &target,
+                                    );
                             }),
                     ),
             );
 
-        let log_body = if self.filtered.is_empty() {
+        let log_body = if count == 0 {
             div()
                 .flex_1()
                 .flex()
@@ -179,77 +290,27 @@ impl Render for LogsView {
                     None,
                     cx,
                 ))
+                .into_any_element()
         } else {
-            let item_sizes = Rc::new(vec![Size::new(px(0.), px(LOG_ROW_HEIGHT)); self.filtered.len()]);
-            let scroll_handle = self.scroll_handle.clone();
-            let list = v_virtual_list(
-                cx.entity(),
-                "logs-virtual-list",
-                item_sizes,
-                |view, visible_range, _window, cx| {
-                    let p = nyan_palette(cx);
-                    visible_range
-                        .map(|ix| {
-                            let entry = &view.filtered[ix];
-                            let ts = entry.timestamp.format("%H:%M:%S").to_string();
-                            // Qt log colors: INFO uses primary (purple in Light / blue in Dark);
-                            // ERROR tints the entire message line in p.error.
-                            let (lvl_text, lvl_color, msg_color) = match entry.level {
-                                LogLevel::Debug => (
-                                    "DEBUG",
-                                    p.on_surface_variant.opacity(0.75),
-                                    p.on_surface_variant,
-                                ),
-                                LogLevel::Info => ("INFO ", p.primary, p.on_surface),
-                                LogLevel::Warning => ("WARN ", p.warning, p.on_surface),
-                                LogLevel::Error => ("ERROR", p.error, p.error),
-                            };
-                            h_flex()
-                                .w_full()
-                                .h(px(LOG_ROW_HEIGHT))
-                                .items_center()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .line_height(px(LOG_ROW_HEIGHT))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .w(px(70.))
-                                        .text_color(p.on_surface_variant.opacity(0.65))
-                                        .child(ts),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .w(px(48.))
-                                        .font_semibold()
-                                        .text_color(lvl_color)
-                                        .child(lvl_text),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_color(msg_color)
-                                        .truncate()
-                                        .child(entry.message.clone()),
-                                )
-                        })
-                        .collect()
-                },
-            )
-            .track_scroll(&scroll_handle);
-
             div()
-                .relative()
+                .id("logs-content")
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .w_full()
-                .px(px(13.))
-                .pt(px(14.))
                 .overflow_hidden()
-                .child(list)
-                .vertical_scrollbar(&scroll_handle)
+                .child(
+                    Editor::new(&self.editor)
+                        .readonly(true)
+                        .appearance(false)
+                        .bordered(false)
+                        .text_xs()
+                        .line_height(px(LOG_ROW_HEIGHT))
+                        .text_color(p.on_surface)
+                        .aria_label("运行日志")
+                        .h_full(),
+                )
+                .into_any_element()
         };
 
         workspace_page()
