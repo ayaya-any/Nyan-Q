@@ -6,8 +6,7 @@ param(
     [Parameter(Mandatory)][string[]]$Assets,
     [Parameter(Mandatory)][string]$ChecksumsFile,
     [Parameter(Mandatory)][string]$OutputFile,
-    [string]$Repository = $env:GITHUB_REPOSITORY,
-    [string]$QtVersion = $(if ($env:QT_VERSION) { $env:QT_VERSION } else { "6.12.0" })
+    [string]$Repository = $env:GITHUB_REPOSITORY
 )
 
 $ErrorActionPreference = "Stop"
@@ -116,7 +115,7 @@ $lines.Add("- 版本：``$Version``")
 $lines.Add("- 提交：``$commitHash``")
 $lines.Add("- 构建时间：$builtAt")
 $lines.Add("- 平台：Windows 10 / 11 x64")
-$lines.Add("- 构建：Qt $QtVersion、MSVC 2022、C++20")
+$lines.Add("- 构建：Rust、GPUI Kit、MSVC x64")
 $lines.Add("- Mihomo：v$mihomoVersion")
 $lines.Add("- 安装界面：简体中文")
 $lines.Add("")
@@ -168,7 +167,7 @@ $lines.Add("")
 $lines.Add("### 便携包")
 $lines.Add("")
 $lines.Add("- 解压 ``Nyan-Q-$Version-win64.zip`` 后直接运行 ``Nyan-Q.exe``。")
-$lines.Add("- 解压后可直接运行，配置保存在数据目录或 ``portable.flag`` 指定的位置。")
+$lines.Add("- 放置 ``portable.flag`` 后，数据保存在应用目录的 ``data`` 中。")
 $lines.Add("")
 $lines.Add("## 兼容性与说明")
 $lines.Add("")

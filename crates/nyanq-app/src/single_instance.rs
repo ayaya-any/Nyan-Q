@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Data-directory-scoped single-instance guard compatible with Nyan-Q's `Nyan-Q-<sha1[:16]>` pipe.
+/// Data-directory-scoped single-instance guard for the GPUI app.
 pub struct SingleInstanceGuard {
     pipe_name: String,
     stop: Arc<AtomicBool>,

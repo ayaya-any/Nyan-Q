@@ -52,7 +52,7 @@ struct ScriptsCatalog {
     bindings: Vec<ScriptBinding>,
 }
 
-/// Manages `<dataDir>/scripts/` (`scripts.json` v2, `files/`, `versions/`, `script.log`).
+/// Manages `<dataDir>/scripts/` (`catalog.json`, `files/`, `versions/`, `script.log`).
 #[derive(Debug, Clone)]
 pub struct ScriptRepository {
     root: PathBuf,
@@ -101,7 +101,7 @@ impl ScriptRepository {
     }
 
     pub fn catalog_path(&self) -> PathBuf {
-        self.root.join("scripts.json")
+        self.root.join("catalog.json")
     }
 
     pub fn files_dir(&self) -> PathBuf {
@@ -186,12 +186,12 @@ impl ScriptRepository {
         let raw = match std::fs::read_to_string(self.catalog_path()) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(format!("读取 scripts.json 失败：{error}")),
+            Err(error) => return Err(format!("读取 catalog.json 失败：{error}")),
         };
         let catalog: ScriptsCatalog =
-            serde_json::from_str(&raw).map_err(|e| format!("解析 scripts.json 失败：{e}"))?;
-        if catalog.version > CATALOG_VERSION {
-            return Err(format!("不支持的 scripts.json 版本：{}", catalog.version));
+            serde_json::from_str(&raw).map_err(|e| format!("解析 catalog.json 失败：{e}"))?;
+        if catalog.version != CATALOG_VERSION {
+            return Err(format!("不支持的 catalog.json 版本：{}", catalog.version));
         }
 
         let settings = catalog.settings.clamped();
@@ -267,9 +267,9 @@ impl ScriptRepository {
             bindings: self.bindings.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&catalog)
-            .map_err(|e| format!("序列化 scripts.json 失败：{e}"))?;
+            .map_err(|e| format!("序列化 catalog.json 失败：{e}"))?;
         write_file_atomic(&self.catalog_path(), &bytes)
-            .map_err(|e| format!("写入 scripts.json 失败：{e}"))
+            .map_err(|e| format!("写入 catalog.json 失败：{e}"))
     }
 
     fn ensure_catalog_loaded(&self) -> Result<(), String> {
@@ -416,7 +416,7 @@ impl ScriptRepository {
             .map_err(|e| format!("读取历史版本失败：{e}"))
     }
 
-    /// Atomic content update: writes version file -> content file -> scripts.json, rolls back on failure.
+    /// Atomic content update: writes version file -> content file -> catalog.json, rolls back on failure.
     pub fn update_content(
         &mut self,
         id: &str,
@@ -511,7 +511,7 @@ impl ScriptRepository {
             return Err(e);
         }
 
-        // Only remove evicted version files AFTER scripts.json committed
+        // Only remove evicted version files AFTER catalog.json committed
         for old_vid in stale_versions {
             let _ = std::fs::remove_file(self.script_version_path(id, &old_vid));
         }
@@ -975,7 +975,7 @@ impl ScriptRepository {
 
 #[cfg(test)]
 #[test]
-fn legacy_qt_script_dates_preserve_scripts_versions_and_bindings() {
+fn old_script_catalog_is_left_intact() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let source = "function main(config) { return config; }";
@@ -995,32 +995,27 @@ fn legacy_qt_script_dates_preserve_scripts_versions_and_bindings() {
         }],
         "bindings": [{"scriptId": "legacy", "profileId": "profile-1", "enabled": true}]
     });
-    std::fs::write(root.join("scripts.json"), catalog.to_string()).unwrap();
+    let previous_path = root.join("scripts.json");
+    let original = catalog.to_string();
+    std::fs::write(&previous_path, &original).unwrap();
 
     let mut repository = ScriptRepository::open(root);
-    assert_eq!(repository.scripts().len(), 1);
-    repository
+    assert!(repository.scripts().is_empty());
+    let script = repository
         .create_script("New", source, ScriptSourceKind::Local, "", "", true, "", "")
         .unwrap();
 
     let reopened = ScriptRepository::open(root);
-    let legacy = reopened.find("legacy").unwrap();
-    assert!(legacy.created_at.is_some());
-    assert!(legacy.updated_at.is_none());
-    assert!(legacy.last_checked_at.is_none());
-    assert!(legacy.versions[0].saved_at.is_none());
-    assert_eq!(
-        reopened.read_version_content("legacy", "v1").unwrap(),
-        source
-    );
-    assert!(reopened.is_bound_to_profile("legacy", "profile-1"));
+    assert!(reopened.find(&script.id).is_some());
+    assert_eq!(std::fs::read_to_string(previous_path).unwrap(), original);
+    assert!(root.join("versions/legacy/v1.js").is_file());
 }
 
 #[cfg(test)]
 #[test]
 fn unreadable_script_catalog_rejects_writes_until_loaded() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("scripts.json");
+    let path = dir.path().join("catalog.json");
     let original = br#"{"version":999,"scripts":[]}"#;
     std::fs::write(&path, original).unwrap();
     let mut repository = ScriptRepository::open(dir.path());
@@ -1041,7 +1036,11 @@ fn unreadable_script_catalog_rejects_writes_until_loaded() {
         0
     );
 
-    std::fs::write(path, br#"{"version":2}"#).unwrap();
+    std::fs::write(
+        path,
+        serde_json::json!({"version": CATALOG_VERSION}).to_string(),
+    )
+    .unwrap();
     repository.load().unwrap();
     repository
         .create_script("New", source, ScriptSourceKind::Local, "", "", true, "", "")
@@ -1056,7 +1055,7 @@ fn auto_update_selects_only_due_enabled_remote_scripts_and_rechecks_after_interv
     let now = Utc::now();
     let original: ScriptMetadata = serde_json::from_value(serde_json::json!({
         "id": "due", "name": "Due", "kind": "remote", "url": "https://example.test/remote.js",
-        "autoUpdate": true, "updateIntervalHours": 2, "lastCheckedAt": now - TimeDelta::hours(2),
+        "auto_update": true, "update_interval_hours": 2, "last_checked_at": now - TimeDelta::hours(2),
     }))
     .unwrap();
     let mut recent = original.clone();

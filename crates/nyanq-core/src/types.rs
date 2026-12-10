@@ -105,13 +105,10 @@ pub enum ProfileKind {
 pub struct Profile {
     pub id: String,
     pub name: String,
-    #[serde(rename = "type")]
     pub kind: ProfileKind,
     #[serde(default)]
     pub url: String,
-    #[serde(rename = "fileName")]
     pub file_name: String,
-    #[serde(rename = "updatedAt")]
     pub updated_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub upload: i64,
@@ -119,9 +116,9 @@ pub struct Profile {
     pub download: i64,
     #[serde(default)]
     pub total: i64,
-    #[serde(rename = "expireAt", default)]
+    #[serde(default)]
     pub expire_at: i64,
-    #[serde(rename = "updateIntervalHours", default)]
+    #[serde(default)]
     pub update_interval_hours: u32,
     #[serde(skip)]
     pub active: bool,

@@ -2,7 +2,7 @@ use crate::formatters::write_file_atomic;
 use crate::paths::AppPaths;
 use crate::types::{Profile, ProfileKind};
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -15,38 +15,16 @@ pub const MAX_PROFILE_SIZE: usize = 16 * 1024 * 1024;
 pub const MAX_UPDATE_INTERVAL_HOURS: u32 = 24 * 30;
 const SUBSCRIPTION_USER_AGENT: &str = "clash-verge/v2.0.3";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct StoredProfile {
-    id: String,
-    name: String,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    url: String,
-    #[serde(rename = "fileName")]
-    file_name: String,
-    #[serde(rename = "updatedAt", default)]
-    updated_at: Option<String>,
-    #[serde(default)]
-    upload: f64,
-    #[serde(default)]
-    download: f64,
-    #[serde(default)]
-    total: f64,
-    #[serde(rename = "expireAt", default)]
-    expire_at: f64,
-    #[serde(rename = "updateIntervalHours", default)]
-    update_interval_hours: u32,
-}
+const CATALOG_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ProfilesCatalog {
     version: u32,
-    active: String,
-    profiles: Vec<StoredProfile>,
+    active_id: String,
+    profiles: Vec<Profile>,
 }
 
-/// Manages profiles stored in `<dataDir>/profiles/profiles.json` and `profile-<id>.yaml`.
+/// Manages the profile catalog and per-profile YAML files in the profiles directory.
 #[derive(Debug, Clone)]
 pub struct ProfileStore {
     dir: PathBuf,
@@ -74,7 +52,7 @@ impl ProfileStore {
     }
 
     pub fn metadata_path(&self) -> PathBuf {
-        self.dir.join("profiles.json")
+        self.dir.join("catalog.json")
     }
 
     pub fn profile_path(&self, profile: &Profile) -> PathBuf {
@@ -108,56 +86,24 @@ impl ProfileStore {
             return;
         };
 
-        let mut dirty = false;
-        self.active_id = catalog.active;
-
-        for item in catalog.profiles {
-            if item.id.trim().is_empty() || item.file_name.trim().is_empty() {
-                dirty = true;
-                continue;
-            }
-            let file_path = self.dir.join(&item.file_name);
-            if item.kind.eq_ignore_ascii_case("builtin") {
-                let _ = std::fs::remove_file(&file_path);
-                if self.active_id == item.id {
-                    self.active_id.clear();
-                }
-                dirty = true;
-                continue;
-            }
-            if !file_path.is_file() {
-                dirty = true;
-                continue;
-            }
-            let kind = if item.kind.eq_ignore_ascii_case("remote") {
-                ProfileKind::Remote
-            } else {
-                ProfileKind::Local
-            };
-            let updated_at = item
-                .updated_at
-                .as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| dt.with_timezone(&Utc));
-            let interval = clamp_interval(item.update_interval_hours);
-            let active = item.id == self.active_id;
-            self.profiles.push(Profile {
-                id: item.id,
-                name: sanitize_name(&item.name),
-                kind,
-                url: item.url,
-                file_name: item.file_name,
-                updated_at,
-                upload: item.upload as i64,
-                download: item.download as i64,
-                total: item.total as i64,
-                expire_at: item.expire_at as i64,
-                update_interval_hours: interval,
-                active,
-            });
+        if catalog.version != CATALOG_VERSION {
+            return;
         }
 
-        if self.ensure_active() || dirty {
+        let count = catalog.profiles.len();
+        self.active_id = catalog.active_id;
+        self.profiles = catalog
+            .profiles
+            .into_iter()
+            .filter(|p| {
+                !p.id.is_empty() && !p.file_name.is_empty() && self.profile_path(p).is_file()
+            })
+            .collect();
+        for profile in &mut self.profiles {
+            profile.name = sanitize_name(&profile.name);
+            profile.update_interval_hours = clamp_interval(profile.update_interval_hours);
+        }
+        if self.ensure_active() || self.profiles.len() != count {
             let _ = self.save_metadata();
         }
     }
@@ -182,35 +128,14 @@ impl ProfileStore {
 
     pub fn save_metadata(&self) -> Result<(), String> {
         let catalog = ProfilesCatalog {
-            version: 1,
-            active: self.active_id.clone(),
-            profiles: self
-                .profiles
-                .iter()
-                .map(|p| StoredProfile {
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    kind: match p.kind {
-                        ProfileKind::Remote => "remote".to_string(),
-                        ProfileKind::Local => "local".to_string(),
-                    },
-                    url: p.url.clone(),
-                    file_name: p.file_name.clone(),
-                    updated_at: p
-                        .updated_at
-                        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
-                    upload: p.upload as f64,
-                    download: p.download as f64,
-                    total: p.total as f64,
-                    expire_at: p.expire_at as f64,
-                    update_interval_hours: p.update_interval_hours,
-                })
-                .collect(),
+            version: CATALOG_VERSION,
+            active_id: self.active_id.clone(),
+            profiles: self.profiles.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&catalog)
             .map_err(|e| format!("序列化配置元数据失败：{e}"))?;
         write_file_atomic(&self.metadata_path(), &bytes)
-            .map_err(|e| format!("写入 profiles.json 失败：{e}"))
+            .map_err(|e| format!("写入配置目录索引失败：{e}"))
     }
 
     pub fn unique_name(&self, desired: &str, exclude_id: Option<&str>) -> String {
@@ -430,6 +355,7 @@ impl ProfileStore {
             return Err("未找到指定配置".to_string());
         };
         let path = self.profile_path(&profile);
+        // A successful subscription refresh replaces the local YAML, including any edits saved while downloading.
         write_file_atomic(&path, data).map_err(|e| format!("写入订阅文件失败：{e}"))?;
         if let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) {
             p.updated_at = Some(Utc::now());

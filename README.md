@@ -104,7 +104,7 @@ Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通�
 1. 打开 **配置**，导入远程订阅（可同时设置自动更新间隔）或本地 YAML 文件；导入首个配置后会自动启动 Mihomo 内核。
 2. 在 **代理** 页选择代理组和节点。
 3. 在仪表盘或设置页开启系统代理；首次开启 TUN 会安装 Helper 服务，之后无需重启应用。
-4. 在 **配置** 页点击订阅设置或打开 YAML 编辑器调整配置与自动更新，保存后当前配置会自动热重载。
+4. 在 **配置** 页点击订阅设置或打开 YAML 编辑器调整配置与自动更新，保存后当前配置会自动热重载。订阅刷新成功后，下载的 YAML 会替换本地文件。
 5. 在 **脚本** 页新建或导入 JavaScript，按需关联订阅。脚本会在独立 QuickJS
    上下文中执行，生成的最终配置先经 `mihomo -t` 校验，通过后才加载到内核。
 6. 在 **设置 → 关于** 中可开启自动检查更新、手动检测并校验安装新版本，或一键打开 Nyan-Q 项目仓库与 Mihomo 内核仓库。
@@ -141,10 +141,7 @@ TUN 需要管理员权限，但 Nyan-Q 不再让 GUI 以管理员身份重启。
 
 Helper 短暂失联时，Nyan-Q 会自动重连并核验内核状态。若故障持续，请查看应用内的
 **日志**页，或按 [Helper 通信故障排查](docs/helper-service.md#通信故障与恢复) 查找日志文件。
-本版本（0.2.9）与 0.2.3–0.2.8 兼容：Helper 协议、数据目录与核心配置格式未变化，升级不需要
-更新 Helper 或确认额外 UAC，详见
-[0.2.9 升级说明](docs/release-notes/v0.2.9.md#升级说明)。安装位置、安全边界和卸载命令见
-[Helper 服务](docs/helper-service.md)。
+安装位置、权限和卸载命令见 [Helper 服务](docs/helper-service.md)。
 
 TUN 设置会合并保留订阅或脚本里的 `tun` 字段：`stack`、`mtu`、`strict-route`、
 `route-address`、`route-exclude-address`、`dns-hijack` 扩展、`udp-timeout` 等；`enable`、
@@ -190,15 +187,15 @@ tun:
 主要文件：
 
 ```text
-settings.ini       应用设置
-profiles/          订阅与配置
-scripts/           JavaScript 脚本、历史版本与运行日志
+settings.json      应用设置和窗口位置
+profiles/          订阅目录索引和 YAML 配置
+scripts/           脚本目录索引、JavaScript 文件、历史版本与运行日志
 runtime/           运行时配置和内核日志
 updates/           应用内更新下载与校验缓存（启动后自动清理旧版本安装包）
 nyan-q.log         应用日志
 ```
 
-首次启动时，如新目录不存在而旧 `%LOCALAPPDATA%\Clash-Q` 存在，会自动迁移旧配置。
+GPUI 版使用 JSON 设置和新版订阅及脚本索引，首次启动时使用默认设置和空列表。
 
 便携模式：在 `Nyan-Q.exe` 同目录放置空文件 `portable.flag`，数据目录改为 `.\data`。
 也可以设置环境变量：
@@ -240,7 +237,7 @@ cargo test --workspace
 新增语言只需实现 `LanguageProvider`，在 `LanguageRegistry` 中注册一个插件条目，
 无需修改编辑器或安装外部运行时。实现位于 [`crates/nyanq-lang/`](crates/nyanq-lang/)，工作区结构如下：
 
-- `crates/nyanq-core`：设置（`settings.ini` 兼容）、配置存储、顺序保持 YAML DOM、运行时配置合成、系统代理、Mihomo REST API / 进程管理、网络探针与更新校验
+- `crates/nyanq-core`：应用设置、配置存储、顺序保持 YAML DOM、运行时配置合成、系统代理、Mihomo REST API / 进程管理、网络探针与更新校验
 - `crates/nyanq-scripting`：QuickJS-ng 沙箱引擎、版本化脚本仓库、远程脚本下载器与合成流水线
 - `crates/nyanq-lang`：YAML / JavaScript 诊断、补全与语义校验格式化插件
 - `crates/nyanq-service`：纯 Rust 独立 Windows Helper 服务（`nyanq-service.exe`，零外部运行库依赖）

@@ -34,14 +34,23 @@ mod tests {
     #[test]
     fn settings_roundtrip_and_port_collision_fix() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("settings.ini");
-        std::fs::write(
-            &path,
-            "[network]\nmixedPort=9090\ncontrollerPort=9090\nmode=GLOBAL\ntun=true\n[appearance]\ntheme=light\n",
-        )
-        .unwrap();
-
+        let path = dir.path().join("settings.json");
         let store = SettingsStore::new(&path);
+        let settings = AppSettings {
+            mixed_port: 9090,
+            controller_port: 9090,
+            mode: "GLOBAL".into(),
+            tun_enabled: true,
+            theme: "light".into(),
+            core_path: r"C:\Tools\Mihomo\mihomo.exe".into(),
+            update_etag: r#"W/"etag""#.into(),
+            ..Default::default()
+        };
+        store.save(&settings).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(json["settings"]["theme"], "light");
+
         let loaded = store.load();
         assert_eq!(loaded.mixed_port, 9090);
         assert_eq!(loaded.controller_port, 9091);
@@ -49,10 +58,67 @@ mod tests {
         assert!(loaded.tun_enabled);
         assert_eq!(loaded.theme, "light");
         assert_eq!(loaded.secret.len(), 48);
+        assert_eq!(loaded.core_path, settings.core_path);
+        assert_eq!(loaded.update_etag, settings.update_etag);
 
+        let bounds = (1520., 100., 900., 600.);
+        store
+            .save_window_bounds(bounds.0, bounds.1, bounds.2, bounds.3)
+            .unwrap();
+        assert_eq!(store.load(), loaded);
         store.save(&loaded).unwrap();
-        let reloaded = store.load();
-        assert_eq!(reloaded, loaded);
+        assert_eq!(store.load_window_bounds(), Some(bounds));
+    }
+
+    #[test]
+    fn old_profile_catalog_is_left_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_catalog = dir.path().join("profiles.json");
+        let old_yaml = dir.path().join("profile-qt.yaml");
+        let original = br#"{"version":1,"active":"qt","profiles":[{"id":"qt","name":"Old","type":"local","fileName":"profile-qt.yaml"}]}"#;
+        std::fs::write(&old_catalog, original).unwrap();
+        std::fs::write(&old_yaml, "rules: [MATCH,DIRECT]\n").unwrap();
+
+        let mut store = ProfileStore::open(dir.path());
+        assert!(store.profiles().is_empty());
+        let new = store
+            .import_raw_content(
+                "New",
+                b"rules: [MATCH,DIRECT]\n",
+                ProfileKind::Local,
+                "",
+                0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(ProfileStore::open(dir.path()).active_id(), new.id);
+        assert_eq!(std::fs::read(old_catalog).unwrap(), original);
+        assert!(old_yaml.is_file());
+    }
+
+    #[test]
+    fn completed_subscription_refresh_replaces_yaml_saved_during_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::open(dir.path());
+        let profile = store
+            .import_raw_content(
+                "Remote",
+                b"rules: [MATCH,DIRECT]\n",
+                ProfileKind::Remote,
+                "https://example.test/profile",
+                24,
+                None,
+            )
+            .unwrap();
+        store
+            .save_config_content(&profile.id, "rules: [MATCH,REJECT]\n")
+            .unwrap();
+
+        let downloaded = "rules: [MATCH,remote]\n";
+        store
+            .apply_remote_download(&profile.id, downloaded.as_bytes(), None)
+            .unwrap();
+        assert_eq!(store.read_config_content(&profile.id).unwrap(), downloaded);
     }
 
     #[test]

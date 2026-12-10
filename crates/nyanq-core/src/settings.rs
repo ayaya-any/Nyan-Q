@@ -4,10 +4,17 @@ use crate::types::{
     AppSettings, DEFAULT_CONTROLLER_PORT, DEFAULT_DELAY_TEST_URL, DEFAULT_MIXED_PORT,
 };
 use rand::RngCore;
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::{Path, PathBuf};
 
-/// QSettings::IniFormat-compatible reader/writer for `settings.ini`.
+#[derive(Default, Serialize, Deserialize)]
+struct StoredSettings {
+    settings: AppSettings,
+    window_bounds: Option<(f32, f32, f32, f32)>,
+}
+
+/// Application settings and window placement stored in `settings.json`.
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
@@ -32,237 +39,39 @@ impl SettingsStore {
         hex::encode(bytes)
     }
 
-    pub fn load(&self) -> AppSettings {
-        let map = parse_ini_file(&self.path);
-
-        let mixed_port = get_u16(&map, "network", "mixedPort")
-            .filter(|&p| p > 0)
-            .unwrap_or(DEFAULT_MIXED_PORT);
-
-        let mut controller_port = get_u16(&map, "network", "controllerPort")
-            .filter(|&p| p > 0)
-            .unwrap_or(DEFAULT_CONTROLLER_PORT);
-        if controller_port == mixed_port {
-            controller_port = if mixed_port == 9090 { 9091 } else { 9090 };
-        }
-
-        let raw_secret = get_str(&map, "network", "secret")
-            .map(|v| v.trim().to_string())
-            .unwrap_or_default();
-        let secret = if raw_secret.is_empty() {
-            Self::create_secret()
-        } else {
-            raw_secret
-        };
-
-        let raw_delay = get_str(&map, "core", "delayTestUrl")
-            .unwrap_or(DEFAULT_DELAY_TEST_URL)
-            .trim()
-            .to_string();
-        let delay_test_url = if raw_delay.is_empty() {
-            DEFAULT_DELAY_TEST_URL.to_string()
-        } else {
-            raw_delay
-        };
-
-        AppSettings {
-            mixed_port,
-            controller_port,
-            secret,
-            allow_lan: get_bool(&map, "network", "allowLan").unwrap_or(false),
-            system_proxy_enabled: get_bool(&map, "network", "systemProxy").unwrap_or(false),
-            ipv6: get_bool(&map, "network", "ipv6").unwrap_or(false),
-            mode: normalize_mode(get_str(&map, "network", "mode").unwrap_or("rule")),
-            tun_enabled: get_bool(&map, "network", "tun").unwrap_or(false),
-            log_level: normalize_core_log_level(get_str(&map, "core", "logLevel").unwrap_or("info")),
-            core_path: get_str(&map, "core", "path")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-            delay_test_url,
-            app_log_level: normalize_app_log_level(
-                get_str(&map, "logging", "level").unwrap_or("info"),
-            ),
-            app_log_to_file: get_bool(&map, "logging", "toFile").unwrap_or(true),
-            auto_launch: get_bool(&map, "behavior", "autoLaunch").unwrap_or(false),
-            start_minimized: get_bool(&map, "behavior", "startMinimized").unwrap_or(false),
-            close_to_tray: get_bool(&map, "behavior", "closeToTray").unwrap_or(true),
-            auto_check_update: get_bool(&map, "update", "autoCheck").unwrap_or(true),
-            skipped_update_version: get_str(&map, "update", "skippedVersion")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-            update_etag: get_str(&map, "update", "etag")
-                .unwrap_or_default()
-                .trim()
-                .to_string(),
-            last_update_check_at: get_i64(&map, "update", "lastCheckAt").unwrap_or(0),
-            theme: normalize_theme(get_str(&map, "appearance", "theme").unwrap_or("dark")),
+    fn read(&self) -> io::Result<StoredSettings> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::from),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(StoredSettings::default()),
+            Err(error) => Err(error),
         }
     }
 
-    pub fn save(&self, settings: &AppSettings) -> std::io::Result<()> {
-        let mut map = parse_ini_file(&self.path);
+    fn write(&self, stored: &StoredSettings) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(stored)?;
+        write_file_atomic(&self.path, &bytes)
+    }
 
-        let mixed_port = if settings.mixed_port == 0 {
-            DEFAULT_MIXED_PORT
-        } else {
-            settings.mixed_port
-        };
-        let mut controller_port = if settings.controller_port == 0 {
-            DEFAULT_CONTROLLER_PORT
-        } else {
-            settings.controller_port
-        };
-        if controller_port == mixed_port {
-            controller_port = if mixed_port == 9090 { 9091 } else { 9090 };
-        }
-        let secret = if settings.secret.trim().is_empty() {
-            Self::create_secret()
-        } else {
-            settings.secret.trim().to_string()
-        };
-        let delay_url = if settings.delay_test_url.trim().is_empty() {
-            DEFAULT_DELAY_TEST_URL.to_string()
-        } else {
-            settings.delay_test_url.trim().to_string()
-        };
+    pub fn load(&self) -> AppSettings {
+        normalize_settings(self.read().unwrap_or_default().settings)
+    }
 
-        set_val(&mut map, "network", "mixedPort", mixed_port.to_string());
-        set_val(
-            &mut map,
-            "network",
-            "controllerPort",
-            controller_port.to_string(),
-        );
-        set_val(&mut map, "network", "secret", secret);
-        set_val(
-            &mut map,
-            "network",
-            "allowLan",
-            bool_str(settings.allow_lan).to_string(),
-        );
-        set_val(
-            &mut map,
-            "network",
-            "systemProxy",
-            bool_str(settings.system_proxy_enabled).to_string(),
-        );
-        set_val(
-            &mut map,
-            "network",
-            "ipv6",
-            bool_str(settings.ipv6).to_string(),
-        );
-        set_val(&mut map, "network", "mode", normalize_mode(&settings.mode));
-        set_val(
-            &mut map,
-            "network",
-            "tun",
-            bool_str(settings.tun_enabled).to_string(),
-        );
-
-        set_val(
-            &mut map,
-            "core",
-            "logLevel",
-            normalize_core_log_level(&settings.log_level),
-        );
-        set_val(&mut map, "core", "path", settings.core_path.trim().to_string());
-        set_val(&mut map, "core", "delayTestUrl", delay_url);
-
-        set_val(
-            &mut map,
-            "logging",
-            "level",
-            normalize_app_log_level(&settings.app_log_level),
-        );
-        set_val(
-            &mut map,
-            "logging",
-            "toFile",
-            bool_str(settings.app_log_to_file).to_string(),
-        );
-
-        set_val(
-            &mut map,
-            "behavior",
-            "autoLaunch",
-            bool_str(settings.auto_launch).to_string(),
-        );
-        set_val(
-            &mut map,
-            "behavior",
-            "startMinimized",
-            bool_str(settings.start_minimized).to_string(),
-        );
-        set_val(
-            &mut map,
-            "behavior",
-            "closeToTray",
-            bool_str(settings.close_to_tray).to_string(),
-        );
-
-        set_val(
-            &mut map,
-            "update",
-            "autoCheck",
-            bool_str(settings.auto_check_update).to_string(),
-        );
-        set_val(
-            &mut map,
-            "update",
-            "skippedVersion",
-            settings.skipped_update_version.trim().to_string(),
-        );
-        set_val(
-            &mut map,
-            "update",
-            "etag",
-            settings.update_etag.trim().to_string(),
-        );
-        set_val(
-            &mut map,
-            "update",
-            "lastCheckAt",
-            settings.last_update_check_at.to_string(),
-        );
-
-        set_val(
-            &mut map,
-            "appearance",
-            "theme",
-            normalize_theme(&settings.theme),
-        );
-
-        let serialized = serialize_ini(&map);
-        write_file_atomic(&self.path, serialized.as_bytes())
+    pub fn save(&self, settings: &AppSettings) -> io::Result<()> {
+        let mut stored = self.read()?;
+        stored.settings = normalize_settings(settings.clone());
+        self.write(&stored)
     }
 
     pub fn load_window_bounds(&self) -> Option<(f32, f32, f32, f32)> {
-        let map = parse_ini_file(&self.path);
-        let raw = get_str(&map, "window", "rect")?;
-        let parts: Vec<f32> = raw
-            .split(',')
-            .filter_map(|p| p.trim().parse::<f32>().ok())
-            .collect();
-        if parts.len() == 4 && parts[2] >= 600.0 && parts[3] >= 400.0 {
-            Some((parts[0], parts[1], parts[2], parts[3]))
-        } else {
-            None
-        }
+        let (x, y, w, h) = self.read().ok()?.window_bounds?;
+        ([x, y, w, h].into_iter().all(f32::is_finite) && w >= 600.0 && h >= 400.0)
+            .then_some((x, y, w, h))
     }
 
-    pub fn save_window_bounds(&self, x: f32, y: f32, w: f32, h: f32) -> std::io::Result<()> {
-        let mut map = parse_ini_file(&self.path);
-        set_val(
-            &mut map,
-            "window",
-            "rect",
-            format!("{x:.0},{y:.0},{w:.0},{h:.0}"),
-        );
-        let serialized = serialize_ini(&map);
-        write_file_atomic(&self.path, serialized.as_bytes())
+    pub fn save_window_bounds(&self, x: f32, y: f32, w: f32, h: f32) -> io::Result<()> {
+        let mut stored = self.read()?;
+        stored.window_bounds = Some((x, y, w, h));
+        self.write(&stored)
     }
 
     pub fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
@@ -288,13 +97,7 @@ impl SettingsStore {
                 return Err(format!("无法打开开机启动注册表项（错误码 {rc}）"));
             }
 
-            // Always remove legacy Clash-Q entry for clean migration
-            let legacy = wide("Clash-Q");
-            unsafe {
-                RegDeleteValueW(hkey, legacy.as_ptr());
-            }
-
-            let name = wide("Nyan-Q");
+            let name = wide(crate::paths::APP_NAME);
             let result = if enabled {
                 let exe = std::env::current_exe()
                     .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
@@ -412,136 +215,35 @@ pub fn normalize_theme(raw: &str) -> String {
     }
 }
 
-type IniMap = BTreeMap<String, BTreeMap<String, String>>;
-
-fn parse_ini_file(path: &Path) -> IniMap {
-    let mut map: IniMap = BTreeMap::new();
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return map;
-    };
-    let mut section = String::new();
-    for raw_line in content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let key = k.trim().to_string();
-            let val = unquote_ini_value(v.trim());
-            map.entry(section.clone()).or_default().insert(key, val);
-        }
+fn normalize_settings(mut settings: AppSettings) -> AppSettings {
+    if settings.mixed_port == 0 {
+        settings.mixed_port = DEFAULT_MIXED_PORT;
     }
-    map
-}
-
-fn unquote_ini_value(v: &str) -> String {
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        let inner = &v[1..v.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        out
-    } else {
-        v.to_string()
+    if settings.controller_port == 0 {
+        settings.controller_port = DEFAULT_CONTROLLER_PORT;
     }
-}
-
-fn quote_ini_value(v: &str) -> String {
-    let needs_quote = v.starts_with(' ')
-        || v.ends_with(' ')
-        || v.contains(['\n', '\r', '\t', ';', '#', '=']);
-    if !needs_quote {
-        return v.to_string();
+    if settings.controller_port == settings.mixed_port {
+        settings.controller_port = if settings.mixed_port == DEFAULT_CONTROLLER_PORT {
+            DEFAULT_CONTROLLER_PORT + 1
+        } else {
+            DEFAULT_CONTROLLER_PORT
+        };
     }
-    let mut out = String::with_capacity(v.len() + 2);
-    out.push('"');
-    for c in v.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(c),
-        }
+
+    settings.secret = settings.secret.trim().to_string();
+    if settings.secret.is_empty() {
+        settings.secret = SettingsStore::create_secret();
     }
-    out.push('"');
-    out
-}
-
-fn serialize_ini(map: &IniMap) -> String {
-    let mut out = String::new();
-    for (section, entries) in map {
-        if entries.is_empty() {
-            continue;
-        }
-        if !section.is_empty() {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push('[');
-            out.push_str(section);
-            out.push_str("]\n");
-        }
-        for (k, v) in entries {
-            out.push_str(k);
-            out.push('=');
-            out.push_str(&quote_ini_value(v));
-            out.push('\n');
-        }
+    settings.delay_test_url = settings.delay_test_url.trim().to_string();
+    if settings.delay_test_url.is_empty() {
+        settings.delay_test_url = DEFAULT_DELAY_TEST_URL.to_string();
     }
-    out
-}
-
-fn get_str<'a>(map: &'a IniMap, section: &str, key: &str) -> Option<&'a str> {
-    map.get(section)
-        .and_then(|s| s.get(key))
-        .map(String::as_str)
-}
-
-fn get_bool(map: &IniMap, section: &str, key: &str) -> Option<bool> {
-    match get_str(map, section, key)?.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Some(true),
-        "false" | "0" | "no" | "off" => Some(false),
-        _ => None,
-    }
-}
-
-fn get_u16(map: &IniMap, section: &str, key: &str) -> Option<u16> {
-    get_str(map, section, key)?.trim().parse::<u16>().ok()
-}
-
-fn get_i64(map: &IniMap, section: &str, key: &str) -> Option<i64> {
-    get_str(map, section, key)?.trim().parse::<i64>().ok()
-}
-
-fn set_val(map: &mut IniMap, section: &str, key: &str, value: String) {
-    map.entry(section.to_string())
-        .or_default()
-        .insert(key.to_string(), value);
-}
-
-fn bool_str(b: bool) -> &'static str {
-    if b { "true" } else { "false" }
+    settings.core_path = settings.core_path.trim().to_string();
+    settings.skipped_update_version = settings.skipped_update_version.trim().to_string();
+    settings.update_etag = settings.update_etag.trim().to_string();
+    settings.mode = normalize_mode(&settings.mode);
+    settings.log_level = normalize_core_log_level(&settings.log_level);
+    settings.app_log_level = normalize_app_log_level(&settings.app_log_level);
+    settings.theme = normalize_theme(&settings.theme);
+    settings
 }

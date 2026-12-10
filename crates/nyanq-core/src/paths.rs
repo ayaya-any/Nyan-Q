@@ -49,28 +49,12 @@ impl AppPaths {
                 return PathBuf::from(trimmed);
             }
         }
-        if let Ok(env_dir) = std::env::var("CLASHQ_DATA_DIR") {
-            let trimmed = env_dir.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
-        }
-
         let exe_dir = Self::exe_dir();
         if exe_dir.join("portable.flag").exists() {
             return exe_dir.join("data");
         }
 
-        let base = local_app_data_dir();
-        let target = base.join("Nyan-Q");
-        let legacy = base.join("Clash-Q");
-        if !target.exists() && legacy.exists() {
-            if std::fs::rename(&legacy, &target).is_ok() {
-                return target;
-            }
-            return legacy;
-        }
-        target
+        local_app_data_dir().join(APP_NAME)
     }
 
     pub fn profiles_dir() -> PathBuf {
@@ -102,7 +86,7 @@ impl AppPaths {
     }
 
     pub fn settings_file() -> PathBuf {
-        Self::data_dir().join("settings.ini")
+        Self::data_dir().join("settings.json")
     }
 
     pub fn log_file() -> PathBuf {

@@ -2,7 +2,7 @@ use chrono::{DateTime, Local, Utc};
 use nyanq_core::yaml_doc::{DiffResult, YamlNode};
 use serde::{Deserialize, Serialize};
 
-pub const CATALOG_VERSION: u32 = 2;
+pub const CATALOG_VERSION: u32 = 1;
 pub const MAX_SCRIPT_SIZE: usize = 512 * 1024;
 pub const MAX_VERSIONS: usize = 10;
 pub const MAX_CONFIG_BYTES: usize = 64 * 1024 * 1024;
@@ -76,15 +76,15 @@ pub enum ScriptScope {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptSettings {
-    #[serde(rename = "timeoutMs", default = "default_timeout_ms")]
+    #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
-    #[serde(rename = "memoryLimitMb", default = "default_memory_mb")]
+    #[serde(default = "default_memory_mb")]
     pub memory_limit_mb: usize,
-    #[serde(rename = "stopOnError", default = "default_true")]
+    #[serde(default = "default_true")]
     pub stop_on_error: bool,
-    #[serde(rename = "autoUpdateEnabled", default)]
+    #[serde(default)]
     pub auto_update_enabled: bool,
-    #[serde(rename = "logRetention", default = "default_log_retention")]
+    #[serde(default = "default_log_retention")]
     pub log_retention: usize,
 }
 
@@ -130,9 +130,8 @@ pub struct ScriptVersion {
     pub id: String,
     pub sha256: String,
     pub size: usize,
-    #[serde(rename = "savedAt", default, deserialize_with = "optional_timestamp")]
     pub saved_at: Option<DateTime<Utc>>,
-    #[serde(rename = "sourceUrl", default)]
+    #[serde(default)]
     pub source_url: String,
     #[serde(default)]
     pub note: String,
@@ -147,56 +146,37 @@ pub struct ScriptMetadata {
     #[serde(default)]
     pub description: String,
     pub kind: ScriptSourceKind,
-    #[serde(rename = "sourcePath", default)]
+    #[serde(default)]
     pub source_path: String,
     #[serde(default)]
     pub url: String,
-    #[serde(rename = "fileName", default)]
+    #[serde(default)]
     pub file_name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub order: i32,
-    #[serde(rename = "autoUpdate", default)]
+    #[serde(default)]
     pub auto_update: bool,
-    #[serde(rename = "updateIntervalHours", default = "default_update_interval")]
+    #[serde(default = "default_update_interval")]
     pub update_interval_hours: u32,
     #[serde(default)]
     pub etag: String,
-    #[serde(rename = "lastModified", default)]
+    #[serde(default)]
     pub last_modified: String,
-    #[serde(rename = "clientSha256", default)]
+    #[serde(default)]
     pub client_sha256: String,
-    #[serde(rename = "expectedSha256", default)]
+    #[serde(default)]
     pub expected_sha256: String,
     #[serde(default = "default_true")]
     pub trusted: bool,
-    #[serde(rename = "lastError", default)]
+    #[serde(default)]
     pub last_error: String,
-    #[serde(rename = "createdAt", default, deserialize_with = "optional_timestamp")]
     pub created_at: Option<DateTime<Utc>>,
-    #[serde(rename = "updatedAt", default, deserialize_with = "optional_timestamp")]
     pub updated_at: Option<DateTime<Utc>>,
-    #[serde(
-        rename = "lastCheckedAt",
-        default,
-        deserialize_with = "optional_timestamp"
-    )]
     pub last_checked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub versions: Vec<ScriptVersion>,
-}
-
-fn optional_timestamp<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let value = Option::<String>::deserialize(deserializer)?;
-    // Qt serializes unset QDateTime values as empty strings.
-    value
-        .filter(|value| !value.is_empty())
-        .map(|value| value.parse().map_err(serde::de::Error::custom))
-        .transpose()
 }
 
 fn default_update_interval() -> u32 {
@@ -236,9 +216,7 @@ impl ScriptMetadata {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptBinding {
-    #[serde(rename = "scriptId")]
     pub script_id: String,
-    #[serde(rename = "profileId")]
     pub profile_id: String,
     pub enabled: bool,
 }
