@@ -436,11 +436,12 @@ mod tests {
     use std::time::Duration;
     use windows_sys::Win32::Foundation::HINSTANCE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_HINSTANCE, GetForegroundWindow,
-        GetWindowLongPtrW, IsWindow, IsWindowVisible, MA_NOACTIVATE, PostMessageW, RegisterClassW,
-        SW_HIDE, SendMessageW, ShowWindowAsync, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-        WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GWLP_HINSTANCE, GetAncestor,
+        GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsWindow, IsWindowVisible,
+        MA_NOACTIVATE, PostMessageW, RegisterClassW, SW_HIDE, SWP_NOMOVE, SWP_SHOWWINDOW,
+        SendMessageW, ShowWindowAsync, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WindowFromPoint,
     };
 
     struct MainWindow;
@@ -451,14 +452,11 @@ mod tests {
         }
     }
 
-    struct TestOverflow(HWND);
+    struct TestPanel(HWND);
 
-    impl TestOverflow {
-        fn new(main: HWND, (x, y): (i32, i32)) -> Result<Self> {
-            let class: Vec<u16> = "TopLevelWindowForOverflowXamlIsland"
-                .encode_utf16()
-                .chain([0])
-                .collect();
+    impl TestPanel {
+        fn new(main: HWND, (x, y): (i32, i32), class: &str) -> Result<Self> {
+            let class: Vec<u16> = class.encode_utf16().chain([0]).collect();
             let instance = unsafe { GetWindowLongPtrW(main, GWLP_HINSTANCE) } as HINSTANCE;
             let window_class = WNDCLASSW {
                 lpfnWndProc: Some(DefWindowProcW),
@@ -469,7 +467,7 @@ mod tests {
             ensure!(unsafe { RegisterClassW(&window_class) } != 0);
             let window = unsafe {
                 CreateWindowExW(
-                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                    WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
                     class.as_ptr(),
                     std::ptr::null(),
                     WS_POPUP | WS_VISIBLE,
@@ -485,13 +483,35 @@ mod tests {
             };
             ensure!(
                 !window.is_null(),
-                "could not open the simulated overflow panel"
+                "could not open a simulated tray test panel"
             );
             Ok(Self(window))
         }
+
+        fn prepare_click(&self, (x, y): (i32, i32)) -> Result<()> {
+            ensure!(
+                unsafe {
+                    SetWindowPos(
+                        self.0,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    )
+                } != 0,
+                "could not raise the simulated tray test panel"
+            );
+            ensure!(
+                unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } == self.0,
+                "the simulated tray test panel did not receive the hit at ({x}, {y})"
+            );
+            Ok(())
+        }
     }
 
-    impl Drop for TestOverflow {
+    impl Drop for TestPanel {
         fn drop(&mut self) {
             unsafe { DestroyWindow(self.0) };
         }
@@ -597,13 +617,26 @@ mod tests {
             .update(cx, |_, window, _| window_hwnd(window))?
             .context("overflow test window has no native handle")?;
         let anchor = (work.left + 40, work.top + 80);
-        let source = TestOverflow::new(owner, anchor)?;
-        let foreground = unsafe { GetForegroundWindow() };
-        cx.update(|cx| open(anchor, cx));
-        let hwnd = wait_for_popup(&tray, false, cx).await?;
+        let source = TestPanel::new(owner, anchor, "TopLevelWindowForOverflowXamlIsland")?;
+        // A visible overflow panel can still be covered by another topmost window.
+        let cover = TestPanel::new(owner, anchor, "NyanQTrayTestCover")?;
+        cover.prepare_click(anchor)?;
         ensure!(
-            unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) } == MA_NOACTIVATE as isize,
-            "hovering the overflow menu would activate it"
+            Overflow::at(anchor).is_none(),
+            "covered overflow was detected at the click position"
+        );
+
+        let foreground = unsafe { GetForegroundWindow() };
+        cx.update(|cx| {
+            source.prepare_click(anchor)?;
+            open(anchor, cx);
+            Ok::<_, anyhow::Error>(())
+        })?;
+        let hwnd = wait_for_popup(&tray, false, cx).await?;
+        let activation = unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) };
+        ensure!(
+            activation == MA_NOACTIVATE as isize,
+            "WM_MOUSEACTIVATE returned {activation} for the overflow menu"
         );
         check_position(&tray, hwnd, anchor, cx)?;
         check_hover(&tray, hwnd, cx).await?;
@@ -627,7 +660,11 @@ mod tests {
             "the passive popup did not dispatch its command"
         );
 
-        cx.update(|cx| open(anchor, cx));
+        cx.update(|cx| {
+            source.prepare_click(anchor)?;
+            open(anchor, cx);
+            Ok::<_, anyhow::Error>(())
+        })?;
         let hwnd = wait_for_popup(&tray, false, cx).await?;
         ensure!(unsafe { ShowWindowAsync(source.0, SW_HIDE) } != 0);
         wait_for_close(hwnd, cx)
