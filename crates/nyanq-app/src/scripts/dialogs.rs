@@ -1,5 +1,7 @@
 use crate::state::AppState;
-use crate::ui::{PillTone, hairline, m3_filter_chip, m3_pill, m3_segmented, m3_text_btn, m3_text_danger_btn};
+use crate::ui::{
+    PillTone, hairline, m3_filter_chip, m3_pill, m3_segmented, m3_text_btn, m3_text_danger_btn,
+};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -147,9 +149,8 @@ struct UrlDialogState {
 pub fn open_script_url_dialog(app: Entity<AppState>, window: &mut Window, cx: &mut App) {
     let name_input =
         cx.new(|cx| InputState::new(window, cx).placeholder("留空将自动使用主机名作为脚本名"));
-    let url_input = cx.new(|cx| {
-        InputState::new(window, cx).placeholder("https://example.com/override.js")
-    });
+    let url_input =
+        cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com/override.js"));
     let state = cx.new(|_| UrlDialogState {
         name_input: name_input.clone(),
         url_input: url_input.clone(),
@@ -394,7 +395,8 @@ pub fn open_script_bindings_dialog(
                                     s.set_script_bindings(&sid_ok, g, &list, cx)
                                 });
                                 if let Err(e) = res {
-                                    app_ok.update(cx, |s, cx| s.emit_notify(LogLevel::Error, e, cx));
+                                    app_ok
+                                        .update(cx, |s, cx| s.emit_notify(LogLevel::Error, e, cx));
                                 }
                                 window.close_dialog(cx);
                             }),
@@ -507,23 +509,25 @@ pub fn open_script_history_dialog(
                                         h_flex()
                                             .justify_between()
                                             .items_center()
+                                            .child(div().text_xs().font_semibold().child(
+                                                if i == 0 {
+                                                    format!("{}（当前）", v.id)
+                                                } else {
+                                                    v.id.clone()
+                                                },
+                                            ))
                                             .child(
                                                 div()
                                                     .text_xs()
-                                                    .font_semibold()
-                                                    .child(if i == 0 {
-                                                        format!("{}（当前）", v.id)
-                                                    } else {
-                                                        v.id.clone()
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
                                                     .text_color(cx.theme().muted_foreground)
                                                     .child(
-                                                        v.sha256.chars().take(8).collect::<String>(),
+                                                        v.sha256
+                                                            .chars()
+                                                            .take(8)
+                                                            .collect::<String>(),
                                                     ),
                                             ),
                                     )
@@ -580,9 +584,8 @@ pub fn open_script_history_dialog(
                                 let Some(vid) = vid_rb.clone() else {
                                     return;
                                 };
-                                let res = app_rb.update(cx, |s, cx| {
-                                    s.rollback_script(&sid_rb, &vid, cx)
-                                });
+                                let res =
+                                    app_rb.update(cx, |s, cx| s.rollback_script(&sid_rb, &vid, cx));
                                 match res {
                                     Ok(_) => {
                                         app_rb.update(cx, |s, cx| {
@@ -815,7 +818,11 @@ pub fn open_script_settings_dialog(app: Entity<AppState>, window: &mut Window, c
                             .items_center()
                             .gap_3()
                             .child(div().text_sm().child("日志保留条数（100 ~ 10000）"))
-                            .child(div().w(rems(7.0)).child(Input::new(&retention_input).small())),
+                            .child(
+                                div()
+                                    .w(rems(7.0))
+                                    .child(Input::new(&retention_input).small()),
+                            ),
                     )
                     .child(hairline(cx))
                     .child(
@@ -868,36 +875,44 @@ pub fn open_script_settings_dialog(app: Entity<AppState>, window: &mut Window, c
                             .label("保存设置")
                             .on_click(move |_, window, cx| {
                                 let s = st_ok.read(cx);
-                                let timeout: u64 = match s.timeout_input.read(cx).value().trim().parse() {
-                                    Ok(v) if (100..=120_000).contains(&v) => v,
-                                    _ => {
-                                        st_ok.update(cx, |st, cx| {
-                                            st.error = Some("超时上限需为 100 ~ 120000 ms".to_string());
-                                            cx.notify();
-                                        });
-                                        return;
-                                    }
-                                };
-                                let mem: usize = match s.memory_input.read(cx).value().trim().parse() {
-                                    Ok(v) if (8..=2048).contains(&v) => v,
-                                    _ => {
-                                        st_ok.update(cx, |st, cx| {
-                                            st.error = Some("内存限制需为 8 ~ 2048 MB".to_string());
-                                            cx.notify();
-                                        });
-                                        return;
-                                    }
-                                };
-                                let ret: usize = match s.retention_input.read(cx).value().trim().parse() {
-                                    Ok(v) if (100..=10_000).contains(&v) => v,
-                                    _ => {
-                                        st_ok.update(cx, |st, cx| {
-                                            st.error = Some("日志保留条数需为 100 ~ 10000".to_string());
-                                            cx.notify();
-                                        });
-                                        return;
-                                    }
-                                };
+                                let timeout: u64 =
+                                    match s.timeout_input.read(cx).value().trim().parse() {
+                                        Ok(v) if (100..=120_000).contains(&v) => v,
+                                        _ => {
+                                            st_ok.update(cx, |st, cx| {
+                                                st.error = Some(
+                                                    "超时上限需为 100 ~ 120000 ms".to_string(),
+                                                );
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                    };
+                                let mem: usize =
+                                    match s.memory_input.read(cx).value().trim().parse() {
+                                        Ok(v) if (8..=2048).contains(&v) => v,
+                                        _ => {
+                                            st_ok.update(cx, |st, cx| {
+                                                st.error =
+                                                    Some("内存限制需为 8 ~ 2048 MB".to_string());
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                    };
+                                let ret: usize =
+                                    match s.retention_input.read(cx).value().trim().parse() {
+                                        Ok(v) if (100..=10_000).contains(&v) => v,
+                                        _ => {
+                                            st_ok.update(cx, |st, cx| {
+                                                st.error = Some(
+                                                    "日志保留条数需为 100 ~ 10000".to_string(),
+                                                );
+                                                cx.notify();
+                                            });
+                                            return;
+                                        }
+                                    };
                                 let next = ScriptSettings {
                                     timeout_ms: timeout,
                                     memory_limit_mb: mem,
@@ -905,8 +920,8 @@ pub fn open_script_settings_dialog(app: Entity<AppState>, window: &mut Window, c
                                     stop_on_error: s.stop_on_error,
                                     auto_update_enabled: s.auto_update_enabled,
                                 };
-                                if let Err(e) = app_ok
-                                    .update(cx, |a, cx| a.update_script_settings(next, cx))
+                                if let Err(e) =
+                                    app_ok.update(cx, |a, cx| a.update_script_settings(next, cx))
                                 {
                                     st_ok.update(cx, |st, cx| {
                                         st.error = Some(e);
@@ -945,7 +960,11 @@ pub fn open_script_test_dialog(
     let profiles = app.read(cx).profiles.sorted_profiles();
     if profiles.is_empty() {
         app.update(cx, |s, cx| {
-            s.emit_notify(LogLevel::Warning, "请先导入至少一个订阅配置后再测试脚本", cx)
+            s.emit_notify(
+                LogLevel::Warning,
+                "请先导入至少一个订阅配置后再测试脚本",
+                cx,
+            )
         });
         return;
     }
@@ -991,12 +1010,7 @@ pub fn open_script_test_dialog(
                 } else {
                     s.scripts.resolve_steps(&profile.id)
                 };
-                (
-                    raw,
-                    s.settings.clone(),
-                    steps,
-                    s.scripts.settings().clone(),
-                )
+                (raw, s.settings.clone(), steps, s.scripts.settings().clone())
             };
 
             state.update(cx, |st, cx| {
@@ -1061,11 +1075,8 @@ pub fn open_script_test_dialog(
         let st_tab = state.clone();
         let run_c = run_test.clone();
 
-        let profile_chips = h_flex()
-            .items_center()
-            .gap_1p5()
-            .flex_wrap()
-            .children(profiles.iter().enumerate().map(|(i, pr)| {
+        let profile_chips = h_flex().items_center().gap_1p5().flex_wrap().children(
+            profiles.iter().enumerate().map(|(i, pr)| {
                 let is_sel = i == prof_ix;
                 let st_p = state.clone();
                 let run_p = run_test.clone();
@@ -1082,7 +1093,8 @@ pub fn open_script_test_dialog(
                     },
                     cx,
                 )
-            }));
+            }),
+        );
 
         let status_line = match (&result, running) {
             (_, true) => m3_pill("正在沙盒中运行…", PillTone::Info, true, cx).into_any_element(),
@@ -1141,9 +1153,15 @@ pub fn open_script_test_dialog(
                             .gap_1p5()
                             .children(res.diff.entries.iter().map(|d| {
                                 let kind_tag = match d.kind {
-                                    DiffKind::Added => m3_pill("新增", PillTone::Success, false, cx),
-                                    DiffKind::Removed => m3_pill("删除", PillTone::Danger, false, cx),
-                                    DiffKind::Changed => m3_pill("修改", PillTone::Warning, false, cx),
+                                    DiffKind::Added => {
+                                        m3_pill("新增", PillTone::Success, false, cx)
+                                    }
+                                    DiffKind::Removed => {
+                                        m3_pill("删除", PillTone::Danger, false, cx)
+                                    }
+                                    DiffKind::Changed => {
+                                        m3_pill("修改", PillTone::Warning, false, cx)
+                                    }
                                 };
                                 h_flex()
                                     .w_full()

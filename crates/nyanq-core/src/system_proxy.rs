@@ -393,7 +393,9 @@ fn apply_system_proxy(port: u16) -> Result<(), String> {
     }
 
     if rc1 != 0 || rc2 != 0 || rc3 != 0 {
-        return Err(format!("写入系统代理注册表失败（错误码 {rc1}/{rc2}/{rc3}）"));
+        return Err(format!(
+            "写入系统代理注册表失败（错误码 {rc1}/{rc2}/{rc3}）"
+        ));
     }
     notify_wininet();
     Ok(())

@@ -48,7 +48,9 @@ pub mod imp {
         }
         let bytes = sid.as_bytes();
         bytes.last().is_some_and(u8::is_ascii_digit)
-            && bytes.iter().all(|&b| b.is_ascii_digit() || b == b'-' || b == b'S')
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_digit() || b == b'-' || b == b'S')
             && sid[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
     }
 
@@ -76,9 +78,10 @@ pub mod imp {
             )
         };
         if ok == 0 {
-            return Err(format!("构造令牌文件 DACL 失败（错误码 {}）", unsafe {
-                GetLastError()
-            }));
+            return Err(format!(
+                "构造令牌文件 DACL 失败（错误码 {}）",
+                unsafe { GetLastError() }
+            ));
         }
 
         let path_w = wide(&path.to_string_lossy());
@@ -107,9 +110,10 @@ pub mod imp {
             LocalFree(sd);
         }
         if handle == INVALID_HANDLE_VALUE {
-            return Err(format!("原子创建 service.token 失败（错误码 {}）", unsafe {
-                GetLastError()
-            }));
+            return Err(format!(
+                "原子创建 service.token 失败（错误码 {}）",
+                unsafe { GetLastError() }
+            ));
         }
 
         let bytes = token.as_bytes();
@@ -380,7 +384,11 @@ pub mod imp {
         };
 
         let runtime = Arc::new(ServiceRuntime::new());
-        let server = Arc::new(ServiceServer::new(DEFAULT_PIPE_NAME, token, runtime.clone()));
+        let server = Arc::new(ServiceServer::new(
+            DEFAULT_PIPE_NAME,
+            token,
+            runtime.clone(),
+        ));
         let _ = ACTIVE_SERVER.set(server.clone());
 
         report_status(SERVICE_RUNNING, NO_ERROR, 0);

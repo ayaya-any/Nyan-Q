@@ -171,7 +171,10 @@ impl ProfileStore {
         }
         for idx in 2..1000 {
             let suffix = format!(" ({idx})");
-            let truncated: String = base.chars().take(80usize.saturating_sub(suffix.len())).collect();
+            let truncated: String = base
+                .chars()
+                .take(80usize.saturating_sub(suffix.len()))
+                .collect();
             let candidate = format!("{truncated}{suffix}");
             if !exists(&candidate) {
                 return candidate;
@@ -187,7 +190,8 @@ impl ProfileStore {
         if data.len() > MAX_PROFILE_SIZE {
             return Err("配置文件超过 16 MB 限制".to_string());
         }
-        let text = std::str::from_utf8(data).map_err(|_| "配置文件不是有效的 UTF-8 文本".to_string())?;
+        let text =
+            std::str::from_utf8(data).map_err(|_| "配置文件不是有效的 UTF-8 文本".to_string())?;
         let trimmed = text.trim_start_matches('\u{FEFF}').trim();
         if trimmed.is_empty() {
             return Err("配置文件内容为空".to_string());
@@ -201,12 +205,18 @@ impl ProfileStore {
                 .expect("valid profile regex")
         });
         if !re.is_match(trimmed) {
-            return Err("未检测到 Clash / Mihomo YAML 配置字段（不支持纯 Base64 节点列表）".to_string());
+            return Err(
+                "未检测到 Clash / Mihomo YAML 配置字段（不支持纯 Base64 节点列表）".to_string(),
+            );
         }
         Ok(())
     }
 
-    pub fn import_local_file(&mut self, source: &Path, custom_name: Option<&str>) -> Result<Profile, String> {
+    pub fn import_local_file(
+        &mut self,
+        source: &Path,
+        custom_name: Option<&str>,
+    ) -> Result<Profile, String> {
         let data = std::fs::read(source).map_err(|e| format!("读取本地文件失败：{e}"))?;
         let fallback = source
             .file_stem()
@@ -230,8 +240,7 @@ impl ProfileStore {
     ) -> Result<Profile, String> {
         self.ensure_catalog_loaded()?;
         Self::validate_content(data)?;
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| format!("创建配置目录失败：{e}"))?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("创建配置目录失败：{e}"))?;
 
         let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let file_name = format!("profile-{id}.yaml");

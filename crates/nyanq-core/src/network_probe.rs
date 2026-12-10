@@ -86,7 +86,10 @@ impl NetworkProbe {
             && resp.status().is_success()
             && let Ok(val) = resp.json::<Value>().await
             && val.get("success").and_then(Value::as_bool).unwrap_or(true)
-            && let Some(ip) = val.get("ip").and_then(Value::as_str).filter(|s| !s.is_empty())
+            && let Some(ip) = val
+                .get("ip")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
         {
             let country_code = val
                 .get("country_code")
@@ -217,10 +220,7 @@ impl NetworkProbe {
         let started = Instant::now();
         let resp = client
             .head(def.url)
-            .header(
-                ACCEPT,
-                "text/html,application/json;q=0.9,*/*;q=0.8",
-            )
+            .header(ACCEPT, "text/html,application/json;q=0.9,*/*;q=0.8")
             .header(CACHE_CONTROL, "no-cache")
             .send()
             .await;

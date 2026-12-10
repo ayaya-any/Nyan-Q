@@ -1,5 +1,8 @@
-use crate::{CompletionItem, CompletionKind, CompletionRequest, Diagnostic, DiagnosticSeverity, FormatResult, LanguageProvider};
 use crate::formatter::format_yaml;
+use crate::{
+    CompletionItem, CompletionKind, CompletionRequest, Diagnostic, DiagnosticSeverity,
+    FormatResult, LanguageProvider,
+};
 use nyanq_core::runtime_config::validate_ip_cidr;
 use regex::Regex;
 use saphyr_parser::{Event, Parser};
@@ -298,14 +301,20 @@ impl LanguageProvider for YamlLanguageProvider {
             let val_prefix = caps[2].trim_start_matches(['"', '\'']);
             let mut options = Vec::new();
             if section == "proxy-groups" && key == "proxies" {
-                options.extend(collect_named_entries(&req.text[..line_start], &["proxies", "proxy-groups"]));
+                options.extend(collect_named_entries(
+                    &req.text[..line_start],
+                    &["proxies", "proxy-groups"],
+                ));
                 for builtin in ["DIRECT", "REJECT"] {
                     if !options.iter().any(|x| x == builtin) {
                         options.push(builtin.to_string());
                     }
                 }
             } else if section == "proxy-groups" && key == "use" {
-                options.extend(collect_named_entries(&req.text[..line_start], &["proxy-providers"]));
+                options.extend(collect_named_entries(
+                    &req.text[..line_start],
+                    &["proxy-providers"],
+                ));
             } else {
                 for opt in value_options(&section, key) {
                     options.push((*opt).to_string());
@@ -479,7 +488,11 @@ fn filter_items(mut items: Vec<CompletionItem>, prefix: &str) -> Vec<CompletionI
     if !lower.is_empty() {
         items.retain(|it| it.label.to_ascii_lowercase().starts_with(&lower));
     }
-    items.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.label.cmp(&b.label)));
+    items.sort_by(|a, b| {
+        a.priority
+            .cmp(&b.priority)
+            .then_with(|| a.label.cmp(&b.label))
+    });
     items
 }
 
@@ -502,15 +515,25 @@ fn value_options(section: &str, key: &str) -> &'static [&'static str] {
         ("tun", "enable" | "auto-route" | "auto-detect-interface" | "strict-route" | "gso") => {
             &["true", "false"]
         }
-        (
-            "sniffer",
-            "enable" | "force-dns-mapping" | "parse-pure-ip" | "override-destination",
-        ) => &["true", "false"],
+        ("sniffer", "enable" | "force-dns-mapping" | "parse-pure-ip" | "override-destination") => {
+            &["true", "false"]
+        }
         ("proxy-groups", "type") => &["select", "url-test", "fallback", "load-balance", "relay"],
         ("proxy-groups", "lazy" | "hidden" | "disable-udp") => &["true", "false"],
         ("proxies", "type") => &[
-            "ss", "vmess", "vless", "trojan", "hysteria", "hysteria2", "tuic", "snell", "socks5",
-            "http", "wireguard", "anytls", "direct",
+            "ss",
+            "vmess",
+            "vless",
+            "trojan",
+            "hysteria",
+            "hysteria2",
+            "tuic",
+            "snell",
+            "socks5",
+            "http",
+            "wireguard",
+            "anytls",
+            "direct",
         ],
         ("proxies", "tls" | "udp" | "skip-cert-verify") => &["true", "false"],
         ("proxies", "network") => &["tcp", "ws", "grpc", "h2", "http"],

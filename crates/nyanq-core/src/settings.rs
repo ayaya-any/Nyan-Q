@@ -256,6 +256,39 @@ pub fn normalize_theme(raw: &str) -> String {
     }
 }
 
+fn normalize_settings(mut settings: AppSettings) -> AppSettings {
+    if settings.mixed_port == 0 {
+        settings.mixed_port = DEFAULT_MIXED_PORT;
+    }
+    if settings.controller_port == 0 {
+        settings.controller_port = DEFAULT_CONTROLLER_PORT;
+    }
+    if settings.controller_port == settings.mixed_port {
+        settings.controller_port = if settings.mixed_port == DEFAULT_CONTROLLER_PORT {
+            DEFAULT_CONTROLLER_PORT + 1
+        } else {
+            DEFAULT_CONTROLLER_PORT
+        };
+    }
+
+    settings.secret = settings.secret.trim().to_string();
+    if settings.secret.is_empty() {
+        settings.secret = SettingsStore::create_secret();
+    }
+    settings.delay_test_url = settings.delay_test_url.trim().to_string();
+    if settings.delay_test_url.is_empty() {
+        settings.delay_test_url = DEFAULT_DELAY_TEST_URL.to_string();
+    }
+    settings.core_path = settings.core_path.trim().to_string();
+    settings.skipped_update_version = settings.skipped_update_version.trim().to_string();
+    settings.update_etag = settings.update_etag.trim().to_string();
+    settings.mode = normalize_mode(&settings.mode);
+    settings.log_level = normalize_core_log_level(&settings.log_level);
+    settings.app_log_level = normalize_app_log_level(&settings.app_log_level);
+    settings.theme = normalize_theme(&settings.theme);
+    settings
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -308,37 +341,4 @@ mod tests {
         );
         assert!(launch_registry_result(true, ERROR_FILE_NOT_FOUND).is_err());
     }
-}
-
-fn normalize_settings(mut settings: AppSettings) -> AppSettings {
-    if settings.mixed_port == 0 {
-        settings.mixed_port = DEFAULT_MIXED_PORT;
-    }
-    if settings.controller_port == 0 {
-        settings.controller_port = DEFAULT_CONTROLLER_PORT;
-    }
-    if settings.controller_port == settings.mixed_port {
-        settings.controller_port = if settings.mixed_port == DEFAULT_CONTROLLER_PORT {
-            DEFAULT_CONTROLLER_PORT + 1
-        } else {
-            DEFAULT_CONTROLLER_PORT
-        };
-    }
-
-    settings.secret = settings.secret.trim().to_string();
-    if settings.secret.is_empty() {
-        settings.secret = SettingsStore::create_secret();
-    }
-    settings.delay_test_url = settings.delay_test_url.trim().to_string();
-    if settings.delay_test_url.is_empty() {
-        settings.delay_test_url = DEFAULT_DELAY_TEST_URL.to_string();
-    }
-    settings.core_path = settings.core_path.trim().to_string();
-    settings.skipped_update_version = settings.skipped_update_version.trim().to_string();
-    settings.update_etag = settings.update_etag.trim().to_string();
-    settings.mode = normalize_mode(&settings.mode);
-    settings.log_level = normalize_core_log_level(&settings.log_level);
-    settings.app_log_level = normalize_app_log_level(&settings.app_log_level);
-    settings.theme = normalize_theme(&settings.theme);
-    settings
 }

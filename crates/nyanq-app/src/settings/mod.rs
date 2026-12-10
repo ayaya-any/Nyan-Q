@@ -599,9 +599,11 @@ impl Render for SettingsView {
                                 IconName::FolderOpen,
                                 "选择 mihomo.exe",
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.browse_core_path(window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.browse_core_path(window, cx)
+                                }),
+                            ),
                         ),
                     cx,
                 )
@@ -648,9 +650,8 @@ impl Render for SettingsView {
                         .on_click(|_, _, _| {
                             let dir = AppPaths::data_dir();
                             let _ = std::fs::create_dir_all(&dir);
-                            let _ = nyanq_core::update_checker::UpdateChecker::reveal_in_explorer(
-                                &dir,
-                            );
+                            let _ =
+                                nyanq_core::update_checker::UpdateChecker::reveal_in_explorer(&dir);
                         }),
                     cx,
                 )
@@ -731,8 +732,12 @@ impl Render for SettingsView {
                     })
                     .child(m3_pill(about_kernel_label, core_pill_tone, false, cx))
                     .child(
-                        m3_tonal_icon_btn("about-repo-btn", IconName::Code, "打开 Nyan-Q GitHub 仓库")
-                            .on_click(|_, _, cx| cx.open_url(nyanq_core::REPOSITORY_URL)),
+                        m3_tonal_icon_btn(
+                            "about-repo-btn",
+                            IconName::Code,
+                            "打开 Nyan-Q GitHub 仓库",
+                        )
+                        .on_click(|_, _, cx| cx.open_url(nyanq_core::REPOSITORY_URL)),
                     )
                     .child(
                         m3_tonal_icon_btn(

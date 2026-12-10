@@ -101,7 +101,7 @@ enum QuitRecovery {
     Continue,
     Stopped,
     Unconfirmed,
-    Restarting(CoreReady),
+    Restarting(Box<CoreReady>),
     RestartFailed,
 }
 
@@ -132,7 +132,7 @@ fn launch_update_or_recover(
             *session = Some(previous);
             Err(QuitError {
                 message: error,
-                recovery: QuitRecovery::Restarting(ready),
+                recovery: QuitRecovery::Restarting(Box::new(ready)),
             })
         }
         Err(restart) => Err(QuitError {
@@ -280,7 +280,10 @@ impl CoreConfig {
         core_path: Option<&Path>,
         data_dir: &Path,
         runtime: &Path,
-    ) -> (Result<RuntimeConfigResult, ConfigError>, Option<ScriptRunReport>) {
+    ) -> (
+        Result<RuntimeConfigResult, ConfigError>,
+        Option<ScriptRunReport>,
+    ) {
         if self.steps.is_empty() {
             return (
                 RuntimeConfig::build(&self.raw_yaml, &self.settings).map_err(|e| (e, None)),
@@ -1797,7 +1800,11 @@ impl AppState {
             return;
         }
         if self.demo {
-            self.emit_notify(LogLevel::Info, format!("演示模式：订阅「{}」已是最新", profile.name), cx);
+            self.emit_notify(
+                LogLevel::Info,
+                format!("演示模式：订阅「{}」已是最新", profile.name),
+                cx,
+            );
             return;
         }
         self.profile_busy = true;
@@ -1813,22 +1820,24 @@ impl AppState {
             let _ = this.update(cx, |state, cx| {
                 state.profile_busy = false;
                 match dl {
-                    Ok(sub) => match state
-                        .profiles
-                        .apply_remote_download(&id, &sub.bytes, sub.user_info)
-                    {
-                        Ok(updated) => {
-                            state.emit_notify(
-                                LogLevel::Info,
-                                format!("订阅「{}」已更新", updated.name),
-                                cx,
-                            );
-                            if updated.active {
-                                state.schedule_config_reload(cx);
+                    Ok(sub) => {
+                        match state
+                            .profiles
+                            .apply_remote_download(&id, &sub.bytes, sub.user_info)
+                        {
+                            Ok(updated) => {
+                                state.emit_notify(
+                                    LogLevel::Info,
+                                    format!("订阅「{}」已更新", updated.name),
+                                    cx,
+                                );
+                                if updated.active {
+                                    state.schedule_config_reload(cx);
+                                }
                             }
+                            Err(e) => state.emit_notify(LogLevel::Error, e, cx),
                         }
-                        Err(e) => state.emit_notify(LogLevel::Error, e, cx),
-                    },
+                    }
                     Err(e) => state.emit_notify(LogLevel::Error, e, cx),
                 }
                 cx.notify();
@@ -1899,7 +1908,12 @@ impl AppState {
         Ok(is_active)
     }
 
-    pub fn rename_profile(&mut self, id: &str, name: &str, cx: &mut Context<Self>) -> Result<Profile, String> {
+    pub fn rename_profile(
+        &mut self,
+        id: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Profile, String> {
         let p = self.profiles.rename_profile(id, name)?;
         cx.notify();
         Ok(p)
@@ -1992,8 +2006,12 @@ impl AppState {
             "",
         ) {
             Ok(meta) => {
-                self.scripts
-                    .append_log(ScriptLogLevel::Info, &meta.id, &meta.name, "从本地文件导入");
+                self.scripts.append_log(
+                    ScriptLogLevel::Info,
+                    &meta.id,
+                    &meta.name,
+                    "从本地文件导入",
+                );
                 self.schedule_config_reload(cx);
                 cx.emit(AppEvent::RequestOpenEditorScript(meta.id));
                 cx.notify();
@@ -2397,7 +2415,8 @@ impl AppState {
                     Ok(UpdateCheckOutcome::UpToDate { etag }) => {
                         state.settings.update_etag = etag;
                         let _ = SettingsStore::default_store().save(&state.settings);
-                        state.update_status_text = format!("当前已是最新版本 v{}", nyanq_core::VERSION);
+                        state.update_status_text =
+                            format!("当前已是最新版本 v{}", nyanq_core::VERSION);
                         if manual {
                             state.emit_notify(
                                 LogLevel::Info,
@@ -2490,9 +2509,7 @@ impl AppState {
         let t1 = cx.spawn(async move |this, cx: &mut AsyncApp| {
             let mut tick_count: u64 = 0;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_secs(1))
-                    .await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 tick_count = tick_count.wrapping_add(1);
 
                 let alive = this
@@ -2516,11 +2533,8 @@ impl AppState {
                         }
 
                         // Drain process unexpected exit
-                        let exit_reason = state
-                            .incoming_exit
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.take());
+                        let exit_reason =
+                            state.incoming_exit.lock().ok().and_then(|mut g| g.take());
                         if let Some(reason) = exit_reason
                             && state.core_state == CoreState::Running
                             && !state.process.is_running()
@@ -2620,9 +2634,7 @@ impl AppState {
                         }
 
                         // Auto subscription update check at +60s and every 15m
-                        if !state.demo
-                            && (tick_count == 60 || tick_count.is_multiple_of(15 * 60))
-                        {
+                        if !state.demo && (tick_count == 60 || tick_count.is_multiple_of(15 * 60)) {
                             state.maybe_auto_update_subscription(cx);
                         }
 
@@ -2915,7 +2927,7 @@ impl AppState {
                         match recovery {
                             QuitRecovery::Restarting(ready) => {
                                 state.core_state = CoreState::Starting;
-                                state.poll_until_core_ready(request, ready, cx);
+                                state.poll_until_core_ready(request, *ready, cx);
                             }
                             QuitRecovery::Continue if previous_state == CoreState::Running => {
                                 state.core_state = CoreState::Running;
@@ -2995,21 +3007,94 @@ impl AppState {
         );
 
         let demo_nodes = vec![
-            ProxyNode { name: "DIRECT".into(), node_type: "Direct".into(), delay: -1, udp: true, alive: true },
-            ProxyNode { name: "香港 · 01".into(), node_type: "Shadowsocks".into(), delay: 58, udp: true, alive: true },
-            ProxyNode { name: "香港 · 02".into(), node_type: "Shadowsocks".into(), delay: 29, udp: true, alive: true },
-            ProxyNode { name: "东京 · Hikari".into(), node_type: "Hysteria2".into(), delay: 49, udp: true, alive: true },
-            ProxyNode { name: "东京 · Sakura".into(), node_type: "Hysteria2".into(), delay: 67, udp: true, alive: true },
-            ProxyNode { name: "新加坡 · Merlion".into(), node_type: "VLESS".into(), delay: 119, udp: true, alive: true },
-            ProxyNode { name: "台北 · 101".into(), node_type: "VMess".into(), delay: 73, udp: true, alive: true },
-            ProxyNode { name: "洛杉矶 · Apex".into(), node_type: "Trojan".into(), delay: 195, udp: true, alive: true },
+            ProxyNode {
+                name: "DIRECT".into(),
+                node_type: "Direct".into(),
+                delay: -1,
+                udp: true,
+                alive: true,
+            },
+            ProxyNode {
+                name: "香港 · 01".into(),
+                node_type: "Shadowsocks".into(),
+                delay: 58,
+                udp: true,
+                alive: true,
+            },
+            ProxyNode {
+                name: "香港 · 02".into(),
+                node_type: "Shadowsocks".into(),
+                delay: 29,
+                udp: true,
+                alive: true,
+            },
+            ProxyNode {
+                name: "东京 · Hikari".into(),
+                node_type: "Hysteria2".into(),
+                delay: 49,
+                udp: true,
+                alive: true,
+            },
+            ProxyNode {
+                name: "东京 · Sakura".into(),
+                node_type: "Hysteria2".into(),
+                delay: 67,
+                udp: true,
+                alive: true,
+            },
+            ProxyNode {
+                name: "新加坡 · Merlion".into(),
+                node_type: "VLESS".into(),
+                delay: 119,
+                udp: true,
+                alive: true,
+            },
+            ProxyNode {
+                name: "台北 · 101".into(),
+                node_type: "VMess".into(),
+                delay: 73,
+                udp: true,
+                alive: true,
+            },
+            ProxyNode {
+                name: "洛杉矶 · Apex".into(),
+                node_type: "Trojan".into(),
+                delay: 195,
+                udp: true,
+                alive: true,
+            },
         ];
         self.groups = vec![
-            ProxyGroup { name: "节点选择".into(), group_type: "Selector".into(), now: "东京 · Hikari".into(), nodes: demo_nodes.clone() },
-            ProxyGroup { name: "自动选择".into(), group_type: "URLTest".into(), now: "香港 · 02".into(), nodes: demo_nodes[1..].to_vec() },
-            ProxyGroup { name: "流媒体".into(), group_type: "Selector".into(), now: "香港 · 02".into(), nodes: demo_nodes[1..6].to_vec() },
-            ProxyGroup { name: "AI 服务".into(), group_type: "Selector".into(), now: "洛杉矶 · Apex".into(), nodes: demo_nodes[3..].to_vec() },
-            ProxyGroup { name: "游戏专线".into(), group_type: "Selector".into(), now: "东京 · Hikari".into(), nodes: demo_nodes[1..5].to_vec() },
+            ProxyGroup {
+                name: "节点选择".into(),
+                group_type: "Selector".into(),
+                now: "东京 · Hikari".into(),
+                nodes: demo_nodes.clone(),
+            },
+            ProxyGroup {
+                name: "自动选择".into(),
+                group_type: "URLTest".into(),
+                now: "香港 · 02".into(),
+                nodes: demo_nodes[1..].to_vec(),
+            },
+            ProxyGroup {
+                name: "流媒体".into(),
+                group_type: "Selector".into(),
+                now: "香港 · 02".into(),
+                nodes: demo_nodes[1..6].to_vec(),
+            },
+            ProxyGroup {
+                name: "AI 服务".into(),
+                group_type: "Selector".into(),
+                now: "洛杉矶 · Apex".into(),
+                nodes: demo_nodes[3..].to_vec(),
+            },
+            ProxyGroup {
+                name: "游戏专线".into(),
+                group_type: "Selector".into(),
+                now: "东京 · Hikari".into(),
+                nodes: demo_nodes[1..5].to_vec(),
+            },
         ];
         self.selected_group = Some("节点选择".to_string());
 
@@ -3038,13 +3123,19 @@ impl AppState {
             let phase = i as f64 * 0.35;
             let down = (1_800_000.0 + (phase.sin() * 900_000.0)) as u64;
             let up = (110_000.0 + (phase.cos() * 32_000.0)) as u64;
-            self.push_traffic_sample(TrafficSample { down_bps: down, up_bps: up });
+            self.push_traffic_sample(TrafficSample {
+                down_bps: down,
+                up_bps: up,
+            });
         }
         for i in 0..20 {
             let p = i as f64 * 0.4;
             let app = (68_000_000.0 + p.sin() * 4_000_000.0) as u64;
             let core = (46_000_000.0 + p.cos() * 3_000_000.0) as u64;
-            self.memory_history.push_back(MemorySample { app_bytes: app, core_bytes: Some(core) });
+            self.memory_history.push_back(MemorySample {
+                app_bytes: app,
+                core_bytes: Some(core),
+            });
         }
         self.latest_memory = *self.memory_history.back().unwrap();
 
@@ -3052,14 +3143,118 @@ impl AppState {
             upload_total: 417 * 1024 * 1024,
             download_total: 3_510_000_000,
             connections: vec![
-                ConnectionItem { id: "d1".into(), host: "api.github.com:443".into(), destination_ip: "140.82.114.6".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "Nyan-Q.exe".into(), rule: "DOMAIN-SUFFIX".into(), chain: "节点选择 → 东京 · Hikari".into(), upload: 610_000, download: 2_800_000, started_at: Some(Utc::now()) },
-                ConnectionItem { id: "d2".into(), host: "www.youtube.com:443".into(), destination_ip: "142.250.196.110".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "msedge.exe".into(), rule: "RULE-SET".into(), chain: "流媒体 → 香港 · 02".into(), upload: 298_000, download: 7_500_000, started_at: Some(Utc::now()) },
-                ConnectionItem { id: "d3".into(), host: "api.openai.com:443".into(), destination_ip: "104.18.7.192".into(), dns_mode: "redir-host".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "code.exe".into(), rule: "DOMAIN-SUFFIX".into(), chain: "AI 服务 → 洛杉矶 · Apex".into(), upload: 894_000, download: 6_800_000, started_at: Some(Utc::now()) },
-                ConnectionItem { id: "d4".into(), host: "cdn.jsdelivr.net:443".into(), destination_ip: "104.16.85.20".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "msedge.exe".into(), rule: "GEOIP".into(), chain: "节点选择 → 东京 · Sakura".into(), upload: 295_000, download: 7_100_000, started_at: Some(Utc::now()) },
-                ConnectionItem { id: "d5".into(), host: "store.steampowered.com:443".into(), destination_ip: "23.208.163.48".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "steam.exe".into(), rule: "RULE-SET".into(), chain: "游戏专线 → 东京 · Hikari".into(), upload: 49_000, download: 2_800_000, started_at: Some(Utc::now()) },
-                ConnectionItem { id: "d6".into(), host: "1.1.1.1:53".into(), destination_ip: "1.1.1.1".into(), dns_mode: "".into(), network: "UDP".into(), conn_type: "DNS".into(), process: "mihomo.exe".into(), rule: "MATCH".into(), chain: "节点选择 → 东京 · Hikari".into(), upload: 887_000, download: 8_600_000, started_at: Some(Utc::now()) },
-                ConnectionItem { id: "d7".into(), host: "music.163.com:443".into(), destination_ip: "59.111.181.38".into(), dns_mode: "".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "cloudmusic.exe".into(), rule: "GEOIP".into(), chain: "DIRECT".into(), upload: 174_000, download: 7_600_000, started_at: Some(Utc::now()) },
-                ConnectionItem { id: "d8".into(), host: "discord.com:443".into(), destination_ip: "162.159.135.232".into(), dns_mode: "fake-ip".into(), network: "TCP".into(), conn_type: "HTTPS".into(), process: "Discord.exe".into(), rule: "DOMAIN".into(), chain: "节点选择 → 新加坡 · Merlion".into(), upload: 266_000, download: 8_400_000, started_at: Some(Utc::now()) },
+                ConnectionItem {
+                    id: "d1".into(),
+                    host: "api.github.com:443".into(),
+                    destination_ip: "140.82.114.6".into(),
+                    dns_mode: "fake-ip".into(),
+                    network: "TCP".into(),
+                    conn_type: "HTTPS".into(),
+                    process: "Nyan-Q.exe".into(),
+                    rule: "DOMAIN-SUFFIX".into(),
+                    chain: "节点选择 → 东京 · Hikari".into(),
+                    upload: 610_000,
+                    download: 2_800_000,
+                    started_at: Some(Utc::now()),
+                },
+                ConnectionItem {
+                    id: "d2".into(),
+                    host: "www.youtube.com:443".into(),
+                    destination_ip: "142.250.196.110".into(),
+                    dns_mode: "fake-ip".into(),
+                    network: "TCP".into(),
+                    conn_type: "HTTPS".into(),
+                    process: "msedge.exe".into(),
+                    rule: "RULE-SET".into(),
+                    chain: "流媒体 → 香港 · 02".into(),
+                    upload: 298_000,
+                    download: 7_500_000,
+                    started_at: Some(Utc::now()),
+                },
+                ConnectionItem {
+                    id: "d3".into(),
+                    host: "api.openai.com:443".into(),
+                    destination_ip: "104.18.7.192".into(),
+                    dns_mode: "redir-host".into(),
+                    network: "TCP".into(),
+                    conn_type: "HTTPS".into(),
+                    process: "code.exe".into(),
+                    rule: "DOMAIN-SUFFIX".into(),
+                    chain: "AI 服务 → 洛杉矶 · Apex".into(),
+                    upload: 894_000,
+                    download: 6_800_000,
+                    started_at: Some(Utc::now()),
+                },
+                ConnectionItem {
+                    id: "d4".into(),
+                    host: "cdn.jsdelivr.net:443".into(),
+                    destination_ip: "104.16.85.20".into(),
+                    dns_mode: "fake-ip".into(),
+                    network: "TCP".into(),
+                    conn_type: "HTTPS".into(),
+                    process: "msedge.exe".into(),
+                    rule: "GEOIP".into(),
+                    chain: "节点选择 → 东京 · Sakura".into(),
+                    upload: 295_000,
+                    download: 7_100_000,
+                    started_at: Some(Utc::now()),
+                },
+                ConnectionItem {
+                    id: "d5".into(),
+                    host: "store.steampowered.com:443".into(),
+                    destination_ip: "23.208.163.48".into(),
+                    dns_mode: "fake-ip".into(),
+                    network: "TCP".into(),
+                    conn_type: "HTTPS".into(),
+                    process: "steam.exe".into(),
+                    rule: "RULE-SET".into(),
+                    chain: "游戏专线 → 东京 · Hikari".into(),
+                    upload: 49_000,
+                    download: 2_800_000,
+                    started_at: Some(Utc::now()),
+                },
+                ConnectionItem {
+                    id: "d6".into(),
+                    host: "1.1.1.1:53".into(),
+                    destination_ip: "1.1.1.1".into(),
+                    dns_mode: "".into(),
+                    network: "UDP".into(),
+                    conn_type: "DNS".into(),
+                    process: "mihomo.exe".into(),
+                    rule: "MATCH".into(),
+                    chain: "节点选择 → 东京 · Hikari".into(),
+                    upload: 887_000,
+                    download: 8_600_000,
+                    started_at: Some(Utc::now()),
+                },
+                ConnectionItem {
+                    id: "d7".into(),
+                    host: "music.163.com:443".into(),
+                    destination_ip: "59.111.181.38".into(),
+                    dns_mode: "".into(),
+                    network: "TCP".into(),
+                    conn_type: "HTTPS".into(),
+                    process: "cloudmusic.exe".into(),
+                    rule: "GEOIP".into(),
+                    chain: "DIRECT".into(),
+                    upload: 174_000,
+                    download: 7_600_000,
+                    started_at: Some(Utc::now()),
+                },
+                ConnectionItem {
+                    id: "d8".into(),
+                    host: "discord.com:443".into(),
+                    destination_ip: "162.159.135.232".into(),
+                    dns_mode: "fake-ip".into(),
+                    network: "TCP".into(),
+                    conn_type: "HTTPS".into(),
+                    process: "Discord.exe".into(),
+                    rule: "DOMAIN".into(),
+                    chain: "节点选择 → 新加坡 · Merlion".into(),
+                    upload: 266_000,
+                    download: 8_400_000,
+                    started_at: Some(Utc::now()),
+                },
             ],
         };
 
@@ -3103,9 +3298,13 @@ impl AppState {
 
     fn tick_demo_metrics(&mut self) {
         let phase = (self.connected_secs as f64) * 0.45;
-        let down = (2_200_000.0 + phase.sin() * 750_000.0 + (phase * 0.3).cos() * 350_000.0).max(120_000.0) as u64;
+        let down = (2_200_000.0 + phase.sin() * 750_000.0 + (phase * 0.3).cos() * 350_000.0)
+            .max(120_000.0) as u64;
         let up = (115_000.0 + phase.cos() * 28_000.0).max(12_000.0) as u64;
-        self.push_traffic_sample(TrafficSample { down_bps: down, up_bps: up });
+        self.push_traffic_sample(TrafficSample {
+            down_bps: down,
+            up_bps: up,
+        });
         self.connections.download_total = self.connections.download_total.saturating_add(down);
         self.connections.upload_total = self.connections.upload_total.saturating_add(up);
     }
@@ -3126,9 +3325,41 @@ fn ensure_tun_helper() -> Result<(), String> {
     }
 }
 
+fn infer_core_log_level(line: &str) -> LogLevel {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("level=error") || lower.contains("level=fatal") || lower.contains("error:") {
+        LogLevel::Error
+    } else if lower.contains("level=warning") || lower.contains("level=warn") {
+        LogLevel::Warning
+    } else if lower.contains("level=debug") || lower.contains("level=trace") {
+        LogLevel::Debug
+    } else {
+        LogLevel::Info
+    }
+}
+
+fn write_app_log_line(level: LogLevel, msg: &str) {
+    let path = AppPaths::log_file();
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() >= APP_LOG_ROTATE_BYTES
+    {
+        let rotated = path.with_file_name("nyan-q.log.1");
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(&path, &rotated);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
+        let _ = writeln!(file, "{ts} [{}] {msg}", level.as_tag());
+    }
+}
+
 #[cfg(test)]
 mod core_state_tests {
     use super::*;
+    use crate::test_support::TestDataDir;
     use gpui_kit::TestAppContext;
 
     #[test]
@@ -3209,8 +3440,7 @@ mod core_state_tests {
     fn startup_and_manual_tun_enable_share_one_helper_install(cx: &mut TestAppContext) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path());
+        let directory = TestDataDir::new();
         let app = cx.new(|cx| AppState::new(false, true, cx));
         let attempts = Arc::new(AtomicUsize::new(0));
         app.update(cx, |state, cx| {
@@ -3262,15 +3492,13 @@ mod core_state_tests {
             );
             assert_eq!(state.core_state, CoreState::Failed);
         });
-        AppPaths::clear_data_dir_override();
     }
 
     #[gpui_kit::test]
     fn repeated_tun_enable_shares_one_helper_install_and_allows_retry(cx: &mut TestAppContext) {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path());
+        let _directory = TestDataDir::new();
         let app = cx.new(|cx| AppState::new(false, true, cx));
         let attempts = Arc::new(AtomicUsize::new(0));
         app.update(cx, |state, cx| {
@@ -3328,7 +3556,6 @@ mod core_state_tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert!(SettingsStore::default_store().load().tun_enabled);
         app.update(cx, |state, _| assert!(state.settings.tun_enabled));
-        AppPaths::clear_data_dir_override();
     }
 
     #[test]
@@ -3463,8 +3690,7 @@ mod core_state_tests {
     fn missing_mihomo_path_cannot_replace_working_settings_or_stop_the_core(
         cx: &mut TestAppContext,
     ) {
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path());
+        let directory = TestDataDir::new();
         let entity = cx.new(|cx| AppState::new(false, true, cx));
         entity.update(cx, |state, cx| {
             state.core_state = CoreState::Running;
@@ -3479,13 +3705,11 @@ mod core_state_tests {
             assert_eq!(state.settings.core_path, applied.core_path);
             assert_eq!(store.load(), applied);
         });
-        AppPaths::clear_data_dir_override();
     }
 
     #[gpui_kit::test]
     fn selecting_another_profile_retries_the_failed_core(cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path());
+        let directory = TestDataDir::new();
         let entity = cx.new(|cx| AppState::new(false, true, cx));
         entity.update(cx, |state, cx| {
             state.core_state = CoreState::Failed;
@@ -3510,15 +3734,13 @@ mod core_state_tests {
                     .any(|entry| entry.message.contains("未找到 mihomo.exe"))
             );
         });
-        AppPaths::clear_data_dir_override();
     }
 
     #[gpui_kit::test]
     fn controller_changes_invalidate_start_and_mode_changes_keep_the_pending_reload(
         cx: &mut TestAppContext,
     ) {
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path().to_path_buf());
+        let _directory = TestDataDir::new();
         AppPaths::ensure_directories().unwrap();
         let entity = cx.new(|cx| AppState::new(false, true, cx));
         entity.update(cx, |state, cx| {
@@ -3540,43 +3762,50 @@ mod core_state_tests {
             assert_eq!(state.settings.mode, "global");
         });
         drop(entity);
-        AppPaths::clear_data_dir_override();
     }
 
     #[gpui_kit::test]
     fn saving_the_active_yaml_invalidates_an_in_progress_start(cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path());
+        let _directory = TestDataDir::new();
         let entity = cx.new(|cx| AppState::new(false, true, cx));
         entity.update(cx, |state, cx| {
             let active = state
                 .profiles
-                .import_raw_content("Active", b"rules: [MATCH,DIRECT]\n", ProfileKind::Local, "", 0, None)
+                .import_raw_content(
+                    "Active",
+                    b"rules: [MATCH,DIRECT]\n",
+                    ProfileKind::Local,
+                    "",
+                    0,
+                    None,
+                )
                 .unwrap();
             state.core_state = CoreState::Starting;
             let old_start = state.core_operations.begin_lifecycle();
 
-            assert!(state
-                .save_profile_content(&active.id, "rules: [MATCH,REJECT]\n", cx)
-                .unwrap());
+            assert!(
+                state
+                    .save_profile_content(&active.id, "rules: [MATCH,REJECT]\n", cx)
+                    .unwrap()
+            );
             assert!(!state.core_operations.is_current(old_start));
             assert_eq!(state.core_state, CoreState::Stopping);
         });
         drop(entity);
-        AppPaths::clear_data_dir_override();
     }
 
     #[gpui_kit::test]
     fn deleting_a_failed_active_profile_attempts_to_start_its_replacement(cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path());
+        let directory = TestDataDir::new();
         let entity = cx.new(|cx| AppState::new(false, true, cx));
         entity.update(cx, |state, cx| {
             let yaml = b"rules: [MATCH,DIRECT]\n";
-            let fallback = state.profiles
+            let fallback = state
+                .profiles
                 .import_raw_content("Fallback", yaml, ProfileKind::Local, "", 0, None)
                 .unwrap();
-            let active = state.profiles
+            let active = state
+                .profiles
                 .import_raw_content("Active", yaml, ProfileKind::Local, "", 0, None)
                 .unwrap();
             state.core_state = CoreState::Failed;
@@ -3585,15 +3814,18 @@ mod core_state_tests {
             state.delete_profile(active.id, cx);
 
             assert_eq!(state.profiles.active_id(), fallback.id);
-            assert!(state.logs.iter().any(|entry| entry.message.contains("未找到 mihomo.exe")));
+            assert!(
+                state
+                    .logs
+                    .iter()
+                    .any(|entry| entry.message.contains("未找到 mihomo.exe"))
+            );
         });
-        AppPaths::clear_data_dir_override();
     }
 
     #[gpui_kit::test]
     fn equal_ports_leave_saved_settings_and_running_core_untouched(cx: &mut TestAppContext) {
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path());
+        let _directory = TestDataDir::new();
         let entity = cx.new(|cx| AppState::new(false, true, cx));
         entity.update(cx, |state, cx| {
             state.core_state = CoreState::Running;
@@ -3611,14 +3843,12 @@ mod core_state_tests {
             assert_eq!(state.core_state, CoreState::Running);
             assert_eq!(store.load(), prev);
         });
-        AppPaths::clear_data_dir_override();
     }
 
     #[gpui_kit::test]
     fn failed_runtime_override_records_its_console_output_and_error(cx: &mut TestAppContext) {
         for starting in [true, false] {
-            let directory = tempfile::tempdir().unwrap();
-            AppPaths::set_data_dir_override(directory.path());
+            let directory = TestDataDir::new();
             let entity = cx.new(|cx| AppState::new(false, true, cx));
             let core_path = directory.path().join("mihomo.exe");
             // The script fails before the executable can be validated or launched.
@@ -3647,7 +3877,6 @@ mod core_state_tests {
 
             let persisted = ScriptRepository::open_default();
             drop(entity);
-            AppPaths::clear_data_dir_override();
             let logs = persisted.logs();
             assert!(logs.iter().any(|entry| entry.script_id == id
                 && entry.level == ScriptLogLevel::Warning
@@ -3657,36 +3886,5 @@ mod core_state_tests {
                 && entry.message.contains("runtime test failure")
                 && entry.message.contains("Active")));
         }
-    }
-}
-
-fn infer_core_log_level(line: &str) -> LogLevel {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("level=error") || lower.contains("level=fatal") || lower.contains("error:") {
-        LogLevel::Error
-    } else if lower.contains("level=warning") || lower.contains("level=warn") {
-        LogLevel::Warning
-    } else if lower.contains("level=debug") || lower.contains("level=trace") {
-        LogLevel::Debug
-    } else {
-        LogLevel::Info
-    }
-}
-
-fn write_app_log_line(level: LogLevel, msg: &str) {
-    let path = AppPaths::log_file();
-    if let Ok(meta) = std::fs::metadata(&path)
-        && meta.len() >= APP_LOG_ROTATE_BYTES
-    {
-        let rotated = path.with_file_name("nyan-q.log.1");
-        let _ = std::fs::remove_file(&rotated);
-        let _ = std::fs::rename(&path, &rotated);
-    }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-        let _ = writeln!(file, "{ts} [{}] {msg}", level.as_tag());
     }
 }

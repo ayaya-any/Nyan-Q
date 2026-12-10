@@ -391,7 +391,10 @@ fn syntax_style(hex: &str, italic: bool, bold: bool) -> Option<ThemeStyle> {
     let mut obj = serde_json::Map::new();
     obj.insert("color".into(), serde_json::Value::String(hex.to_string()));
     if italic {
-        obj.insert("font_style".into(), serde_json::Value::String("italic".into()));
+        obj.insert(
+            "font_style".into(),
+            serde_json::Value::String("italic".into()),
+        );
     }
     if bold {
         obj.insert("font_weight".into(), serde_json::Value::Number(600.into()));
@@ -462,12 +465,11 @@ fn detect_system_prefers_light() -> bool {
         RegQueryValueExW,
     };
 
-    let subkey: Vec<u16> = OsStr::new(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-    )
-    .encode_wide()
-    .chain(Some(0))
-    .collect();
+    let subkey: Vec<u16> =
+        OsStr::new("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
     let name: Vec<u16> = OsStr::new("AppsUseLightTheme")
         .encode_wide()
         .chain(Some(0))

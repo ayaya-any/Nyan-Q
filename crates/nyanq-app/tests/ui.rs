@@ -10,8 +10,10 @@ use nyanq_app::init_nyanq;
 use nyanq_app::rules::RulesView;
 use nyanq_app::shell::{MainWindow, NavPage};
 use nyanq_app::state::AppState;
-use nyanq_core::paths::AppPaths;
 use nyanq_core::types::LogLevel;
+mod common;
+
+use common::TestDataDir;
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -19,14 +21,13 @@ async fn open_test_window(
     cx: &mut TestAppContext,
     demo: bool,
 ) -> (
-    tempfile::TempDir,
+    TestDataDir,
     gpui_kit::AnyWindowHandle,
     Entity<AppState>,
     Entity<MainWindow>,
 ) {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    AppPaths::set_data_dir_override(tmp.path().to_path_buf());
-    AppPaths::ensure_directories().expect("ensure dirs");
+    let tmp = TestDataDir::new();
+    nyanq_core::paths::AppPaths::ensure_directories().expect("ensure dirs");
 
     cx.update(|cx| init_nyanq("dark", cx));
     let app_state = cx.new(|cx| AppState::new(demo, true, cx));
@@ -147,7 +148,11 @@ async fn long_log_lines_can_be_copied_while_new_entries_arrive(cx: &mut TestAppC
             .read_from_clipboard()
             .and_then(|item| item.text())
             .unwrap_or_default();
-        assert!(copied.contains(&message), "initial selection copied {} bytes", copied.len());
+        assert!(
+            copied.contains(&message),
+            "initial selection copied {} bytes",
+            copied.len()
+        );
     })
     .unwrap();
 
@@ -165,7 +170,11 @@ async fn long_log_lines_can_be_copied_while_new_entries_arrive(cx: &mut TestAppC
             .read_from_clipboard()
             .and_then(|item| item.text())
             .unwrap_or_default();
-        assert!(copied.contains(&message), "retained selection copied {} bytes", copied.len());
+        assert!(
+            copied.contains(&message),
+            "retained selection copied {} bytes",
+            copied.len()
+        );
         assert!(!copied.contains("新到达的日志"));
     })
     .unwrap();
@@ -226,18 +235,30 @@ async fn assert_list_hover<V: Render>(
     let _subscription = visual.update(|window, cx| {
         window.render_frame(cx);
         let notifications = notifications.clone();
-        cx.observe(&view, move |_, _| notifications.set(notifications.get() + 1))
+        cx.observe(&view, move |_, _| {
+            notifications.set(notifications.get() + 1)
+        })
     });
 
     visual.simulate_mouse_move(point(px(800.), px(177.)), None, Modifiers::default());
-    assert!(notifications.get() > 0, "entering a row must invalidate the list");
+    assert!(
+        notifications.get() > 0,
+        "entering a row must invalidate the list"
+    );
     visual.update(|window, cx| window.render_frame(cx));
 
     let after_entering = notifications.get();
     visual.simulate_mouse_move(point(px(810.), px(178.)), None, Modifiers::default());
-    assert_eq!(notifications.get(), after_entering, "movement within a row need not repaint");
+    assert_eq!(
+        notifications.get(),
+        after_entering,
+        "movement within a row need not repaint"
+    );
     visual.simulate_mouse_move(point(px(800.), px(238.)), None, Modifiers::default());
-    assert!(notifications.get() > after_entering, "entering another row must invalidate the list");
+    assert!(
+        notifications.get() > after_entering,
+        "entering another row must invalidate the list"
+    );
 }
 
 #[gpui_kit::test]
@@ -346,7 +367,8 @@ async fn switches_theme_and_opens_yaml_editor(cx: &mut TestAppContext) {
             let first_pid = app_state.read(cx).profiles.active_id().to_string();
             assert!(!first_pid.is_empty());
             window.click("nav-profiles", cx);
-            let edit_btn_id = gpui_kit::SharedString::from(format!("profile-edit-yaml-{first_pid}"));
+            let edit_btn_id =
+                gpui_kit::SharedString::from(format!("profile-edit-yaml-{first_pid}"));
             window.click(edit_btn_id, cx);
             first_pid
         })

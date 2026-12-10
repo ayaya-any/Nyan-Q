@@ -172,151 +172,143 @@ impl Render for ProxiesView {
                         .bg(p.background)
                         .overflow_y_scrollbar()
                         .p_0p5()
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .gap_3()
-                                .children(group.nodes.into_iter().map(|node| {
-                                    let selected = node.name == current_now;
-                                    let nname = node.name.clone();
-                                    let nname_r = node.name.clone();
-                                    let gname = group_name.clone();
-                                    let app_s = app_select.clone();
-                                    let app_d = app_delay.clone();
-                                    let proto = proxy_type_display(&node.node_type);
+                        .child(div().w_full().flex().flex_wrap().gap_3().children(
+                            group.nodes.into_iter().map(|node| {
+                                let selected = node.name == current_now;
+                                let nname = node.name.clone();
+                                let nname_r = node.name.clone();
+                                let gname = group_name.clone();
+                                let app_s = app_select.clone();
+                                let app_d = app_delay.clone();
+                                let proto = proxy_type_display(&node.node_type);
 
-                                    let bg_color = if selected {
-                                        p.secondary_container
-                                    } else {
-                                        p.surface_container
-                                    };
-                                    let border_color = if selected {
-                                        p.secondary.opacity(0.68)
-                                    } else {
-                                        p.outline_variant
-                                    };
-                                    let name_color = if selected {
-                                        p.on_secondary_container
-                                    } else {
-                                        p.on_surface
-                                    };
-                                    let proto_color = if selected {
-                                        p.on_secondary_container.opacity(0.78)
-                                    } else {
-                                        p.on_surface_variant
-                                    };
+                                let bg_color = if selected {
+                                    p.secondary_container
+                                } else {
+                                    p.surface_container
+                                };
+                                let border_color = if selected {
+                                    p.secondary.opacity(0.68)
+                                } else {
+                                    p.outline_variant
+                                };
+                                let name_color = if selected {
+                                    p.on_secondary_container
+                                } else {
+                                    p.on_surface
+                                };
+                                let proto_color = if selected {
+                                    p.on_secondary_container.opacity(0.78)
+                                } else {
+                                    p.on_surface_variant
+                                };
 
-                                    // Qt ProxyNodeCard: 208x84, radius 16px, secondaryContainer selection + 16px circular check badge
-                                    v_flex()
-                                        .id(SharedString::from(format!(
-                                            "proxy-node-{}:{}",
-                                            group_name, node.name
-                                        )))
-                                        .w(rems(13.0))
-                                        .h(rems(5.25))
-                                        .px_4()
-                                        .py_3()
-                                        .justify_between()
-                                        .rounded(px(16.))
-                                        .bg(bg_color)
-                                        .border_1()
-                                        .border_color(border_color)
-                                        .when(is_selectable && !selected, |el| {
-                                            el.cursor_pointer()
-                                                .hover(move |s| s.bg(p.surface_container_high))
-                                        })
-                                        .when(is_selectable && selected, |el| el.cursor_pointer())
-                                        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                                            if ev.click_count >= 2 {
-                                                app_d.update(cx, |s, cx| {
-                                                    s.test_single_node_delay(nname.clone(), cx)
-                                                });
-                                            } else if is_selectable {
-                                                app_s.update(cx, |s, cx| {
-                                                    s.select_proxy(gname.clone(), nname.clone(), cx)
-                                                });
-                                            }
-                                        })
-                                        .on_mouse_down(MouseButton::Right, {
-                                            let app_r = app_delay.clone();
-                                            move |_, _, cx| {
-                                                app_r.update(cx, |s, cx| {
-                                                    s.test_single_node_delay(nname_r.clone(), cx)
-                                                });
-                                            }
-                                        })
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_1p5()
-                                                .child(
+                                // Qt ProxyNodeCard: 208x84, radius 16px, secondaryContainer selection + 16px circular check badge
+                                v_flex()
+                                    .id(SharedString::from(format!(
+                                        "proxy-node-{}:{}",
+                                        group_name, node.name
+                                    )))
+                                    .w(rems(13.0))
+                                    .h(rems(5.25))
+                                    .px_4()
+                                    .py_3()
+                                    .justify_between()
+                                    .rounded(px(16.))
+                                    .bg(bg_color)
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .when(is_selectable && !selected, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(p.surface_container_high))
+                                    })
+                                    .when(is_selectable && selected, |el| el.cursor_pointer())
+                                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                        if ev.click_count >= 2 {
+                                            app_d.update(cx, |s, cx| {
+                                                s.test_single_node_delay(nname.clone(), cx)
+                                            });
+                                        } else if is_selectable {
+                                            app_s.update(cx, |s, cx| {
+                                                s.select_proxy(gname.clone(), nname.clone(), cx)
+                                            });
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Right, {
+                                        let app_r = app_delay.clone();
+                                        move |_, _, cx| {
+                                            app_r.update(cx, |s, cx| {
+                                                s.test_single_node_delay(nname_r.clone(), cx)
+                                            });
+                                        }
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(rems(0.8125))
+                                                    .font_semibold()
+                                                    .text_color(name_color)
+                                                    .truncate()
+                                                    .child(node.name.clone()),
+                                            )
+                                            .when(selected, |el| {
+                                                el.child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_size(rems(0.8125))
-                                                        .font_semibold()
-                                                        .text_color(name_color)
-                                                        .truncate()
-                                                        .child(node.name.clone()),
+                                                        .w(px(17.))
+                                                        .h(px(17.))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded_full()
+                                                        .bg(p.secondary)
+                                                        .child(
+                                                            Icon::new(IconName::Check)
+                                                                .size(px(11.))
+                                                                .text_color(p.on_secondary),
+                                                        ),
                                                 )
-                                                .when(selected, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .w(px(17.))
-                                                            .h(px(17.))
-                                                            .flex_shrink_0()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .rounded_full()
-                                                            .bg(p.secondary)
-                                                            .child(
-                                                                Icon::new(IconName::Check)
-                                                                    .size(px(11.))
-                                                                    .text_color(p.on_secondary),
-                                                            ),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_size(rems(0.6875))
-                                                        .text_color(proto_color)
-                                                        .truncate()
-                                                        .child(proto),
-                                                )
-                                                .child(m3_node_delay_pill(
-                                                    &node.name,
-                                                    &node.node_type,
-                                                    node.delay,
-                                                    selected,
-                                                    cx,
-                                                )),
-                                        )
-                                })),
-                        ),
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(rems(0.6875))
+                                                    .text_color(proto_color)
+                                                    .truncate()
+                                                    .child(proto),
+                                            )
+                                            .child(m3_node_delay_pill(
+                                                &node.name,
+                                                &node.node_type,
+                                                node.delay,
+                                                selected,
+                                                cx,
+                                            )),
+                                    )
+                            }),
+                        )),
                 )
         } else {
-            card(cx)
-                .flex_1()
-                .justify_center()
-                .child(empty_state(
-                    IconName::ArrowLeftRight,
-                    "暂无代理节点",
-                    "请先在「配置」页导入订阅并启动 Mihomo 内核",
-                    None,
-                    cx,
-                ))
+            card(cx).flex_1().justify_center().child(empty_state(
+                IconName::ArrowLeftRight,
+                "暂无代理节点",
+                "请先在「配置」页导入订阅并启动 Mihomo 内核",
+                None,
+                cx,
+            ))
         };
 
         // Fixed sticky header + filter chips; only the node grid inside the card scrolls

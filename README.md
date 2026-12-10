@@ -49,6 +49,7 @@ cargo build --release --workspace
 ```text
 target\release\Nyan-Q.exe
 target\release\nyanq-service.exe
+target\release\nyanq-migrate.exe
 ```
 
 不再依赖 Qt 运行时 DLL、`windeployqt` 或 `libyaml` 外部 C 库。制作完整便携包：
@@ -67,7 +68,7 @@ Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通�
 输出：
 
 - `dist\Nyan-Q\`
-- `dist\Nyan-Q-0.2.9-win64.zip`
+- `dist\Nyan-Q-0.3.0-win64.zip`
 
 制作简体中文安装包：
 
@@ -77,7 +78,7 @@ Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通�
 
 输出：
 
-- `dist\Nyan-Q-0.2.9-win64-setup.exe`
+- `dist\Nyan-Q-0.3.0-win64-setup.exe`
 - 默认安装到 `%LOCALAPPDATA%\Programs\Nyan-Q`
 - 安装前检测并安装所需的 MSVC x64 运行库
 - 卸载默认保留 `%LOCALAPPDATA%\Nyan-Q` 中的配置和订阅
@@ -85,7 +86,7 @@ Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通�
 安装包由 `nyan-setup.exe pack` 生成，可用以下命令无界面校验归档完整性：
 
 ```powershell
-.\dist\Nyan-Q-0.2.9-win64-setup.exe --extract-to .\dist\installer-verify
+.\dist\Nyan-Q-0.3.0-win64-setup.exe --extract-to .\dist\installer-verify
 ```
 
 ### 发布
@@ -195,7 +196,13 @@ updates/           应用内更新下载与校验缓存（启动后自动清理�
 nyan-q.log         应用日志
 ```
 
-GPUI 版使用 JSON 设置和新版订阅及脚本索引，首次启动时使用默认设置和空列表。
+从 0.2.x 升级时，安装包会在文件释放完成后自动运行 `nyanq-migrate.exe`，把
+`settings.ini`、`profiles/profiles.json` 和 `scripts/scripts.json` 转换为新版
+`settings.json`、`profiles/catalog.json` 和 `scripts/catalog.json`。转换前会把旧元数据
+备份到 `migration-backup\<时间戳>\`，旧文件不会删除。便携包没有安装器，替换文件后需在
+应用目录手动运行一次 `nyanq-migrate.exe`；自定义数据目录可使用
+`nyanq-migrate.exe --data-dir <目录>`。迁移仅覆盖 0.2.x，更早的 `Clash-Q` 目录不会自动处理。
+详见 [0.3.0 数据迁移](docs/migration-0.3.md)。
 
 便携模式：在 `Nyan-Q.exe` 同目录放置空文件 `portable.flag`，数据目录改为 `.\data`。
 也可以设置环境变量：
@@ -241,11 +248,13 @@ cargo test --workspace
 - `crates/nyanq-scripting`：QuickJS-ng 沙箱引擎、版本化脚本仓库、远程脚本下载器与合成流水线
 - `crates/nyanq-lang`：YAML / JavaScript 诊断、补全与语义校验格式化插件
 - `crates/nyanq-service`：纯 Rust 独立 Windows Helper 服务（`nyanq-service.exe`，零外部运行库依赖）
+- `crates/nyanq-migrate`：0.2.x 到 0.3.x 的安装期数据/配置迁移器（`nyanq-migrate.exe`）
 - `crates/nyanq-app`：基于 GPUI Kit 的桌面主程序、8 个功能页、全窗口编辑器与系统托盘
 
 ## 已知限制
 
 - 主要面向 Windows；系统代理和 TUN 为 Windows 实现
+- 数据迁移只支持 0.2.x；0.1.x 或 `Clash-Q` 旧目录需要手动导入配置与脚本
 - 仅支持 Clash / Mihomo YAML，纯 Base64 节点列表不会自动转换
 - TUN 模式首次启用需要安装常驻 Helper 服务并确认一次 UAC；之后启动应用不会再请求 UAC。覆盖更新或卸载时 Nyan Setup 会停止/恢复或删除该服务，详见 [Helper 服务](docs/helper-service.md)
 - TUN 的 `route-exclude-address` 只支持 IP/CIDR；域名流量仍会经过 TUN，需要按域名绕过代理时请使用 `DIRECT` 规则

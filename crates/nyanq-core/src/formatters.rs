@@ -136,7 +136,10 @@ pub fn format_relative_time(dt: Option<DateTime<Utc>>) -> String {
 
 pub fn format_local_datetime(dt: Option<DateTime<Utc>>) -> String {
     match dt {
-        Some(dt) => dt.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string(),
+        Some(dt) => dt
+            .with_timezone(&Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
         None => "从未".to_string(),
     }
 }

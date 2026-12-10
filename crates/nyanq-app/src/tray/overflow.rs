@@ -28,6 +28,8 @@ impl Overflow {
 
     pub(super) fn should_dismiss(self, menu: HWND) -> bool {
         if unsafe { IsWindowVisible(self.0) } == 0 {
+            #[cfg(test)]
+            eprintln!("overflow source is no longer visible");
             return true;
         }
 
@@ -36,9 +38,14 @@ impl Overflow {
             .into_iter()
             .any(|button| unsafe { GetAsyncKeyState(i32::from(button)) } < 0);
         let mut cursor = POINT::default();
-        mouse_down
+        let dismiss = mouse_down
             && unsafe { GetCursorPos(&mut cursor) } != 0
-            && unsafe { WindowFromPoint(cursor) } != menu
+            && unsafe { WindowFromPoint(cursor) } != menu;
+        #[cfg(test)]
+        if dismiss {
+            eprintln!("desktop mouse is pressed outside the passive popup");
+        }
+        dismiss
     }
 }
 

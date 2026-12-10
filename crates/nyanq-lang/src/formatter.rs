@@ -164,13 +164,8 @@ fn analyze_yaml_impl(text: &str, lines: &[&str]) -> Result<YamlAnalysis, String>
 
     let mut parser = Parser::new_from_str(text);
     for res in &mut parser {
-        let (ev, span) = res.map_err(|e| {
-            format!(
-                "YAML 语法错误（行 {}）：{}",
-                e.marker().line(),
-                e.info()
-            )
-        })?;
+        let (ev, span) =
+            res.map_err(|e| format!("YAML 语法错误（行 {}）：{}", e.marker().line(), e.info()))?;
         let line = span.start.line().saturating_sub(1);
         let is_dash_line = lines.get(line).is_some_and(|l| {
             let t = l.trim_start();

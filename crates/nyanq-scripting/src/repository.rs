@@ -17,7 +17,7 @@ const LOG_ROTATE_BYTES: u64 = 1024 * 1024;
 pub enum RemoteCheckResult {
     Skipped,
     Unchanged,
-    Updated(ScriptMetadata),
+    Updated(Box<ScriptMetadata>),
 }
 
 struct RemoteCheckMetadata {
@@ -236,9 +236,7 @@ impl ScriptRepository {
                     v.current = false;
                 }
             }
-            if !found_current
-                && let Some(first) = s.versions.first_mut()
-            {
+            if !found_current && let Some(first) = s.versions.first_mut() {
                 first.current = true;
             }
 
@@ -293,16 +291,19 @@ impl ScriptRepository {
     pub fn unique_name(&self, desired: &str, exclude_id: Option<&str>) -> String {
         let base = sanitize_script_name(desired);
         let exists = |cand: &str| {
-            self.scripts.iter().any(|s| {
-                exclude_id != Some(s.id.as_str()) && s.name.eq_ignore_ascii_case(cand)
-            })
+            self.scripts
+                .iter()
+                .any(|s| exclude_id != Some(s.id.as_str()) && s.name.eq_ignore_ascii_case(cand))
         };
         if !exists(&base) {
             return base;
         }
         for i in 2..1000 {
             let suffix = format!(" ({i})");
-            let head: String = base.chars().take(80usize.saturating_sub(suffix.len())).collect();
+            let head: String = base
+                .chars()
+                .take(80usize.saturating_sub(suffix.len()))
+                .collect();
             let cand = format!("{head}{suffix}");
             if !exists(&cand) {
                 return cand;
@@ -411,7 +412,11 @@ impl ScriptRepository {
             .map_err(|e| format!("读取脚本内容失败：{e}"))
     }
 
-    pub fn read_version_content(&self, script_id: &str, version_id: &str) -> Result<String, String> {
+    pub fn read_version_content(
+        &self,
+        script_id: &str,
+        version_id: &str,
+    ) -> Result<String, String> {
         std::fs::read_to_string(self.script_version_path(script_id, version_id))
             .map_err(|e| format!("读取历史版本失败：{e}"))
     }
@@ -519,7 +524,11 @@ impl ScriptRepository {
         Ok((self.scripts[idx].clone(), true))
     }
 
-    pub fn restore_version(&mut self, id: &str, version_id: &str) -> Result<ScriptMetadata, String> {
+    pub fn restore_version(
+        &mut self,
+        id: &str,
+        version_id: &str,
+    ) -> Result<ScriptMetadata, String> {
         let content = self.read_version_content(id, version_id)?;
         let short: String = version_id.chars().take(20).collect();
         let (meta, _) = self.update_content(id, &content, &format!("回滚到版本 {short}"), true)?;
@@ -560,7 +569,11 @@ impl ScriptRepository {
         Ok(cloned)
     }
 
-    pub fn set_auto_update(&mut self, id: &str, auto_update: bool) -> Result<ScriptMetadata, String> {
+    pub fn set_auto_update(
+        &mut self,
+        id: &str,
+        auto_update: bool,
+    ) -> Result<ScriptMetadata, String> {
         self.ensure_catalog_loaded()?;
         let Some(s) = self.scripts.iter_mut().find(|s| s.id == id) else {
             return Err("未找到指定脚本".to_string());
@@ -582,7 +595,11 @@ impl ScriptRepository {
         Ok(cloned)
     }
 
-    pub fn set_expected_sha256(&mut self, id: &str, expected: &str) -> Result<ScriptMetadata, String> {
+    pub fn set_expected_sha256(
+        &mut self,
+        id: &str,
+        expected: &str,
+    ) -> Result<ScriptMetadata, String> {
         self.ensure_catalog_loaded()?;
         let trimmed = expected.trim().to_ascii_lowercase();
         if !trimmed.is_empty()
@@ -684,7 +701,7 @@ impl ScriptRepository {
         let (updated, changed) =
             self.update_content_inner(&before.id, &content, &note, false, Some(check))?;
         Ok(if changed {
-            RemoteCheckResult::Updated(updated)
+            RemoteCheckResult::Updated(Box::new(updated))
         } else {
             RemoteCheckResult::Unchanged
         })
@@ -742,30 +759,29 @@ impl ScriptRepository {
 
     pub fn is_bound_to_profile(&self, script_id: &str, profile_id: &str) -> bool {
         if self.is_global(script_id) {
-            !self.bindings.iter().any(|b| {
-                b.script_id == script_id && b.profile_id == profile_id && !b.enabled
-            })
+            !self
+                .bindings
+                .iter()
+                .any(|b| b.script_id == script_id && b.profile_id == profile_id && !b.enabled)
         } else {
-            self.bindings.iter().any(|b| {
-                b.script_id == script_id && b.profile_id == profile_id && b.enabled
-            })
+            self.bindings
+                .iter()
+                .any(|b| b.script_id == script_id && b.profile_id == profile_id && b.enabled)
         }
     }
 
     fn set_global_binding_in_memory(&mut self, script_id: &str, global: bool) {
         if global {
-            self.bindings.retain(|b| {
-                !(b.script_id == script_id && (b.profile_id == "*" || b.enabled))
-            });
+            self.bindings
+                .retain(|b| !(b.script_id == script_id && (b.profile_id == "*" || b.enabled)));
             self.bindings.push(ScriptBinding {
                 script_id: script_id.to_string(),
                 profile_id: "*".to_string(),
                 enabled: true,
             });
         } else {
-            self.bindings.retain(|b| {
-                !(b.script_id == script_id && (b.profile_id == "*" || !b.enabled))
-            });
+            self.bindings
+                .retain(|b| !(b.script_id == script_id && (b.profile_id == "*" || !b.enabled)));
         }
     }
 
@@ -827,15 +843,18 @@ impl ScriptRepository {
                 continue;
             }
             if self.is_global(&s.id) {
-                let excluded = self.bindings.iter().any(|b| {
-                    b.script_id == s.id && b.profile_id == profile_id && !b.enabled
-                });
+                let excluded = self
+                    .bindings
+                    .iter()
+                    .any(|b| b.script_id == s.id && b.profile_id == profile_id && !b.enabled);
                 if !excluded {
                     globals.push((s, ScriptScope::Global));
                 }
-            } else if self.bindings.iter().any(|b| {
-                b.script_id == s.id && b.profile_id == profile_id && b.enabled
-            }) {
+            } else if self
+                .bindings
+                .iter()
+                .any(|b| b.script_id == s.id && b.profile_id == profile_id && b.enabled)
+            {
                 locals.push((s, ScriptScope::Profile));
             }
         }
@@ -927,7 +946,12 @@ impl ScriptRepository {
         script_name: impl Into<String>,
         message: impl Into<String>,
     ) {
-        self.append_logs(vec![ScriptLogEntry::now(level, script_id, script_name, message)]);
+        self.append_logs(vec![ScriptLogEntry::now(
+            level,
+            script_id,
+            script_name,
+            message,
+        )]);
     }
 
     pub fn append_logs(&mut self, entries: Vec<ScriptLogEntry>) {
@@ -950,7 +974,11 @@ impl ScriptRepository {
                 }
             }
             if file.is_none() {
-                file = OpenOptions::new().create(true).append(true).open(&log_path).ok();
+                file = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .ok();
             }
             if let Some(file) = &mut file
                 && writeln!(file, "{line}").is_ok()

@@ -62,7 +62,10 @@ impl MihomoApi {
             .await
             .map_err(|e| format!("无法连接 Mihomo 控制器：{e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("Mihomo /version 返回 HTTP {}", resp.status().as_u16()));
+            return Err(format!(
+                "Mihomo /version 返回 HTTP {}",
+                resp.status().as_u16()
+            ));
         }
         let val: Value = resp
             .json()
@@ -115,7 +118,10 @@ impl MihomoApi {
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let text = resp.text().await.unwrap_or_default();
-            return Err(format!("热重载配置被拒绝（HTTP {status}）：{}", text.trim()));
+            return Err(format!(
+                "热重载配置被拒绝（HTTP {status}）：{}",
+                text.trim()
+            ));
         }
         Ok(())
     }
@@ -132,7 +138,10 @@ impl MihomoApi {
             .await
             .map_err(|e| format!("切换代理模式失败：{e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("切换代理模式失败（HTTP {}）", resp.status().as_u16()));
+            return Err(format!(
+                "切换代理模式失败（HTTP {}）",
+                resp.status().as_u16()
+            ));
         }
         Ok(())
     }
@@ -291,11 +300,8 @@ impl MihomoApi {
     }
 
     /// Streams `GET /traffic` indefinitely with 1200ms auto-reconnect until `shutdown` fires.
-    pub async fn run_traffic_stream<F>(
-        &self,
-        mut shutdown: watch::Receiver<bool>,
-        mut on_sample: F,
-    ) where
+    pub async fn run_traffic_stream<F>(&self, mut shutdown: watch::Receiver<bool>, mut on_sample: F)
+    where
         F: FnMut(TrafficSample) + Send + 'static,
     {
         let url = format!("{}/traffic", self.base_url);
@@ -368,8 +374,7 @@ fn take_next_traffic_json(buf: &mut String) -> Option<TrafficSample> {
 pub fn encode_path_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for byte in segment.as_bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
         if unreserved {
             out.push(*byte as char);
         } else {

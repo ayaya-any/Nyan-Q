@@ -210,7 +210,10 @@ impl ScriptMetadata {
     }
 
     pub fn current_version(&self) -> Option<&ScriptVersion> {
-        self.versions.iter().find(|v| v.current).or_else(|| self.versions.first())
+        self.versions
+            .iter()
+            .find(|v| v.current)
+            .or_else(|| self.versions.first())
     }
 }
 

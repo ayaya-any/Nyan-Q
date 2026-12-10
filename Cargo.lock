@@ -5145,7 +5145,7 @@ dependencies = [
 
 [[package]]
 name = "nyanq-app"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5173,7 +5173,7 @@ dependencies = [
 
 [[package]]
 name = "nyanq-core"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5195,7 +5195,7 @@ dependencies = [
 
 [[package]]
 name = "nyanq-lang"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "nyanq-core",
  "nyanq-scripting",
@@ -5205,8 +5205,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nyanq-migrate"
+version = "0.3.0"
+dependencies = [
+ "chrono",
+ "nyanq-core",
+ "nyanq-scripting",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nyanq-scripting"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -5224,7 +5236,7 @@ dependencies = [
 
 [[package]]
 name = "nyanq-service"
-version = "0.2.9"
+version = "0.3.0"
 dependencies = [
  "nyanq-core",
  "serde_json",

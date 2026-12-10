@@ -40,7 +40,9 @@ fn master_app_icon_rgba() -> Option<&'static RgbaImage> {
 /// antialiased from the 512x512 master via linear premultiplied-alpha Lanczos3 filtering.
 /// This avoids D3D11 single-mip (`MipLevels = 1`) bilinear aliasing when downscaling.
 pub fn app_icon_source(logical_px: f32, scale_factor: f32) -> ImageSource {
-    let target_px = (logical_px * scale_factor.max(1.0)).round().clamp(16.0, 512.0) as u32;
+    let target_px = (logical_px * scale_factor.max(1.0))
+        .round()
+        .clamp(16.0, 512.0) as u32;
     static CACHE: OnceLock<Mutex<HashMap<u32, Arc<RenderImage>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 

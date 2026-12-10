@@ -90,7 +90,17 @@ impl ScriptPipeline {
                     built.yaml
                 }
                 Err(e) => {
-                    return failed_pipeline(started, String::new(), warnings, step_outcomes, e, String::new(), None, None, None);
+                    return failed_pipeline(
+                        started,
+                        String::new(),
+                        warnings,
+                        step_outcomes,
+                        e,
+                        String::new(),
+                        None,
+                        None,
+                        None,
+                    );
                 }
             }
         } else {
@@ -100,7 +110,17 @@ impl ScriptPipeline {
         let baseline_doc = match YamlDocument::parse(&baseline_yaml) {
             Ok(doc) => doc,
             Err(e) => {
-                return failed_pipeline(started, baseline_yaml, warnings, step_outcomes, e, String::new(), None, None, None);
+                return failed_pipeline(
+                    started,
+                    baseline_yaml,
+                    warnings,
+                    step_outcomes,
+                    e,
+                    String::new(),
+                    None,
+                    None,
+                    None,
+                );
             }
         };
         if !baseline_doc.root.is_mapping() {
@@ -230,7 +250,17 @@ impl ScriptPipeline {
                     built.yaml
                 }
                 Err(e) => {
-                    return failed_pipeline(started, baseline_yaml, warnings, step_outcomes, e, String::new(), None, None, None);
+                    return failed_pipeline(
+                        started,
+                        baseline_yaml,
+                        warnings,
+                        step_outcomes,
+                        e,
+                        String::new(),
+                        None,
+                        None,
+                        None,
+                    );
                 }
             }
         } else {

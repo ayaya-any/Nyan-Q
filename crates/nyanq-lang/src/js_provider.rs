@@ -1,7 +1,7 @@
 use crate::formatter::format_javascript;
 use crate::{
-    CompletionItem, CompletionKind, CompletionRequest, Diagnostic, DiagnosticSeverity, FormatResult,
-    LanguageProvider,
+    CompletionItem, CompletionKind, CompletionRequest, Diagnostic, DiagnosticSeverity,
+    FormatResult, LanguageProvider,
 };
 use nyanq_scripting::engine::ScriptEngine;
 use regex::Regex;
@@ -94,12 +94,12 @@ impl LanguageProvider for JavaScriptLanguageProvider {
             .get_or_init(|| Regex::new(r"\bconfig\s*\.\s*dns\s*\.\s*([A-Za-z0-9_-]*)$").unwrap());
         let dns_bracket = DNS_BRACKET_RE
             .get_or_init(|| Regex::new(r#"\bconfig\s*\.\s*dns\s*\[\s*(["'])([^"']*)$"#).unwrap());
-        let cfg_dot = CFG_DOT_RE
-            .get_or_init(|| Regex::new(r"\bconfig\s*\.\s*([A-Za-z0-9_-]*)$").unwrap());
+        let cfg_dot =
+            CFG_DOT_RE.get_or_init(|| Regex::new(r"\bconfig\s*\.\s*([A-Za-z0-9_-]*)$").unwrap());
         let cfg_bracket = CFG_BRACKET_RE
             .get_or_init(|| Regex::new(r#"\bconfig\s*\[\s*(["'])([^"']*)$"#).unwrap());
-        let console_re = CONSOLE_RE
-            .get_or_init(|| Regex::new(r"\bconsole\s*\.\s*([A-Za-z0-9_]*)$").unwrap());
+        let console_re =
+            CONSOLE_RE.get_or_init(|| Regex::new(r"\bconsole\s*\.\s*([A-Za-z0-9_]*)$").unwrap());
         let ident_re = IDENT_RE.get_or_init(|| Regex::new(r"([A-Za-z0-9_$]*)$").unwrap());
 
         if let Some(caps) = dns_dot.captures(before) {
@@ -116,7 +116,14 @@ impl LanguageProvider for JavaScriptLanguageProvider {
             );
         }
         if let Some(caps) = cfg_dot.captures(before) {
-            return property_completions(JS_CONFIG_KEYS, &caps[1], true, None, 10, "Mihomo 配置字段");
+            return property_completions(
+                JS_CONFIG_KEYS,
+                &caps[1],
+                true,
+                None,
+                10,
+                "Mihomo 配置字段",
+            );
         }
         if let Some(caps) = cfg_bracket.captures(before) {
             return property_completions(
@@ -156,7 +163,8 @@ impl LanguageProvider for JavaScriptLanguageProvider {
             priority: 1,
             cursor_offset: Some(main_snippet.find('\n').unwrap_or(0) + 5),
         });
-        let async_snippet = "async function main(config, profileName) {\n    \n    return config;\n}";
+        let async_snippet =
+            "async function main(config, profileName) {\n    \n    return config;\n}";
         items.push(CompletionItem {
             label: "async main".to_string(),
             insert_text: async_snippet.to_string(),
@@ -206,7 +214,11 @@ impl LanguageProvider for JavaScriptLanguageProvider {
         if !lower.is_empty() {
             items.retain(|it| it.label.to_ascii_lowercase().starts_with(&lower));
         }
-        items.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.label.cmp(&b.label)));
+        items.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| a.label.cmp(&b.label))
+        });
         items
     }
 }

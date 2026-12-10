@@ -8,12 +8,14 @@ use nyanq_app::init_nyanq;
 use nyanq_app::shell::{MainWindow, NavPage};
 use nyanq_app::single_instance::SingleInstanceGuard;
 use nyanq_app::state::AppState;
-use nyanq_core::paths::AppPaths;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+mod common;
+
+use common::TestDataDir;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, PostMessageW, WM_CLOSE,
@@ -22,8 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 #[test]
 #[ignore = "requires an interactive Windows desktop and creates a temporary tray icon"]
 fn close_hides_the_window_second_launch_restores_it_and_normal_close_quits() {
-    let data_dir = tempfile::tempdir().expect("create isolated Nyan-Q data directory");
-    AppPaths::set_data_dir_override(data_dir.path());
+    let _data_dir = TestDataDir::new();
     let result = Rc::new(RefCell::new(None));
     let test_result = result.clone();
 
@@ -68,14 +69,14 @@ fn close_hides_the_window_second_launch_restores_it_and_normal_close_quits() {
                 *test_result.borrow_mut() = Some(outcome);
                 if quit_requested {
                     cx.background_executor().timer(Duration::from_secs(5)).await;
-                    *test_result.borrow_mut() = Some(Err(anyhow::anyhow!("normal close did not quit")));
+                    *test_result.borrow_mut() =
+                        Some(Err(anyhow::anyhow!("normal close did not quit")));
                 }
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
 
-    AppPaths::clear_data_dir_override();
     result
         .borrow_mut()
         .take()

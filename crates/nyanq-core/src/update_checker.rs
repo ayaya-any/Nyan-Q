@@ -251,8 +251,8 @@ impl UpdateChecker {
             }
             buf.extend_from_slice(&chunk);
         }
-        let text =
-            String::from_utf8(buf).map_err(|_| "SHA256SUMS.txt 不是有效的 UTF-8 文本".to_string())?;
+        let text = String::from_utf8(buf)
+            .map_err(|_| "SHA256SUMS.txt 不是有效的 UTF-8 文本".to_string())?;
         Ok(parse_sha256_sums(&text))
     }
 
@@ -288,8 +288,7 @@ impl UpdateChecker {
             .cloned()
             .ok_or_else(|| format!("SHA256SUMS.txt 中未找到 {} 的校验和", asset.name))?;
 
-        std::fs::create_dir_all(&self.updates_dir)
-            .map_err(|e| format!("创建更新目录失败：{e}"))?;
+        std::fs::create_dir_all(&self.updates_dir).map_err(|e| format!("创建更新目录失败：{e}"))?;
         self.cleanup_old_installers(Some(&asset.name));
 
         let final_path = self.updates_dir.join(&asset.name);
@@ -570,7 +569,11 @@ pub fn parse_sha256_sums(text: &str) -> HashMap<String, String> {
 }
 
 pub fn parse_release_json(val: &Value, portable: bool) -> Option<UpdateInfo> {
-    let tag_name = val.get("tag_name").and_then(Value::as_str)?.trim().to_string();
+    let tag_name = val
+        .get("tag_name")
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
     let version = normalize_version(&tag_name);
     if version.is_empty() {
         return None;

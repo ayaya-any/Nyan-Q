@@ -7,7 +7,8 @@ use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex, v_flex
 use gpui_kit::{
     AnyElement, App, Div, ElementId, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, Size, StatefulInteractiveElement as _, Styled as _,
-    Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative, rems,
+    Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px, relative,
+    rems,
 };
 use nyanq_core::formatters::{DelayTier, delay_text, delay_tier};
 use std::rc::Rc;
@@ -26,7 +27,12 @@ pub enum PillTone {
 
 /// Standard workspace page insets and the gap between its header and content.
 pub(crate) fn workspace_page() -> Div {
-    v_flex().size_full().px_8().pt(px(18.)).pb(px(22.)).gap_3p5()
+    v_flex()
+        .size_full()
+        .px_8()
+        .pt(px(18.))
+        .pb(px(22.))
+        .gap_3p5()
 }
 
 /// Standard top header for every workspace page, matching Qt `PageHeader`:
@@ -141,9 +147,11 @@ impl FilteredRows {
         let count = if query.is_empty() {
             rows.len()
         } else {
-            self.indices.extend(rows.iter().enumerate().filter_map(|(index, row)| {
-                matches(row).then_some(index)
-            }));
+            self.indices.extend(
+                rows.iter()
+                    .enumerate()
+                    .filter_map(|(index, row)| matches(row).then_some(index)),
+            );
             self.indices.len()
         };
         if self.sizes.len() != count {
@@ -269,15 +277,12 @@ pub fn status_dot(color: Hsla) -> Div {
 
 /// Low-saturation Material 3 pill matching Qt `M3Pill`:
 /// 24px height, full-pill corners, borderless, 11px DemiBold, optional 6px status dot.
-pub fn m3_pill(
-    label: impl Into<SharedString>,
-    tone: PillTone,
-    with_dot: bool,
-    cx: &App,
-) -> Div {
+pub fn m3_pill(label: impl Into<SharedString>, tone: PillTone, with_dot: bool, cx: &App) -> Div {
     let p = nyan_palette(cx);
     let (bg, fg, dot) = match tone {
-        PillTone::Primary | PillTone::Info => (p.primary_container, p.on_primary_container, p.primary),
+        PillTone::Primary | PillTone::Info => {
+            (p.primary_container, p.on_primary_container, p.primary)
+        }
         PillTone::Success => (p.success.opacity(0.13), p.success, p.success),
         PillTone::Warning => (p.warning.opacity(0.15), p.warning, p.warning),
         PillTone::Danger => (p.error.opacity(0.13), p.error, p.error),
@@ -300,7 +305,14 @@ pub fn m3_pill(
         .font_semibold()
         .text_color(fg)
         .when(with_dot, |el| {
-            el.child(div().w(px(6.)).h(px(6.)).flex_shrink_0().rounded_full().bg(dot))
+            el.child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(dot),
+            )
         })
         .child(label.into())
 }
@@ -314,8 +326,8 @@ pub fn m3_node_delay_pill(
     cx: &App,
 ) -> Div {
     let p = nyan_palette(cx);
-    let is_direct = node_name.eq_ignore_ascii_case("DIRECT")
-        || node_type.eq_ignore_ascii_case("Direct");
+    let is_direct =
+        node_name.eq_ignore_ascii_case("DIRECT") || node_type.eq_ignore_ascii_case("Direct");
     let is_reject = node_name.eq_ignore_ascii_case("REJECT")
         || node_name.eq_ignore_ascii_case("REJECT-DROP")
         || node_type.eq_ignore_ascii_case("Reject")
@@ -712,12 +724,7 @@ pub fn setting_row(
                         .child(title.into()),
                 )
                 .when(!desc.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(p.on_surface_variant)
-                            .child(desc),
-                    )
+                    el.child(div().text_xs().text_color(p.on_surface_variant).child(desc))
                 }),
         )
         .child(div().flex_shrink_0().child(control))
@@ -779,7 +786,9 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered.index(0), 0);
 
-        filtered.update(&rows, 1, "DIRECT", |_| panic!("unchanged query was reapplied"));
+        filtered.update(&rows, 1, "DIRECT", |_| {
+            panic!("unchanged query was reapplied")
+        });
         assert!(Rc::ptr_eq(&filtered.sizes(), &sizes));
 
         let changed = ["REJECT", "PROXY", "DIRECT"];

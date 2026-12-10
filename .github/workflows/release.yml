@@ -68,11 +68,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build, test and package
+      - name: Quality checks, build, test and package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"

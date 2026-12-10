@@ -81,7 +81,10 @@ fn main() -> ExitCode {
         let token = match std::fs::read_to_string(token_path()) {
             Ok(raw) if is_valid_token(raw.trim()) => raw.trim().to_string(),
             _ => {
-                eprintln!("missing or invalid service token at {}", token_path().display());
+                eprintln!(
+                    "missing or invalid service token at {}",
+                    token_path().display()
+                );
                 return ExitCode::from(1);
             }
         };
@@ -168,20 +171,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = dir.path().join("config.yaml");
         std::fs::write(&cfg, "proxies: []\n").unwrap();
-        assert!(validate_start_paths(&cfg.to_string_lossy(), &dir.path().to_string_lossy(), 9090).is_ok());
+        assert!(
+            validate_start_paths(&cfg.to_string_lossy(), &dir.path().to_string_lossy(), 9090)
+                .is_ok()
+        );
 
         // UNC rejected
-        assert!(validate_start_paths(r"\\server\share\a.yaml", &dir.path().to_string_lossy(), 9090).is_err());
+        assert!(
+            validate_start_paths(
+                r"\\server\share\a.yaml",
+                &dir.path().to_string_lossy(),
+                9090
+            )
+            .is_err()
+        );
 
         // Non-yaml rejected
         let txt = dir.path().join("config.txt");
         std::fs::write(&txt, "hi").unwrap();
-        assert!(validate_start_paths(&txt.to_string_lossy(), &dir.path().to_string_lossy(), 9090).is_err());
+        assert!(
+            validate_start_paths(&txt.to_string_lossy(), &dir.path().to_string_lossy(), 9090)
+                .is_err()
+        );
 
         // Config outside data dir rejected
         let other = tempfile::tempdir().unwrap();
         let outside = other.path().join("config.yaml");
         std::fs::write(&outside, "proxies: []\n").unwrap();
-        assert!(validate_start_paths(&outside.to_string_lossy(), &dir.path().to_string_lossy(), 9090).is_err());
+        assert!(
+            validate_start_paths(
+                &outside.to_string_lossy(),
+                &dir.path().to_string_lossy(),
+                9090
+            )
+            .is_err()
+        );
     }
 }

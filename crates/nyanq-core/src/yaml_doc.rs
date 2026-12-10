@@ -422,7 +422,8 @@ fn parse_event<'a>(
                 let val_node = parse_node(parser, ctx, depth + 1)?;
                 if key_str == "<<" {
                     entries.push((key_str, val_node));
-                } else if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key_str) {
+                } else if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key_str)
+                {
                     *existing = val_node;
                 } else {
                     entries.push((key_str, val_node));
@@ -629,15 +630,16 @@ pub fn parse_yaml_int(raw: &str) -> Option<i64> {
     if body.is_empty() {
         return None;
     }
-    let (radix, digits) = if let Some(d) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
-        (16, d)
-    } else if let Some(d) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
-        (8, d)
-    } else if let Some(d) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
-        (2, d)
-    } else {
-        (10, body)
-    };
+    let (radix, digits) =
+        if let Some(d) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+            (16, d)
+        } else if let Some(d) = body.strip_prefix("0o").or_else(|| body.strip_prefix("0O")) {
+            (8, d)
+        } else if let Some(d) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+            (2, d)
+        } else {
+            (10, body)
+        };
     if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
         return None;
     }
@@ -766,7 +768,13 @@ fn emit_single_quoted(text: &str, out: &mut String) {
     out.push('\'');
 }
 
-fn emit_block_scalar(text: &str, indicator: char, base_indent: usize, indent_step: usize, out: &mut String) {
+fn emit_block_scalar(
+    text: &str,
+    indicator: char,
+    base_indent: usize,
+    indent_step: usize,
+    out: &mut String,
+) {
     let chomp = if text.ends_with("\n\n") {
         "+"
     } else if text.ends_with('\n') {

@@ -18,8 +18,7 @@ use gpui_kit::{
     SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use nyanq_core::formatters::{
-    format_expiry, format_percent, format_quota_bytes, format_relative_time,
-    format_update_interval,
+    format_expiry, format_percent, format_quota_bytes, format_relative_time, format_update_interval,
 };
 use nyanq_core::types::{LogLevel, Profile};
 use std::cell::Cell;
@@ -73,7 +72,8 @@ impl Render for ProfilesView {
         let app_for_import = self.app.clone();
         let mut header_actions = Vec::new();
         if busy {
-            header_actions.push(m3_pill("正在更新", PillTone::Warning, true, cx).into_any_element());
+            header_actions
+                .push(m3_pill("正在更新", PillTone::Warning, true, cx).into_any_element());
         }
         header_actions.push(
             m3_outlined_btn("profiles-import-file")
@@ -213,7 +213,10 @@ impl ProfilesView {
         if is_remote {
             meta_parts.push(format!("到期 {}", format_expiry(pr.expire_at)));
             meta_parts.push(if pr.update_interval_hours > 0 {
-                format!("自动更新 · {}", format_update_interval(pr.update_interval_hours))
+                format!(
+                    "自动更新 · {}",
+                    format_update_interval(pr.update_interval_hours)
+                )
             } else {
                 "自动更新关闭".to_string()
             });
@@ -425,23 +428,24 @@ impl ProfilesView {
                                                     .truncate()
                                                     .child(pname),
                                             )
-                                            .child(m3_pill(
-                                                if is_remote { "订阅" } else { "本地" },
-                                                if is_remote {
-                                                    PillTone::Info
-                                                } else {
-                                                    PillTone::Neutral
-                                                },
-                                                false,
-                                                cx,
-                                            ).flex_shrink_0())
-                                            .when(is_active, |el| {
-                                                el.child(m3_pill(
-                                                    "使用中",
-                                                    PillTone::Primary,
-                                                    true,
+                                            .child(
+                                                m3_pill(
+                                                    if is_remote { "订阅" } else { "本地" },
+                                                    if is_remote {
+                                                        PillTone::Info
+                                                    } else {
+                                                        PillTone::Neutral
+                                                    },
+                                                    false,
                                                     cx,
-                                                ).flex_shrink_0())
+                                                )
+                                                .flex_shrink_0(),
+                                            )
+                                            .when(is_active, |el| {
+                                                el.child(
+                                                    m3_pill("使用中", PillTone::Primary, true, cx)
+                                                        .flex_shrink_0(),
+                                                )
                                             }),
                                     )
                                     .child(
@@ -472,13 +476,13 @@ impl ProfilesView {
                                                         .text_size(rems(0.6875))
                                                         .line_height(px(13.))
                                                         .child(
-                                                            div()
-                                                                .text_color(p.on_surface)
-                                                                .child(format!(
+                                                            div().text_color(p.on_surface).child(
+                                                                format!(
                                                                     "已用 {} / {}",
                                                                     format_quota_bytes(used),
                                                                     format_quota_bytes(pr.total)
-                                                                )),
+                                                                ),
+                                                            ),
                                                         )
                                                         .child(
                                                             div()
@@ -595,7 +599,11 @@ pub fn open_profile_dialog(
         let edit_id_c = editing_id.clone();
 
         dialog
-            .title(if is_edit { "编辑订阅设置" } else { "导入订阅" })
+            .title(if is_edit {
+                "编辑订阅设置"
+            } else {
+                "导入订阅"
+            })
             .width(px(520.))
             .child(
                 v_flex()
@@ -604,13 +612,23 @@ pub fn open_profile_dialog(
                     .child(
                         v_flex()
                             .gap_1p5()
-                            .child(div().text_size(rems(0.8125)).font_semibold().child("配置名称"))
+                            .child(
+                                div()
+                                    .text_size(rems(0.8125))
+                                    .font_semibold()
+                                    .child("配置名称"),
+                            )
                             .child(Input::new(&name_input).h(rems(2.5))),
                     )
                     .child(
                         v_flex()
                             .gap_1p5()
-                            .child(div().text_size(rems(0.8125)).font_semibold().child("订阅链接"))
+                            .child(
+                                div()
+                                    .text_size(rems(0.8125))
+                                    .font_semibold()
+                                    .child("订阅链接"),
+                            )
                             .child(Input::new(&url_input).h(rems(2.5))),
                     )
                     .child(
@@ -666,7 +684,11 @@ pub fn open_profile_dialog(
                         Button::new("profile-dialog-submit")
                             .primary()
                             .px_4()
-                            .label(if is_edit { "保存设置" } else { "导入订阅" })
+                            .label(if is_edit {
+                                "保存设置"
+                            } else {
+                                "导入订阅"
+                            })
                             .on_click(move |_, window, cx| {
                                 let (name, url, hours_res) = {
                                     let s = ds_submit.read(cx);
@@ -681,8 +703,7 @@ pub fn open_profile_dialog(
                                 {
                                     ds_submit.update(cx, |s, cx| {
                                         s.error = Some(
-                                            "请输入有效的 http:// 或 https:// 订阅链接"
-                                                .to_string(),
+                                            "请输入有效的 http:// 或 https:// 订阅链接".to_string(),
                                         );
                                         cx.notify();
                                     });

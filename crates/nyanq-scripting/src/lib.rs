@@ -149,8 +149,13 @@ async function main(config) {
                 "",
             )
             .unwrap();
-        repo.set_bindings(&s2.id, false, &["p1".to_string()], &["p1".to_string(), "p2".to_string()])
-            .unwrap();
+        repo.set_bindings(
+            &s2.id,
+            false,
+            &["p1".to_string()],
+            &["p1".to_string(), "p2".to_string()],
+        )
+        .unwrap();
 
         let steps_p1 = repo.resolve_steps("p1");
         assert_eq!(steps_p1.len(), 2);

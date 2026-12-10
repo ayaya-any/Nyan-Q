@@ -233,14 +233,22 @@ mod tests {
         assert_eq!(std::fs::read(&catalog).unwrap(), original);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         let saved = store.save_config_content(&profile.id, edited).unwrap();
-        assert_eq!(ProfileStore::open(dir.path()).read_config_content(&profile.id).unwrap(), edited);
+        assert_eq!(
+            ProfileStore::open(dir.path())
+                .read_config_content(&profile.id)
+                .unwrap(),
+            edited
+        );
         assert!(!store.profile_path(&profile).exists());
         store
             .apply_remote_download(&profile.id, downloaded.as_bytes(), Some(usage))
             .unwrap();
         let reopened = ProfileStore::open(dir.path());
         assert_eq!(reopened.active_id(), profile.id);
-        assert_eq!(reopened.read_config_content(&profile.id).unwrap(), downloaded);
+        assert_eq!(
+            reopened.read_config_content(&profile.id).unwrap(),
+            downloaded
+        );
         assert_eq!(reopened.find(&profile.id).unwrap().total, 100);
         assert!(!store.profile_path(&saved).exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -288,7 +296,16 @@ child:
         assert_eq!(child.get("c").unwrap().as_bool(), Some(true));
         let dumped = doc.dump(2);
         let reparsed = YamlDocument::parse(&dumped).unwrap();
-        assert_eq!(reparsed.root.get("child").unwrap().get("b").unwrap().as_str(), Some("0123"));
+        assert_eq!(
+            reparsed
+                .root
+                .get("child")
+                .unwrap()
+                .get("b")
+                .unwrap()
+                .as_str(),
+            Some("0123")
+        );
     }
 
     #[test]
@@ -355,7 +372,8 @@ rules:
         let dir = tempfile::tempdir().unwrap();
         let mut store = ProfileStore::open(dir.path());
         let yaml = b"mixed-port: 7890\nproxies: []\nrules:\n  - MATCH,DIRECT\n";
-        let ui = parse_subscription_userinfo("upload=100; download=200; total=1000; expire=1900000000");
+        let ui =
+            parse_subscription_userinfo("upload=100; download=200; total=1000; expire=1900000000");
         assert_eq!(ui.upload, 100);
         assert_eq!(ui.download, 200);
         assert_eq!(ui.total, 1000);
@@ -366,7 +384,14 @@ rules:
         );
 
         let p = store
-            .import_raw_content("Sub", yaml, ProfileKind::Remote, "https://example.com/sub", 24, Some(ui))
+            .import_raw_content(
+                "Sub",
+                yaml,
+                ProfileKind::Remote,
+                "https://example.com/sub",
+                24,
+                Some(ui),
+            )
             .unwrap();
         assert!(p.active);
         let p2 = store

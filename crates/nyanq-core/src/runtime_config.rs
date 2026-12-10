@@ -82,7 +82,11 @@ impl RuntimeConfig {
         out.push_str(&format!("allow-lan: {}\n", bool_str(settings.allow_lan)));
         out.push_str(&format!(
             "bind-address: {}\n",
-            if settings.allow_lan { "\"*\"" } else { "127.0.0.1" }
+            if settings.allow_lan {
+                "\"*\""
+            } else {
+                "127.0.0.1"
+            }
         ));
         out.push_str(&format!("mode: {}\n", settings.mode));
         out.push_str(&format!("log-level: {}\n", settings.log_level));
@@ -217,7 +221,9 @@ fn build_tun_and_dns(
                     }
                 }
             } else if !existing.is_null() {
-                warnings.push("源配置中的 tun.dns-hijack 不是列表，已使用默认 DNS 劫持设置".to_string());
+                warnings.push(
+                    "源配置中的 tun.dns-hijack 不是列表，已使用默认 DNS 劫持设置".to_string(),
+                );
             }
         }
         managed_tun.push((
@@ -270,7 +276,9 @@ fn inspect_dns_state(root: &YamlNode, warnings: &mut Vec<String>) -> Result<DnsS
         return Ok(DnsState::Absent);
     };
     let Some(entries) = dns_node.as_mapping() else {
-        warnings.push("订阅中的 dns 配置格式不是映射，TUN 将不劫持 DNS，域名规则可能不生效".to_string());
+        warnings.push(
+            "订阅中的 dns 配置格式不是映射，TUN 将不劫持 DNS，域名规则可能不生效".to_string(),
+        );
         return Ok(DnsState::Disabled);
     };
     let enable_node = entries.iter().find(|(k, _)| k == "enable").map(|(_, v)| v);
@@ -286,13 +294,21 @@ fn inspect_dns_state(root: &YamlNode, warnings: &mut Vec<String>) -> Result<DnsS
         return Ok(DnsState::Disabled);
     }
 
-    let Some(ns_node) = entries.iter().find(|(k, _)| k == "nameserver").map(|(_, v)| v) else {
+    let Some(ns_node) = entries
+        .iter()
+        .find(|(k, _)| k == "nameserver")
+        .map(|(_, v)| v)
+    else {
         return Err("订阅启用了 dns，但缺少 dns.nameserver 列表".to_string());
     };
     let Some(ns_seq) = ns_node.as_sequence() else {
         return Err("dns.nameserver 必须为非空列表".to_string());
     };
-    if ns_seq.is_empty() || ns_seq.iter().any(|item| !item.is_scalar() || item.is_null()) {
+    if ns_seq.is_empty()
+        || ns_seq
+            .iter()
+            .any(|item| !item.is_scalar() || item.is_null())
+    {
         return Err("dns.nameserver 必须为非空字符串列表".to_string());
     }
     Ok(DnsState::Enabled)
@@ -380,9 +396,8 @@ fn collect_prefixes(
                 return Err(format!("tun.{key_name} 中存在非文本条目"));
             };
             let trimmed = raw.trim();
-            let ip_kind = validate_ip_cidr(trimmed).ok_or_else(|| {
-                format!("tun.{key_name} 包含无效的 IP/CIDR：“{trimmed}”")
-            })?;
+            let ip_kind = validate_ip_cidr(trimmed)
+                .ok_or_else(|| format!("tun.{key_name} 包含无效的 IP/CIDR：“{trimmed}”"))?;
             if ip_kind == IpKind::V6 {
                 saw_ipv6 = true;
             }

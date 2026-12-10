@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 <#
 .SYNOPSIS
     Builds, tests and packages Nyan-Q (Rust + GPUI Kit) for Windows x64.
@@ -13,6 +13,7 @@
 param(
     [string]$TargetDir = "",
     [switch]$SkipTests,
+    [switch]$SkipInstallerVerify,
     [switch]$Installer
 )
 
@@ -56,6 +57,16 @@ Push-Location $Root
 try {
     if (-not $SkipTests) {
         Write-Host ""
+        Write-Host "== Nyan-Q / format ==" -ForegroundColor Cyan
+        & cargo fmt --all -- --check
+        if ($LASTEXITCODE -ne 0) { throw "Cargo formatting check failed." }
+
+        Write-Host ""
+        Write-Host "== Nyan-Q / clippy ==" -ForegroundColor Cyan
+        & cargo clippy --workspace --all-targets --locked -- -D warnings
+        if ($LASTEXITCODE -ne 0) { throw "Cargo Clippy failed." }
+
+        Write-Host ""
         Write-Host "== Nyan-Q / test ==" -ForegroundColor Cyan
         & cargo test --workspace --locked
         if ($LASTEXITCODE -ne 0) { throw "Cargo workspace tests failed." }
@@ -73,8 +84,10 @@ finally {
 $ReleaseDir = Join-Path $TargetDir "release"
 $BuildApp = Join-Path $ReleaseDir "Nyan-Q.exe"
 $BuildService = Join-Path $ReleaseDir "nyanq-service.exe"
+$BuildMigrate = Join-Path $ReleaseDir "nyanq-migrate.exe"
 if (-not (Test-Path -LiteralPath $BuildApp)) { throw "Build output not found: $BuildApp" }
 if (-not (Test-Path -LiteralPath $BuildService)) { throw "Build output not found: $BuildService" }
+if (-not (Test-Path -LiteralPath $BuildMigrate)) { throw "Build output not found: $BuildMigrate" }
 
 Write-Host ""
 Write-Host "== Nyan-Q / package ==" -ForegroundColor Cyan
@@ -87,6 +100,7 @@ New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 Copy-Item -LiteralPath $BuildApp -Destination (Join-Path $OutDir "Nyan-Q.exe") -Force
 Copy-Item -LiteralPath $BuildService -Destination (Join-Path $OutDir "nyanq-service.exe") -Force
+Copy-Item -LiteralPath $BuildMigrate -Destination (Join-Path $OutDir "nyanq-migrate.exe") -Force
 Copy-Item -LiteralPath (Join-Path $Root "third_party\mihomo\mihomo.exe") -Destination $OutDir -Force
 Copy-Item -LiteralPath (Join-Path $Root "third_party\mihomo\wintun.dll") -Destination $OutDir -Force
 Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination $OutDir -Force
@@ -191,6 +205,24 @@ if ($Installer) {
                     wait = $true
                     success_exit_codes = @(0, 1638, 3010)
                 }
+            },
+            [ordered]@{
+                name = "迁移 Nyan-Q 0.2.x 配置与数据"
+                enabled = $true
+                condition = [ordered]@{
+                    kind = "file"
+                    path = "%LOCALAPPDATA%\Nyan-Q\migration-0.3.0.complete"
+                    operator = "exists"
+                    expected_version = ""
+                }
+                action = [ordered]@{
+                    kind = "run_command"
+                    program = "%INSTALL_DIR%\nyanq-migrate.exe"
+                    args = "--quiet"
+                    elevate = $false
+                    wait = $true
+                    success_exit_codes = @(0)
+                }
             }
         )
     }
@@ -210,26 +242,32 @@ if ($Installer) {
         throw "Nyan Setup packaging failed (exit $($packProcess.ExitCode))."
     }
 
-    $verifyDir = Join-Path $env:TEMP ("nyan-q-installer-verify-" + [guid]::NewGuid().ToString("N"))
-    try {
-        $verifyProcess = Start-Process -FilePath $SetupPath `
-            -ArgumentList @("--extract-to", "`"$verifyDir`"") `
-            -WindowStyle Hidden -Wait -PassThru
-        if ($verifyProcess.ExitCode -ne 0 -or
-            -not (Test-Path (Join-Path $verifyDir "Nyan-Q.exe"))) {
-            throw "Nyan Setup self-extract verification failed (exit $($verifyProcess.ExitCode))."
+    if ($SkipInstallerVerify) {
+        Write-Host "Skipping installer self-extract verification." -ForegroundColor Yellow
+    }
+    else {
+        $verifyDir = Join-Path $env:TEMP ("nyan-q-installer-verify-" + [guid]::NewGuid().ToString("N"))
+        try {
+            $verifyProcess = Start-Process -FilePath $SetupPath `
+                -ArgumentList @("--extract-to", "`"$verifyDir`"") `
+                -WindowStyle Hidden -Wait -PassThru
+            if ($verifyProcess.ExitCode -ne 0 -or
+                -not (Test-Path (Join-Path $verifyDir "Nyan-Q.exe")) -or
+                -not (Test-Path (Join-Path $verifyDir "nyanq-migrate.exe"))) {
+                throw "Nyan Setup self-extract verification failed (exit $($verifyProcess.ExitCode))."
+            }
+        }
+        finally {
+            if (Test-Path -LiteralPath $verifyDir) {
+                Remove-Item -LiteralPath $verifyDir -Recurse -Force
+            }
         }
     }
-    finally {
-        if (Test-Path -LiteralPath $verifyDir) {
-            Remove-Item -LiteralPath $verifyDir -Recurse -Force
-        }
-        if (Test-Path -LiteralPath $SetupPayload) {
-            Remove-Item -LiteralPath $SetupPayload -Recurse -Force
-        }
-        if (Test-Path -LiteralPath $SetupConfig) {
-            Remove-Item -LiteralPath $SetupConfig -Force
-        }
+    if (Test-Path -LiteralPath $SetupPayload) {
+        Remove-Item -LiteralPath $SetupPayload -Recurse -Force
+    }
+    if (Test-Path -LiteralPath $SetupConfig) {
+        Remove-Item -LiteralPath $SetupConfig -Force
     }
 
     $setupSizeMb = [math]::Round((Get-Item -LiteralPath $SetupPath).Length / 1MB, 1)

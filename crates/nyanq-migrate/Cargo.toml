@@ -1,0 +1,23 @@
+[package]
+name = "nyanq-migrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "nyanq_migrate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nyanq-migrate"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+nyanq-core.workspace = true
+nyanq-scripting.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

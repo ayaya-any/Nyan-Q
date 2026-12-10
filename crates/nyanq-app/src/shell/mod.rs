@@ -229,54 +229,54 @@ impl MainWindow {
             this.sync_tray(app.read(cx));
             cx.notify();
         }));
-        subs.push(cx.subscribe(&app, |this, _, ev: &AppEvent, cx| {
-            match ev {
-                AppEvent::Notify { level, message } => {
-                    this.pending_notifications.push((*level, message.clone()));
-                    cx.notify();
-                }
-                AppEvent::ThemeChanged(mode) => {
-                    apply_app_theme(mode, None, cx);
-                }
-                AppEvent::UpdateAvailable(info) => {
-                    if this.editor.is_none() {
-                        this.pending_update_dialog = Some(info.clone());
-                        cx.notify();
-                    }
-                }
-                AppEvent::ScriptRemoteUpdated {
-                    script_name,
-                    before_sha,
-                    after_sha,
-                    before_code,
-                    after_code,
-                } => {
-                    this.pending_script_diff = Some(PendingScriptDiff {
-                        script_name: script_name.clone(),
-                        before_sha: before_sha.clone(),
-                        after_sha: after_sha.clone(),
-                        before_code: before_code.clone(),
-                        after_code: after_code.clone(),
-                    });
-                    cx.notify();
-                }
-                AppEvent::RequestOpenEditorConfig(pid) => {
-                    this.pending_editor = Some(PendingEditor::Config(pid.clone()));
-                    cx.notify();
-                }
-                AppEvent::RequestOpenEditorScript(sid) => {
-                    this.pending_editor = Some(PendingEditor::Script(sid.clone()));
+        subs.push(cx.subscribe(&app, |this, _, ev: &AppEvent, cx| match ev {
+            AppEvent::Notify { level, message } => {
+                this.pending_notifications.push((*level, message.clone()));
+                cx.notify();
+            }
+            AppEvent::ThemeChanged(mode) => {
+                apply_app_theme(mode, None, cx);
+            }
+            AppEvent::UpdateAvailable(info) => {
+                if this.editor.is_none() {
+                    this.pending_update_dialog = Some(info.clone());
                     cx.notify();
                 }
             }
+            AppEvent::ScriptRemoteUpdated {
+                script_name,
+                before_sha,
+                after_sha,
+                before_code,
+                after_code,
+            } => {
+                this.pending_script_diff = Some(PendingScriptDiff {
+                    script_name: script_name.clone(),
+                    before_sha: before_sha.clone(),
+                    after_sha: after_sha.clone(),
+                    before_code: before_code.clone(),
+                    after_code: after_code.clone(),
+                });
+                cx.notify();
+            }
+            AppEvent::RequestOpenEditorConfig(pid) => {
+                this.pending_editor = Some(PendingEditor::Config(pid.clone()));
+                cx.notify();
+            }
+            AppEvent::RequestOpenEditorScript(sid) => {
+                this.pending_editor = Some(PendingEditor::Script(sid.clone()));
+                cx.notify();
+            }
         }));
-        subs.push(cx.subscribe(&dashboard, |this, _, ev: &DashboardEvent, cx| {
-            let DashboardEvent::Navigate(page) = *ev;
-            this.active_page = page;
-            cx.notify();
-        }));
-        subs.push(cx.subscribe(&profiles, |this, _, ev: &ProfilesEvent, cx| {
-            match ev {
+        subs.push(
+            cx.subscribe(&dashboard, |this, _, ev: &DashboardEvent, cx| {
+                let DashboardEvent::Navigate(page) = *ev;
+                this.active_page = page;
+                cx.notify();
+            }),
+        );
+        subs.push(
+            cx.subscribe(&profiles, |this, _, ev: &ProfilesEvent, cx| match ev {
                 ProfilesEvent::OpenConfigEditor(pid) => {
                     this.pending_editor = Some(PendingEditor::Config(pid.clone()));
                     cx.notify();
@@ -285,8 +285,8 @@ impl MainWindow {
                     this.pending_editor = Some(PendingEditor::Script(sid.clone()));
                     cx.notify();
                 }
-            }
-        }));
+            }),
+        );
         subs.push(cx.subscribe(&scripts, |this, _, ev: &ScriptsEvent, cx| {
             let ScriptsEvent::OpenScriptEditor(sid) = ev;
             this.pending_editor = Some(PendingEditor::Script(sid.clone()));
@@ -296,7 +296,8 @@ impl MainWindow {
         // Track window foreground / background visibility for power-saving polling
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             let active = !this.hidden_to_tray && window.is_window_active();
-            this.app.update(cx, |s, cx| s.set_window_visible(active, cx));
+            this.app
+                .update(cx, |s, cx| s.set_window_visible(active, cx));
         }));
 
         // Intercept OS window close button (X / Alt+F4): close-to-tray or unsaved guard + clean shutdown
@@ -345,20 +346,22 @@ impl MainWindow {
         };
 
         // 100ms polling loop for Windows system tray menu clicks + single-instance wake pipe
-        let tray_task = cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            let alive = cx
-                .update(|window, cx| {
-                    this.update(cx, |view, cx| {
-                        view.poll_external_events(window, cx);
+        let tray_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let alive = cx
+                    .update(|window, cx| {
+                        this.update(cx, |view, cx| {
+                            view.poll_external_events(window, cx);
+                        })
+                        .is_ok()
                     })
-                    .is_ok()
-                })
-                .unwrap_or(false);
-            if !alive {
-                break;
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
             }
         });
 
@@ -430,7 +433,12 @@ impl MainWindow {
         }
     }
 
-    fn handle_tray_action(&mut self, action: TrayAction, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_tray_action(
+        &mut self,
+        action: TrayAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             TrayAction::ShowWindow => self.show_main_window(window, cx),
             #[cfg(windows)]
@@ -546,7 +554,12 @@ impl MainWindow {
         self.app.update(cx, |s, cx| s.request_quit(None, cx));
     }
 
-    fn open_config_editor(&mut self, profile_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_config_editor(
+        &mut self,
+        profile_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.new(|cx| ConfigEditorView::new(self.app.clone(), profile_id, window, cx));
         let sub = cx.subscribe(&view, |this, _, _: &EditorEvent, cx| {
             this.editor = None;
@@ -558,7 +571,12 @@ impl MainWindow {
         cx.notify();
     }
 
-    fn open_script_editor(&mut self, script_id: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_script_editor(
+        &mut self,
+        script_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let view = cx.new(|cx| ScriptEditorView::new(self.app.clone(), script_id, window, cx));
         let sub = cx.subscribe(&view, |this, _, _: &EditorEvent, cx| {
             this.editor = None;
@@ -685,9 +703,8 @@ impl MainWindow {
                         .font_semibold()
                 })
                 .when(!active, |el| {
-                    el.text_color(p.on_surface_variant).hover(move |s| {
-                        s.bg(p.surface_container_high).text_color(p.on_surface)
-                    })
+                    el.text_color(p.on_surface_variant)
+                        .hover(move |s| s.bg(p.surface_container_high).text_color(p.on_surface))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.active_page = page;
@@ -994,16 +1011,15 @@ impl Render for MainWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestDataDir;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
-    use nyanq_core::paths::AppPaths;
 
     #[gpui_kit::test]
     async fn tray_and_shortcut_quit_keep_unsaved_yaml_and_script_on_cancel(
         cx: &mut TestAppContext,
     ) {
-        let directory = tempfile::tempdir().unwrap();
-        AppPaths::set_data_dir_override(directory.path());
+        let _directory = TestDataDir::new();
         cx.update(|cx| crate::init_nyanq("dark", cx));
         let app = cx.new(|cx| AppState::new(true, false, cx));
         let app_for_window = app.clone();
@@ -1081,6 +1097,5 @@ mod tests {
                 .unwrap();
             }
         }
-        AppPaths::clear_data_dir_override();
     }
 }

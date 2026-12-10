@@ -206,6 +206,24 @@ fn mouse_action(event: TrayIconEvent) -> Option<TrayAction> {
     }
 }
 
+fn system_tray_icon_px() -> u32 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        if cx >= 16 {
+            return cx as u32;
+        }
+    }
+    32
+}
+
+fn load_tray_icon(status: TrayStatus) -> Result<Icon, String> {
+    let size = system_tray_icon_px();
+    let (rgba, w, h) = tray_icon_rgba(status, size)?;
+    Icon::from_rgba(rgba, w, h).map_err(|e| format!("构造托盘图标失败：{e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,22 +266,4 @@ mod tests {
             Some(TrayAction::OpenMenu { x: 0, y: 0 }),
         );
     }
-}
-
-fn system_tray_icon_px() -> u32 {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
-        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        if cx >= 16 {
-            return cx as u32;
-        }
-    }
-    32
-}
-
-fn load_tray_icon(status: TrayStatus) -> Result<Icon, String> {
-    let size = system_tray_icon_px();
-    let (rgba, w, h) = tray_icon_rgba(status, size)?;
-    Icon::from_rgba(rgba, w, h).map_err(|e| format!("构造托盘图标失败：{e}"))
 }

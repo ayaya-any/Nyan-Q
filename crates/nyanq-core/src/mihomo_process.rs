@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 pub fn strip_ansi(line: &str) -> String {
     static ANSI_RE: OnceLock<Regex> = OnceLock::new();
-    let re = ANSI_RE
-        .get_or_init(|| Regex::new(r"\x1B\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI regex"));
+    let re =
+        ANSI_RE.get_or_init(|| Regex::new(r"\x1B\[[0-9;?]*[ -/]*[@-~]").expect("valid ANSI regex"));
     re.replace_all(line, "").into_owned()
 }
 
@@ -135,131 +135,6 @@ impl ServiceRun {
     }
 }
 
-#[cfg(test)]
-mod service_run_tests {
-    use super::*;
-
-    #[test]
-    fn a_lost_start_response_only_adopts_the_matching_service_instance() {
-        let request = ServiceRun::Tracked("this-start".to_string());
-        let mut status = ServiceStatus {
-            running: true,
-            pid: 42,
-            start_id: Some("other-start".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            request.observe(&status, || panic!("tracked starts use the Helper identity")),
-            StartObservation::Absent
-        );
-        status.start_id = Some("this-start".into());
-        assert_eq!(
-            request.observe(&status, || panic!("tracked starts use the Helper identity")),
-            StartObservation::Owned
-        );
-        status.running = false;
-        assert_eq!(request.observe(&status, || false), StartObservation::Absent);
-    }
-
-    #[test]
-    fn a_legacy_helper_requires_a_new_pid_and_the_expected_controller() {
-        let request = ServiceRun::Legacy {
-            previous_pid: 21,
-            acknowledged: false,
-        };
-        let mut status = ServiceStatus {
-            running: true,
-            pid: 21,
-            ..Default::default()
-        };
-        assert_eq!(request.observe(&status, || true), StartObservation::Absent);
-        status.pid = 42;
-        assert_eq!(
-            request.observe(&status, || false),
-            StartObservation::Unverified
-        );
-        assert_eq!(request.observe(&status, || true), StartObservation::Owned);
-    }
-
-    #[test]
-    fn lost_stop_response_is_recovered_from_the_helpers_current_instance() {
-        let run = ServiceRun::Tracked("start-a".into());
-        let after_stop = ServiceStatus {
-            tracks_starts: true,
-            ..Default::default()
-        };
-        let lost = || Err("read timed out".into());
-        assert_eq!(
-            run.confirm_stop(
-                lost(),
-                || Ok(after_stop),
-                || panic!("Helper confirmed stop"),
-                || panic!("stopped core has no controller")
-            ),
-            CoreStopOutcome::Stopped,
-        );
-
-        let foreign = ServiceStatus {
-            running: true,
-            tracks_starts: true,
-            start_id: Some("start-b".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            run.confirm_stop(
-                lost(),
-                || Ok(foreign),
-                || KernelHandleState::Unknown,
-                || panic!("foreign controller must not be accepted")
-            ),
-            CoreStopOutcome::Stopped,
-        );
-
-        let owned = ServiceStatus {
-            running: true,
-            tracks_starts: true,
-            start_id: Some("start-a".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            run.confirm_stop(
-                lost(),
-                || Ok(owned.clone()),
-                || KernelHandleState::Unknown,
-                || false
-            ),
-            CoreStopOutcome::Unconfirmed
-        );
-        assert_eq!(
-            run.confirm_stop(lost(), || Ok(owned), || KernelHandleState::Unknown, || true),
-            CoreStopOutcome::StillRunning
-        );
-    }
-
-    #[test]
-    fn an_unreachable_helper_never_reuses_cached_liveness_after_stop() {
-        let run = ServiceRun::Tracked("start-a".into());
-        assert_eq!(
-            run.confirm_stop(
-                Err("stop response lost".into()),
-                || Err("status unavailable".into()),
-                || KernelHandleState::Running,
-                || true
-            ),
-            CoreStopOutcome::Unconfirmed,
-        );
-        assert_eq!(
-            run.confirm_stop(
-                Err("stop response lost".into()),
-                || Err("status unavailable".into()),
-                || KernelHandleState::Exited,
-                || false
-            ),
-            CoreStopOutcome::Stopped,
-        );
-    }
-}
-
 impl Default for MihomoProcess {
     fn default() -> Self {
         Self::new()
@@ -314,7 +189,11 @@ impl MihomoProcess {
     }
 
     pub fn has_pending_service_start(&self) -> bool {
-        !self.is_running() && self.inner.lock().is_ok_and(|state| state.service_run.is_some())
+        !self.is_running()
+            && self
+                .inner
+                .lock()
+                .is_ok_and(|state| state.service_run.is_some())
     }
 
     pub fn pid(&self) -> u32 {
@@ -1030,4 +909,129 @@ fn close_handle_if_valid(handle: &mut isize) {
 
 pub fn mihomo_config_path_canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod service_run_tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_start_response_only_adopts_the_matching_service_instance() {
+        let request = ServiceRun::Tracked("this-start".to_string());
+        let mut status = ServiceStatus {
+            running: true,
+            pid: 42,
+            start_id: Some("other-start".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            request.observe(&status, || panic!("tracked starts use the Helper identity")),
+            StartObservation::Absent
+        );
+        status.start_id = Some("this-start".into());
+        assert_eq!(
+            request.observe(&status, || panic!("tracked starts use the Helper identity")),
+            StartObservation::Owned
+        );
+        status.running = false;
+        assert_eq!(request.observe(&status, || false), StartObservation::Absent);
+    }
+
+    #[test]
+    fn a_legacy_helper_requires_a_new_pid_and_the_expected_controller() {
+        let request = ServiceRun::Legacy {
+            previous_pid: 21,
+            acknowledged: false,
+        };
+        let mut status = ServiceStatus {
+            running: true,
+            pid: 21,
+            ..Default::default()
+        };
+        assert_eq!(request.observe(&status, || true), StartObservation::Absent);
+        status.pid = 42;
+        assert_eq!(
+            request.observe(&status, || false),
+            StartObservation::Unverified
+        );
+        assert_eq!(request.observe(&status, || true), StartObservation::Owned);
+    }
+
+    #[test]
+    fn lost_stop_response_is_recovered_from_the_helpers_current_instance() {
+        let run = ServiceRun::Tracked("start-a".into());
+        let after_stop = ServiceStatus {
+            tracks_starts: true,
+            ..Default::default()
+        };
+        let lost = || Err("read timed out".into());
+        assert_eq!(
+            run.confirm_stop(
+                lost(),
+                || Ok(after_stop),
+                || panic!("Helper confirmed stop"),
+                || panic!("stopped core has no controller")
+            ),
+            CoreStopOutcome::Stopped,
+        );
+
+        let foreign = ServiceStatus {
+            running: true,
+            tracks_starts: true,
+            start_id: Some("start-b".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run.confirm_stop(
+                lost(),
+                || Ok(foreign),
+                || KernelHandleState::Unknown,
+                || panic!("foreign controller must not be accepted")
+            ),
+            CoreStopOutcome::Stopped,
+        );
+
+        let owned = ServiceStatus {
+            running: true,
+            tracks_starts: true,
+            start_id: Some("start-a".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            run.confirm_stop(
+                lost(),
+                || Ok(owned.clone()),
+                || KernelHandleState::Unknown,
+                || false
+            ),
+            CoreStopOutcome::Unconfirmed
+        );
+        assert_eq!(
+            run.confirm_stop(lost(), || Ok(owned), || KernelHandleState::Unknown, || true),
+            CoreStopOutcome::StillRunning
+        );
+    }
+
+    #[test]
+    fn an_unreachable_helper_never_reuses_cached_liveness_after_stop() {
+        let run = ServiceRun::Tracked("start-a".into());
+        assert_eq!(
+            run.confirm_stop(
+                Err("stop response lost".into()),
+                || Err("status unavailable".into()),
+                || KernelHandleState::Running,
+                || true
+            ),
+            CoreStopOutcome::Unconfirmed,
+        );
+        assert_eq!(
+            run.confirm_stop(
+                Err("stop response lost".into()),
+                || Err("status unavailable".into()),
+                || KernelHandleState::Exited,
+                || false
+            ),
+            CoreStopOutcome::Stopped,
+        );
+    }
 }

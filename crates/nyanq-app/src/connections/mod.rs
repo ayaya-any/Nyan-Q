@@ -9,8 +9,8 @@ use gpui_kit::component::button::ButtonVariant;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, StyledExt as _, VirtualListScrollHandle, WindowExt as _, h_flex,
-    v_flex, v_virtual_list,
+    Disableable as _, Sizable as _, StyledExt as _, VirtualListScrollHandle, WindowExt as _,
+    h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,

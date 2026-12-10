@@ -158,7 +158,8 @@ mod tests {
     fn yaml_formatter_preserves_comments_and_is_idempotent() {
         let reg = LanguageRegistry::new();
         let yaml = reg.provider_by_id("yaml").unwrap();
-        let messy = "# comment\nproxies:\n    - name: HK\n      type: ss\n\n\nrules:\n    - MATCH,DIRECT\n";
+        let messy =
+            "# comment\nproxies:\n    - name: HK\n      type: ss\n\n\nrules:\n    - MATCH,DIRECT\n";
         let r1 = yaml.format(messy);
         assert!(r1.ok, "err: {}", r1.error);
         assert!(r1.text.contains("# comment"));

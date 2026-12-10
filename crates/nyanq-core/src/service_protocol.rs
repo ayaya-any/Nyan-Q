@@ -259,7 +259,8 @@ impl ServiceClient {
     }
 
     pub fn ping() -> Result<String, String> {
-        let resp = Self::request_with_retry("ping", 1200, 2, |token| ServiceRequest::Ping { token })?;
+        let resp =
+            Self::request_with_retry("ping", 1200, 2, |token| ServiceRequest::Ping { token })?;
         Ok(resp.version.unwrap_or_default())
     }
 
@@ -362,8 +363,8 @@ impl ServiceClient {
                 }
             };
             let req = build(token);
-            let mut payload = serde_json::to_vec(&req)
-                .map_err(|e| format!("序列化 Helper 请求失败：{e}"))?;
+            let mut payload =
+                serde_json::to_vec(&req).map_err(|e| format!("序列化 Helper 请求失败：{e}"))?;
             payload.push(b'\n');
 
             match send_pipe_roundtrip(&full_pipe_path(), &payload, start + deadline) {
@@ -507,7 +508,12 @@ fn send_pipe_roundtrip(
     payload: &[u8],
     _deadline: Instant,
 ) -> Result<Vec<u8>, (&'static str, String, usize, usize)> {
-    Err(("connect", "unsupported platform".to_string(), payload.len(), 0))
+    Err((
+        "connect",
+        "unsupported platform".to_string(),
+        payload.len(),
+        0,
+    ))
 }
 
 #[cfg(all(test, windows))]
@@ -558,10 +564,7 @@ impl ServiceInstaller {
         {
             let source_exe = AppPaths::exe_dir().join("nyanq-service.exe");
             if !source_exe.is_file() {
-                return Err(format!(
-                    "未找到 Helper 服务程序：{}",
-                    source_exe.display()
-                ));
+                return Err(format!("未找到 Helper 服务程序：{}", source_exe.display()));
             }
             let sid = current_user_sid()?;
             let token = generate_token();
@@ -583,7 +586,10 @@ impl ServiceInstaller {
             if ServiceClient::wait_until_available(10_000) {
                 Ok(())
             } else {
-                Err("Helper 服务安装完成但未能响应，请检查 Windows 服务 NyanQHelperService".to_string())
+                Err(
+                    "Helper 服务安装完成但未能响应，请检查 Windows 服务 NyanQHelperService"
+                        .to_string(),
+                )
             }
         }
         #[cfg(not(windows))]
@@ -614,9 +620,7 @@ impl ServiceInstaller {
 pub fn current_user_sid() -> Result<String, String> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser,
-    };
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
     unsafe {

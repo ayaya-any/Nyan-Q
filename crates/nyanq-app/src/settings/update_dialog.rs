@@ -146,13 +146,11 @@ pub fn open_update_dialog(
                                 .w_full()
                                 .justify_between()
                                 .text_xs()
-                                .child(
-                                    div().text_color(p.on_surface_variant).child(format!(
-                                        "正在下载更新：{} / {}",
-                                        format_bytes(*received),
-                                        format_bytes(*total)
-                                    )),
-                                )
+                                .child(div().text_color(p.on_surface_variant).child(format!(
+                                    "正在下载更新：{} / {}",
+                                    format_bytes(*received),
+                                    format_bytes(*total)
+                                )))
                                 .child(
                                     div()
                                         .font_semibold()
@@ -228,19 +226,16 @@ pub fn open_update_dialog(
                                         cx,
                                     )),
                             )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.on_surface_variant)
-                                    .child(format!(
-                                        "{asset_desc}{}",
-                                        if published.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" · {}", &published[..published.len().min(10)])
-                                        }
-                                    )),
-                            ),
+                            .child(div().text_xs().text_color(p.on_surface_variant).child(
+                                format!(
+                                    "{asset_desc}{}",
+                                    if published.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · {}", &published[..published.len().min(10)])
+                                    }
+                                ),
+                            )),
                     )
                     .child(
                         div()
@@ -270,17 +265,15 @@ pub fn open_update_dialog(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(
-                            div().when(!rel_url.is_empty(), |el| {
-                                let url_c = rel_url.clone();
-                                el.child(
-                                    m3_text_btn("update-release-link", cx)
-                                        .icon(IconName::ExternalLink)
-                                        .label("GitHub 发布页")
-                                        .on_click(move |_, _, cx| cx.open_url(&url_c)),
-                                )
-                            }),
-                        )
+                        .child(div().when(!rel_url.is_empty(), |el| {
+                            let url_c = rel_url.clone();
+                            el.child(
+                                m3_text_btn("update-release-link", cx)
+                                    .icon(IconName::ExternalLink)
+                                    .label("GitHub 发布页")
+                                    .on_click(move |_, _, cx| cx.open_url(&url_c)),
+                            )
+                        }))
                         .child(
                             h_flex()
                                 .items_center()

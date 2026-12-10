@@ -99,7 +99,9 @@ impl ScriptEngine {
                         msg: String,
                         stack: String,
                         logs: Vec<ConsoleLogLine>| {
-            let (line, col) = extract_line_col(&stack).or_else(|| extract_line_col(&msg)).unzip();
+            let (line, col) = extract_line_col(&stack)
+                .or_else(|| extract_line_col(&msg))
+                .unzip();
             ScriptRunResult {
                 status,
                 config: None,
@@ -207,130 +209,127 @@ impl ScriptEngine {
             .collect();
         let file_label = format!("<script:{safe_name}>");
 
-        let exec_outcome = ctx.with(|ctx| -> Result<YamlNode, (ScriptRunStatus, String, String, String)> {
-            // Disable blocking & module loading on raw runtime
-            unsafe {
-                let raw_rt = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
-                qjs::JS_SetCanBlock(raw_rt, false);
-                qjs::JS_SetModuleLoaderFunc(
-                    raw_rt,
-                    None,
-                    Some(reject_module_loader),
-                    std::ptr::null_mut(),
-                );
-            }
+        let exec_outcome = ctx.with(
+            |ctx| -> Result<YamlNode, (ScriptRunStatus, String, String, String)> {
+                // Disable blocking & module loading on raw runtime
+                unsafe {
+                    let raw_rt = qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+                    qjs::JS_SetCanBlock(raw_rt, false);
+                    qjs::JS_SetModuleLoaderFunc(
+                        raw_rt,
+                        None,
+                        Some(reject_module_loader),
+                        std::ptr::null_mut(),
+                    );
+                }
 
-            // Inject safe `console`
-            if let Err(e) = install_console(&ctx, log_state.clone()) {
-                return Err((
-                    ScriptRunStatus::Failed,
-                    "RuntimeError".to_string(),
-                    format!("初始化 console 失败：{e}"),
-                    String::new(),
-                ));
-            }
+                // Inject safe `console`
+                if let Err(e) = install_console(&ctx, log_state.clone()) {
+                    return Err((
+                        ScriptRunStatus::Failed,
+                        "RuntimeError".to_string(),
+                        format!("初始化 console 失败：{e}"),
+                        String::new(),
+                    ));
+                }
 
-            // Evaluate script globally
-            let eval_res = eval_global_with_filename(&ctx, source, &file_label);
-            if let Err(caught) = eval_res {
-                return Err(classify_error(
-                    caught,
-                    &cancel_flag,
-                    &timed_out,
-                    false,
-                ));
-            }
+                // Evaluate script globally
+                let eval_res = eval_global_with_filename(&ctx, source, &file_label);
+                if let Err(caught) = eval_res {
+                    return Err(classify_error(caught, &cancel_flag, &timed_out, false));
+                }
 
-            // Look up `main`
-            let main_val: Value = match ctx.eval::<Value, _>("main").catch(&ctx) {
-                Ok(v) => v,
-                Err(_) => {
+                // Look up `main`
+                let main_val: Value = match ctx.eval::<Value, _>("main").catch(&ctx) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return Err((
+                            ScriptRunStatus::Failed,
+                            "TypeError".to_string(),
+                            "脚本未定义 main(config, profileName) 入口函数".to_string(),
+                            String::new(),
+                        ));
+                    }
+                };
+                let Some(main_fn) = main_val.as_function() else {
                     return Err((
                         ScriptRunStatus::Failed,
                         "TypeError".to_string(),
-                        "脚本未定义 main(config, profileName) 入口函数".to_string(),
+                        "main 必须是一个函数：function main(config, profileName)".to_string(),
                         String::new(),
                     ));
-                }
-            };
-            let Some(main_fn) = main_val.as_function() else {
-                return Err((
-                    ScriptRunStatus::Failed,
-                    "TypeError".to_string(),
-                    "main 必须是一个函数：function main(config, profileName)".to_string(),
-                    String::new(),
-                ));
-            };
+                };
 
-            // Convert YAML config -> JS value
-            let js_config = match yaml_to_js(&ctx, config, 0) {
-                Ok(v) => v,
-                Err(msg) => {
-                    return Err((
-                        ScriptRunStatus::Failed,
+                // Convert YAML config -> JS value
+                let js_config = match yaml_to_js(&ctx, config, 0) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return Err((
+                            ScriptRunStatus::Failed,
+                            "RangeError".to_string(),
+                            msg,
+                            String::new(),
+                        ));
+                    }
+                };
+
+                // Call main(config, profileName)
+                let ret_val: Value = match main_fn
+                    .call::<_, Value>((js_config, profile_name))
+                    .catch(&ctx)
+                {
+                    Ok(v) => v,
+                    Err(caught) => {
+                        return Err(classify_error(caught, &cancel_flag, &timed_out, false));
+                    }
+                };
+
+                // Resolve Promise if async main
+                let resolved_val = if let Some(promise) = ret_val.as_promise() {
+                    resolve_promise_sync(&rt, &ctx, promise, &cancel_flag, &timed_out, deadline)?
+                } else {
+                    ret_val
+                };
+
+                // Convert JS return value -> YamlNode with strict whitelist & bomb limits
+                let mut conv_ctx = ConvertCtx {
+                    nodes: 0,
+                    bytes: 0,
+                    max_bytes: max_config_bytes,
+                    ancestors: HashSet::new(),
+                    cancel: &cancel_flag,
+                    timed_out: &timed_out,
+                    deadline,
+                };
+                match js_to_yaml_root(&ctx, &resolved_val, &mut conv_ctx) {
+                    Ok(node) => Ok(node),
+                    Err(ConvertError::Canceled) => Err((
+                        ScriptRunStatus::Canceled,
+                        "CancelError".to_string(),
+                        "脚本执行已取消".to_string(),
+                        String::new(),
+                    )),
+                    Err(ConvertError::TimedOut) => Err((
+                        ScriptRunStatus::TimedOut,
+                        "TimeoutError".to_string(),
+                        format!("脚本执行超过 {timeout_ms} ms 限制"),
+                        String::new(),
+                    )),
+                    Err(ConvertError::LimitExceeded(msg)) => Err((
+                        ScriptRunStatus::MemoryExceeded,
                         "RangeError".to_string(),
                         msg,
                         String::new(),
-                    ));
+                    )),
+                    Err(ConvertError::InvalidValue(msg)) => Err((
+                        ScriptRunStatus::Failed,
+                        "TypeError".to_string(),
+                        msg,
+                        String::new(),
+                    )),
                 }
-            };
-
-            // Call main(config, profileName)
-            let ret_val: Value = match main_fn
-                .call::<_, Value>((js_config, profile_name))
-                .catch(&ctx)
-            {
-                Ok(v) => v,
-                Err(caught) => {
-                    return Err(classify_error(caught, &cancel_flag, &timed_out, false));
-                }
-            };
-
-            // Resolve Promise if async main
-            let resolved_val = if let Some(promise) = ret_val.as_promise() {
-                resolve_promise_sync(&rt, &ctx, promise, &cancel_flag, &timed_out, deadline)?
-            } else {
-                ret_val
-            };
-
-            // Convert JS return value -> YamlNode with strict whitelist & bomb limits
-            let mut conv_ctx = ConvertCtx {
-                nodes: 0,
-                bytes: 0,
-                max_bytes: max_config_bytes,
-                ancestors: HashSet::new(),
-                cancel: &cancel_flag,
-                timed_out: &timed_out,
-                deadline,
-            };
-            match js_to_yaml_root(&ctx, &resolved_val, &mut conv_ctx) {
-                Ok(node) => Ok(node),
-                Err(ConvertError::Canceled) => Err((
-                    ScriptRunStatus::Canceled,
-                    "CancelError".to_string(),
-                    "脚本执行已取消".to_string(),
-                    String::new(),
-                )),
-                Err(ConvertError::TimedOut) => Err((
-                    ScriptRunStatus::TimedOut,
-                    "TimeoutError".to_string(),
-                    format!("脚本执行超过 {timeout_ms} ms 限制"),
-                    String::new(),
-                )),
-                Err(ConvertError::LimitExceeded(msg)) => Err((
-                    ScriptRunStatus::MemoryExceeded,
-                    "RangeError".to_string(),
-                    msg,
-                    String::new(),
-                )),
-                Err(ConvertError::InvalidValue(msg)) => Err((
-                    ScriptRunStatus::Failed,
-                    "TypeError".to_string(),
-                    msg,
-                    String::new(),
-                )),
-            }
-        });
+            },
+        );
 
         let logs = log_state
             .lock()
@@ -558,16 +557,19 @@ fn install_console<'js>(ctx: &Ctx<'js>, buf: Arc<Mutex<ConsoleBuffer>>) -> rquic
         ("trace", ScriptLogLevel::Debug),
     ] {
         let buf_c = buf.clone();
-        let func = Function::new(ctx.clone(), move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
-            let mut parts = Vec::with_capacity(args.0.len());
-            for val in &args.0 {
-                parts.push(format_console_arg(&ctx, val)?);
-            }
-            if let Ok(mut g) = buf_c.lock() {
-                g.push(level, parts.join(" "));
-            }
-            Ok(())
-        })?;
+        let func = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
+                let mut parts = Vec::with_capacity(args.0.len());
+                for val in &args.0 {
+                    parts.push(format_console_arg(&ctx, val)?);
+                }
+                if let Ok(mut g) = buf_c.lock() {
+                    g.push(level, parts.join(" "));
+                }
+                Ok(())
+            },
+        )?;
         console.set(method, func)?;
     }
     ctx.globals().set("console", console)?;
@@ -591,7 +593,9 @@ fn format_console_arg<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> rquickjs::Result
             .map(|n| format!("{n}n"))
             .unwrap_or_else(|| "[BigInt]".to_string()),
         _ => match ctx.json_stringify(val.clone()) {
-            Ok(Some(s)) => s.to_string().unwrap_or_else(|_| "[无法序列化的值]".to_string()),
+            Ok(Some(s)) => s
+                .to_string()
+                .unwrap_or_else(|_| "[无法序列化的值]".to_string()),
             Ok(None) => "[无法序列化的值]".to_string(),
             Err(rquickjs::Error::Exception) => {
                 // Check if interrupted (do not swallow timeout/cancel interrupt)
@@ -808,9 +812,7 @@ fn js_to_yaml<'js>(
         Type::Array => {
             let ptr = raw_obj_ptr(val);
             if ptr != 0 && !conv.ancestors.insert(ptr) {
-                return Err(ConvertError::InvalidValue(format!(
-                    "{loc} 存在循环引用"
-                )));
+                return Err(ConvertError::InvalidValue(format!("{loc} 存在循环引用")));
             }
             let arr = val.as_array().expect("array");
             let len = arr.len();
@@ -854,9 +856,7 @@ fn js_to_yaml<'js>(
             }
             let ptr = raw_obj_ptr(val);
             if ptr != 0 && !conv.ancestors.insert(ptr) {
-                return Err(ConvertError::InvalidValue(format!(
-                    "{loc} 存在循环引用"
-                )));
+                return Err(ConvertError::InvalidValue(format!("{loc} 存在循环引用")));
             }
             conv.charge(1, 0)?;
             let obj = val.as_object().expect("object");

@@ -27,7 +27,12 @@ impl SingleInstanceGuard {
                     Ok(handle) => {
                         let stop = Arc::new(AtomicBool::new(false));
                         let wake_flag = Arc::new(AtomicBool::new(false));
-                        spawn_pipe_listener(pipe_name.clone(), handle, stop.clone(), wake_flag.clone());
+                        spawn_pipe_listener(
+                            pipe_name.clone(),
+                            handle,
+                            stop.clone(),
+                            wake_flag.clone(),
+                        );
                         return Some(Self {
                             pipe_name,
                             stop,
@@ -79,7 +84,9 @@ fn try_create_instance_pipe(pipe_path: &str) -> Result<isize, u32> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
     use windows_sys::Win32::System::Pipes::{
         CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
     };

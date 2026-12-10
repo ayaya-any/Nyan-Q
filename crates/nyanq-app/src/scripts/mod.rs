@@ -20,8 +20,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    PathPromptOptions, Render, SharedString, Styled as _, Window, div, prelude::FluentBuilder as _,
+    px, rems,
 };
 use nyanq_core::formatters::{format_relative_time, format_update_interval, mask_secret_url};
 use nyanq_scripting::types::{ScriptMetadata, ScriptTrustState};
@@ -582,24 +582,25 @@ impl ScriptsView {
                                                     .truncate()
                                                     .child(sname),
                                             )
-                                            .child(m3_pill(
-                                                if is_remote { "远程" } else { "本地" },
-                                                if is_remote {
-                                                    PillTone::Info
-                                                } else {
-                                                    PillTone::Neutral
-                                                },
-                                                false,
-                                                cx,
-                                            ).flex_shrink_0())
-                                            .child(trust_pill.flex_shrink_0())
-                                            .when(!meta.enabled, |el| {
-                                                el.child(m3_pill(
-                                                    "已停用",
-                                                    PillTone::Neutral,
+                                            .child(
+                                                m3_pill(
+                                                    if is_remote { "远程" } else { "本地" },
+                                                    if is_remote {
+                                                        PillTone::Info
+                                                    } else {
+                                                        PillTone::Neutral
+                                                    },
                                                     false,
                                                     cx,
-                                                ).flex_shrink_0())
+                                                )
+                                                .flex_shrink_0(),
+                                            )
+                                            .child(trust_pill.flex_shrink_0())
+                                            .when(!meta.enabled, |el| {
+                                                el.child(
+                                                    m3_pill("已停用", PillTone::Neutral, false, cx)
+                                                        .flex_shrink_0(),
+                                                )
                                             }),
                                     )
                                     .child(

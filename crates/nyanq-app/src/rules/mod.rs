@@ -1,8 +1,8 @@
 use crate::state::AppState;
 use crate::theme::nyan_palette;
 use crate::ui::{
-    FilteredRows, PillTone, empty_state, hairline, m3_icon_btn, m3_pill, m3_search_input, page_header,
-    workspace_list_card, workspace_page,
+    FilteredRows, PillTone, empty_state, hairline, m3_icon_btn, m3_pill, m3_search_input,
+    page_header, workspace_list_card, workspace_page,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};

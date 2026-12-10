@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Tag,
     [Parameter(Mandatory)][string]$Version,
@@ -177,6 +177,8 @@ $lines.Add("- 系统代理偏好会在应用重启、内核就绪后自动恢复
 $lines.Add("- 安装包由 Nyan Setup 生成，静态链接，不依赖 Inno Setup、.NET 或外部运行库。")
 $lines.Add("- 编辑器语言能力由内置 YAML / JavaScript 插件提供，不启动外部 LSP 进程。")
 $lines.Add("- 当前仅支持 Clash / Mihomo YAML 订阅，纯 Base64 节点列表不会自动转换。")
+$lines.Add("- 0.3.x 安装器会自动迁移 0.2.x 设置、订阅索引与脚本索引，旧元数据备份在 migration-backup 下。")
+$lines.Add("- 便携版升级后需手动运行 nyanq-migrate.exe --quiet；迁移仅覆盖 0.2.x。")
 $lines.Add("- 当前构建未配置代码签名，Windows SmartScreen 可能显示提示。")
 $lines.Add("- 发布资产请使用 ``SHA256SUMS.txt`` 校验完整性。")
 $lines.Add("")

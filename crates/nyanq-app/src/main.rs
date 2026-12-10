@@ -138,56 +138,6 @@ fn startup_geometry(
     (Bounds::new(origin, size), minimum)
 }
 
-#[cfg(test)]
-mod startup_geometry_tests {
-    use super::startup_geometry;
-    use gpui_kit::{Bounds, Pixels, point, px, size};
-
-    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
-        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
-    }
-
-    #[test]
-    fn first_launch_centers_a_window_on_a_small_work_area() {
-        let desktop = rect(0., 40., 1366., 728.);
-        let (bounds, minimum) = startup_geometry(None, Some(desktop));
-        assert_eq!(bounds, rect(30., 80., 1306., 648.));
-        assert_eq!(minimum, size(px(1100.), px(648.)));
-
-        let scaled_desktop = rect(0., 0., 1024., 688.);
-        let (bounds, minimum) = startup_geometry(None, Some(scaled_desktop));
-        assert_eq!(bounds, rect(30., 40., 964., 608.));
-        assert_eq!(minimum, bounds.size);
-    }
-
-    #[test]
-    fn first_launch_keeps_the_preferred_size_on_a_large_work_area() {
-        let desktop = rect(-1920., 48., 1920., 1032.);
-        let (bounds, minimum) = startup_geometry(None, Some(desktop));
-        assert_eq!(bounds, rect(-1640., 134., 1360., 860.));
-        assert_eq!(minimum, size(px(1100.), px(720.)));
-    }
-
-    #[test]
-    fn restores_existing_windows_and_recovers_offscreen_or_full_height_bounds() {
-        let desktop = rect(0., 0., 1440., 860.);
-        let saved = rect(100., 50., 1200., 760.);
-        assert_eq!(startup_geometry(Some(saved), Some(desktop)).0, saved);
-
-        let oversized = rect(250., 0., 1200., 900.);
-        assert_eq!(
-            startup_geometry(Some(oversized), Some(desktop)).0,
-            rect(240., 40., 1200., 780.),
-        );
-
-        let disconnected = rect(1800., 0., 1200., 760.);
-        assert_eq!(
-            startup_geometry(Some(disconnected), Some(desktop)).0,
-            startup_geometry(None, Some(desktop)).0,
-        );
-    }
-}
-
 fn main() {
     let cli = parse_cli();
 
@@ -235,8 +185,8 @@ fn main() {
         .map(nyanq_core::settings::normalize_theme)
         .unwrap_or_else(|| initial_settings.theme.clone());
     let initial_page = cli.page.unwrap_or(NavPage::Dashboard);
-    let start_hidden = !cli.demo
-        && (cli.start_hidden || (cli.autostart && initial_settings.start_minimized));
+    let start_hidden =
+        !cli.demo && (cli.start_hidden || (cli.autostart && initial_settings.start_minimized));
 
     let restored = SettingsStore::default_store()
         .load_window_bounds()
@@ -471,4 +421,54 @@ function main(config, profileName) {
         rules.len()
     );
     0
+}
+
+#[cfg(test)]
+mod startup_geometry_tests {
+    use super::startup_geometry;
+    use gpui_kit::{Bounds, Pixels, point, px, size};
+
+    fn rect(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    #[test]
+    fn first_launch_centers_a_window_on_a_small_work_area() {
+        let desktop = rect(0., 40., 1366., 728.);
+        let (bounds, minimum) = startup_geometry(None, Some(desktop));
+        assert_eq!(bounds, rect(30., 80., 1306., 648.));
+        assert_eq!(minimum, size(px(1100.), px(648.)));
+
+        let scaled_desktop = rect(0., 0., 1024., 688.);
+        let (bounds, minimum) = startup_geometry(None, Some(scaled_desktop));
+        assert_eq!(bounds, rect(30., 40., 964., 608.));
+        assert_eq!(minimum, bounds.size);
+    }
+
+    #[test]
+    fn first_launch_keeps_the_preferred_size_on_a_large_work_area() {
+        let desktop = rect(-1920., 48., 1920., 1032.);
+        let (bounds, minimum) = startup_geometry(None, Some(desktop));
+        assert_eq!(bounds, rect(-1640., 134., 1360., 860.));
+        assert_eq!(minimum, size(px(1100.), px(720.)));
+    }
+
+    #[test]
+    fn restores_existing_windows_and_recovers_offscreen_or_full_height_bounds() {
+        let desktop = rect(0., 0., 1440., 860.);
+        let saved = rect(100., 50., 1200., 760.);
+        assert_eq!(startup_geometry(Some(saved), Some(desktop)).0, saved);
+
+        let oversized = rect(250., 0., 1200., 900.);
+        assert_eq!(
+            startup_geometry(Some(oversized), Some(desktop)).0,
+            rect(240., 40., 1200., 780.),
+        );
+
+        let disconnected = rect(1800., 0., 1200., 760.);
+        assert_eq!(
+            startup_geometry(Some(disconnected), Some(desktop)).0,
+            startup_geometry(None, Some(desktop)).0,
+        );
+    }
 }

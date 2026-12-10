@@ -5,11 +5,12 @@ members = [
     "crates/nyanq-scripting",
     "crates/nyanq-lang",
     "crates/nyanq-service",
+    "crates/nyanq-migrate",
     "crates/nyanq-app",
 ]
 
 [workspace.package]
-version = "0.2.9"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 

@@ -264,7 +264,12 @@ fn render_status_bar(
                 .min_w_0()
                 .child(format!("行 {}，列 {}", pos.line + 1, pos.character + 1))
                 .child(format!("{line_count} 行 · {char_count} 字符"))
-                .child(div().font_semibold().text_color(diag_color).child(diag_text))
+                .child(
+                    div()
+                        .font_semibold()
+                        .text_color(diag_color)
+                        .child(diag_text),
+                )
                 .when_some(first_msg, |el, msg| {
                     el.child(
                         div()
@@ -336,7 +341,13 @@ impl ConfigEditorView {
             )
         };
 
-        let editor = build_editor_state("yaml", initial_content.clone(), provider.clone(), window, cx);
+        let editor = build_editor_state(
+            "yaml",
+            initial_content.clone(),
+            provider.clone(),
+            window,
+            cx,
+        );
         let name_input = cx.new(|cx| InputState::new(window, cx).default_value(profile_name));
         let interval_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -404,9 +415,9 @@ impl ConfigEditorView {
 
     fn save(&mut self, cx: &mut Context<Self>) -> bool {
         let content = self.editor.read(cx).value().to_string();
-        let res = self
-            .app
-            .update(cx, |s, cx| s.save_profile_content(&self.profile_id, &content, cx));
+        let res = self.app.update(cx, |s, cx| {
+            s.save_profile_content(&self.profile_id, &content, cx)
+        });
         match res {
             Ok(reloaded) => {
                 self.saved_content = content;
@@ -582,13 +593,18 @@ impl Render for ConfigEditorView {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.name_input)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.name_input)),
+                                    )
                                     .child(
                                         m3_icon_btn("cfg-ed-rename", IconName::Check, "保存名称")
                                             .small()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.rename_now(cx)
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.rename_now(cx)),
+                                            ),
                                     ),
                             )
                             .child(
@@ -647,9 +663,9 @@ impl Render for ConfigEditorView {
                                             .items_center()
                                             .gap_1p5()
                                             .child(
-                                                div()
-                                                    .w_20()
-                                                    .child(Input::new(&self.interval_input).small()),
+                                                div().w_20().child(
+                                                    Input::new(&self.interval_input).small(),
+                                                ),
                                             )
                                             .child(
                                                 div()
@@ -693,9 +709,9 @@ impl Render for ConfigEditorView {
                                     .icon(IconName::Undo2)
                                     .label("还原修改")
                                     .disabled(!self.dirty)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.revert(window, cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.revert(window, cx)),
+                                    ),
                             ),
                     ),
             )
@@ -817,19 +833,19 @@ impl Render for ConfigEditorView {
                     .h_full()
                     .child(top_bar)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .bg(p.background)
-                            .child(
-                                Editor::new(&self.editor)
-                                    .gutter_style(gutter_style)
-                                    .bordered(false)
-                                    .h_full(),
-                            ),
+                        div().flex_1().min_h_0().w_full().bg(p.background).child(
+                            Editor::new(&self.editor)
+                                .gutter_style(gutter_style)
+                                .bordered(false)
+                                .h_full(),
+                        ),
                     )
-                    .child(render_status_bar(&self.editor, &self.diagnostics, "YAML", cx)),
+                    .child(render_status_bar(
+                        &self.editor,
+                        &self.diagnostics,
+                        "YAML",
+                        cx,
+                    )),
             )
     }
 }
@@ -978,9 +994,9 @@ impl ScriptEditorView {
 
     fn save(&mut self, cx: &mut Context<Self>) -> bool {
         let content = self.editor.read(cx).value().to_string();
-        let res = self
-            .app
-            .update(cx, |s, cx| s.save_script_content(&self.script_id, &content, cx));
+        let res = self.app.update(cx, |s, cx| {
+            s.save_script_content(&self.script_id, &content, cx)
+        });
         match res {
             Ok(_) => {
                 self.saved_content = content;
@@ -1025,15 +1041,13 @@ impl ScriptEditorView {
 
     fn rename_now(&mut self, cx: &mut Context<Self>) {
         let name = self.name_input.read(cx).value().trim().to_string();
-        let res = self
-            .app
-            .update(cx, |s, cx| {
-                let r = s.scripts.rename_script(&self.script_id, &name);
-                if r.is_ok() {
-                    cx.notify();
-                }
-                r
-            });
+        let res = self.app.update(cx, |s, cx| {
+            let r = s.scripts.rename_script(&self.script_id, &name);
+            if r.is_ok() {
+                cx.notify();
+            }
+            r
+        });
         match res {
             Ok(_) => self.feedback = Some((true, format!("已重命名为「{name}」"))),
             Err(e) => self.feedback = Some((false, e)),
@@ -1175,13 +1189,18 @@ impl Render for ScriptEditorView {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.name_input)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(Input::new(&self.name_input)),
+                                    )
                                     .child(
                                         m3_icon_btn("scr-ed-rename", IconName::Check, "保存名称")
                                             .small()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.rename_now(cx)
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.rename_now(cx)),
+                                            ),
                                     ),
                             )
                             .child(
@@ -1207,7 +1226,9 @@ impl Render for ScriptEditorView {
                                     .text_color(p.on_surface_variant)
                                     .child(format!("SHA-256：{sha_short}"))
                                     .child(format!("更新于：{updated_str}"))
-                                    .when_some(url_masked, |el, u| el.child(div().truncate().child(u))),
+                                    .when_some(url_masked, |el, u| {
+                                        el.child(div().truncate().child(u))
+                                    }),
                             ),
                     )
                     .child(hairline(cx))
@@ -1222,18 +1243,13 @@ impl Render for ScriptEditorView {
                                     .text_color(p.on_surface)
                                     .child("启用脚本"),
                             )
-                            .child(
-                                Switch::new("scr-ed-enable")
-                                    .checked(enabled)
-                                    .on_change({
-                                        let sid_c = sid.clone();
-                                        move |c, _, cx| {
-                                            app_enable.update(cx, |s, cx| {
-                                                s.set_script_enabled(&sid_c, *c, cx)
-                                            });
-                                        }
-                                    }),
-                            ),
+                            .child(Switch::new("scr-ed-enable").checked(enabled).on_change({
+                                let sid_c = sid.clone();
+                                move |c, _, cx| {
+                                    app_enable
+                                        .update(cx, |s, cx| s.set_script_enabled(&sid_c, *c, cx));
+                                }
+                            })),
                     )
                     .when(is_remote, |el| {
                         let sid_a = sid.clone();
@@ -1256,7 +1272,8 @@ impl Render for ScriptEditorView {
                                                 .checked(auto_update)
                                                 .on_change(move |c, _, cx| {
                                                     app_auto.update(cx, |s, cx| {
-                                                        let _ = s.scripts.set_auto_update(&sid_a, *c);
+                                                        let _ =
+                                                            s.scripts.set_auto_update(&sid_a, *c);
                                                         cx.notify();
                                                     });
                                                 }),
@@ -1273,7 +1290,9 @@ impl Render for ScriptEditorView {
                                                 .child("间隔"),
                                         )
                                         .child(
-                                            div().w_16().child(Input::new(&self.interval_input).small()),
+                                            div()
+                                                .w_16()
+                                                .child(Input::new(&self.interval_input).small()),
                                         )
                                         .child(
                                             div()
@@ -1298,9 +1317,11 @@ impl Render for ScriptEditorView {
                                         .secondary()
                                         .small()
                                         .label("应用远程设置")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.apply_remote_meta(cx)
-                                        })),
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.apply_remote_meta(cx)
+                                            }),
+                                        ),
                                 ),
                         )
                     })
@@ -1328,9 +1349,9 @@ impl Render for ScriptEditorView {
                                     .icon(IconName::Undo2)
                                     .label("还原修改")
                                     .disabled(!self.dirty)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.revert(window, cx)
-                                    })),
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.revert(window, cx)),
+                                    ),
                             )
                             .child(
                                 Button::new("scr-ed-test")
@@ -1476,7 +1497,11 @@ impl Render for ScriptEditorView {
                 h_flex()
                     .items_center()
                     .gap_2()
-                    .child(Icon::new(IconName::Code).size(rems(1.1)).text_color(p.primary))
+                    .child(
+                        Icon::new(IconName::Code)
+                            .size(rems(1.1))
+                            .text_color(p.primary),
+                    )
                     .child(
                         div()
                             .text_size(rems(0.8125))
@@ -1553,17 +1578,12 @@ impl Render for ScriptEditorView {
                     .h_full()
                     .child(top_bar)
                     .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .bg(p.background)
-                            .child(
-                                Editor::new(&self.editor)
-                                    .gutter_style(gutter_style)
-                                    .bordered(false)
-                                    .h_full(),
-                            ),
+                        div().flex_1().min_h_0().w_full().bg(p.background).child(
+                            Editor::new(&self.editor)
+                                .gutter_style(gutter_style)
+                                .bordered(false)
+                                .h_full(),
+                        ),
                     )
                     .child(render_status_bar(
                         &self.editor,

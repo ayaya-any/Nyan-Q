@@ -299,13 +299,7 @@ impl Render for DashboardView {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(
-                                        div()
-                                            .w(px(7.))
-                                            .h(px(7.))
-                                            .rounded_full()
-                                            .bg(down_color),
-                                    )
+                                    .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(down_color))
                                     .child(
                                         div()
                                             .text_size(rems(0.6875))
@@ -328,13 +322,7 @@ impl Render for DashboardView {
                                 h_flex()
                                     .gap_1p5()
                                     .items_center()
-                                    .child(
-                                        div()
-                                            .w(px(7.))
-                                            .h(px(7.))
-                                            .rounded_full()
-                                            .bg(up_color),
-                                    )
+                                    .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(up_color))
                                     .child(
                                         div()
                                             .text_size(rems(0.6875))
@@ -624,81 +612,87 @@ impl Render for DashboardView {
                 IconName::Activity,
                 "服务状态",
                 Some(
-                    m3_icon_btn("dash-refresh-sites", IconName::RefreshCw, "重新检测服务延迟")
-                        .small()
-                        .loading(any_site_probing)
-                        .on_click(move |_, _, cx| {
-                            app_for_sites.update(cx, |s, cx| s.refresh_site_latencies(cx));
-                        })
-                        .into_any_element(),
+                    m3_icon_btn(
+                        "dash-refresh-sites",
+                        IconName::RefreshCw,
+                        "重新检测服务延迟",
+                    )
+                    .small()
+                    .loading(any_site_probing)
+                    .on_click(move |_, _, cx| {
+                        app_for_sites.update(cx, |s, cx| s.refresh_site_latencies(cx));
+                    })
+                    .into_any_element(),
                 ),
                 cx,
             ))
             .child(
-                v_flex().gap_1p5().children(site_latencies.into_iter().map(|site| {
-                    let (label, color) = if site.probing {
-                        ("测试中".to_string(), p.warning)
-                    } else if site.ok && site.delay_ms > 0 {
-                        let tier = delay_tier(site.delay_ms);
-                        (
-                            format!("{} ms", site.delay_ms),
-                            delay_semantic_color(tier, cx.theme()),
-                        )
-                    } else if site.updated_at.is_some() {
-                        ("超时".to_string(), p.error)
-                    } else {
-                        ("未连接".to_string(), p.on_surface_variant)
-                    };
-                    let code = site.short_code.clone();
-                    // Qt SiteLatencyTile: 38px height, 9px radius, surfaceContainerHigh + 1px hairline + 20x20 letter badge
-                    h_flex()
-                        .w_full()
-                        .h(px(38.))
-                        .items_center()
-                        .justify_between()
-                        .px_2()
-                        .rounded(px(9.))
-                        .bg(p.surface_container_high)
-                        .border_1()
-                        .border_color(p.outline_variant.opacity(0.45))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .w(px(22.))
-                                        .h(px(22.))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(6.))
-                                        .bg(p.primary.opacity(0.12))
-                                        .text_size(rems(0.625))
-                                        .font_bold()
-                                        .text_color(p.primary)
-                                        .child(code),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(p.on_surface)
-                                        .truncate()
-                                        .child(site.name),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(rems(0.6875))
-                                .font_semibold()
-                                .text_color(color)
-                                .child(label),
-                        )
-                })),
+                v_flex()
+                    .gap_1p5()
+                    .children(site_latencies.into_iter().map(|site| {
+                        let (label, color) = if site.probing {
+                            ("测试中".to_string(), p.warning)
+                        } else if site.ok && site.delay_ms > 0 {
+                            let tier = delay_tier(site.delay_ms);
+                            (
+                                format!("{} ms", site.delay_ms),
+                                delay_semantic_color(tier, cx.theme()),
+                            )
+                        } else if site.updated_at.is_some() {
+                            ("超时".to_string(), p.error)
+                        } else {
+                            ("未连接".to_string(), p.on_surface_variant)
+                        };
+                        let code = site.short_code.clone();
+                        // Qt SiteLatencyTile: 38px height, 9px radius, surfaceContainerHigh + 1px hairline + 20x20 letter badge
+                        h_flex()
+                            .w_full()
+                            .h(px(38.))
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .rounded(px(9.))
+                            .bg(p.surface_container_high)
+                            .border_1()
+                            .border_color(p.outline_variant.opacity(0.45))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(6.))
+                                            .bg(p.primary.opacity(0.12))
+                                            .text_size(rems(0.625))
+                                            .font_bold()
+                                            .text_color(p.primary)
+                                            .child(code),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(p.on_surface)
+                                            .truncate()
+                                            .child(site.name),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(rems(0.6875))
+                                    .font_semibold()
+                                    .text_color(color)
+                                    .child(label),
+                            )
+                    })),
             )
             .child(
                 div()
@@ -748,26 +742,35 @@ impl Render for DashboardView {
                             )),
                     )
                     .child(
-                        m3_icon_btn("dash-goto-connections", IconName::ArrowRight, "查看全部活动连接")
-                            .small()
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(DashboardEvent::Navigate(NavPage::Connections));
-                            })),
+                        m3_icon_btn(
+                            "dash-goto-connections",
+                            IconName::ArrowRight,
+                            "查看全部活动连接",
+                        )
+                        .small()
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(DashboardEvent::Navigate(NavPage::Connections));
+                        })),
                     ),
             )
             .child(hairline(cx))
             .child(if conns_list.is_empty() {
-                div().flex_1().flex().items_center().justify_center().child(
-                    empty_state(
-                        IconName::Network,
-                        "暂无活动连接",
-                        "内核运行且产生代理流量后将在此展示实时连接",
-                        None,
-                        cx,
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        empty_state(
+                            IconName::Network,
+                            "暂无活动连接",
+                            "内核运行且产生代理流量后将在此展示实时连接",
+                            None,
+                            cx,
+                        )
+                        .py_2(),
                     )
-                    .py_2(),
-                )
-                .into_any_element()
+                    .into_any_element()
             } else {
                 v_flex()
                     .id("dash-connections-scroll")
@@ -788,7 +791,8 @@ impl Render for DashboardView {
                             .rounded(px(10.))
                             .hover(move |s| s.bg(p.surface_container_high))
                             .when(ix > 0, |el| {
-                                el.border_t_1().border_color(p.outline_variant.opacity(0.45))
+                                el.border_t_1()
+                                    .border_color(p.outline_variant.opacity(0.45))
                             })
                             .child(
                                 v_flex()
@@ -827,9 +831,10 @@ impl Render for DashboardView {
                                             .text_size(rems(0.6875))
                                             .font_semibold()
                                             .child(
-                                                div()
-                                                    .text_color(down_color)
-                                                    .child(format!("↓ {}", format_bytes(c.download))),
+                                                div().text_color(down_color).child(format!(
+                                                    "↓ {}",
+                                                    format_bytes(c.download)
+                                                )),
                                             )
                                             .child(
                                                 div()
@@ -845,11 +850,13 @@ impl Render for DashboardView {
                                             cx,
                                         )
                                         .xsmall()
-                                        .on_click(move |_, _, cx| {
-                                            app_c.update(cx, |s, cx| {
-                                                s.close_connection(cid.clone(), cx)
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                app_c.update(cx, |s, cx| {
+                                                    s.close_connection(cid.clone(), cx)
+                                                });
+                                            },
+                                        ),
                                     ),
                             )
                     }))

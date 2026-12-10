@@ -22,10 +22,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, SetActiveWindow};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CalculatePopupWindowPosition, GetSystemMetrics, GetWindowRect, SM_MENUDROPALIGNMENT,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    TPM_RIGHTALIGN, TPM_WORKAREA,
+    CalculatePopupWindowPosition, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    SM_MENUDROPALIGNMENT, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetWindowPos, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTALIGN, TPM_WORKAREA,
 };
 
 const MENU_WIDTH: f32 = 192.;
@@ -66,6 +67,8 @@ impl TrayMenu {
         dispatch: impl Fn(TrayAction, &mut App) + 'static,
     ) {
         if !matches!(self.window.get(), MenuWindow::Closed) {
+            #[cfg(test)]
+            eprintln!("opening skipped because the previous tray window is still tracked");
             return;
         }
         let Some(placement) = popup_position(position) else {
@@ -97,8 +100,8 @@ impl TrayMenu {
                 is_movable: false,
                 is_resizable: false,
                 is_minimizable: false,
-                show: overflow.is_some(),
-                focus: overflow.is_none(),
+                show: true,
+                focus: false,
                 ..Default::default()
             },
             move |window, cx| {
@@ -107,6 +110,8 @@ impl TrayMenu {
                 disable_native_frame(window);
                 let activation_failed =
                     overflow.is_some() && !window_hwnd(window).is_some_and(prevent_activation);
+                #[cfg(test)]
+                eprintln!("created tray window: passive={}, cancelling={cancelling}, activation_failed={activation_failed}", overflow.is_some());
                 let dispatch = Rc::new(dispatch);
                 let menu = PopupMenu::build(window, cx, |menu, _, _| {
                     let item = |label: &'static str, action: TrayAction| {
@@ -157,7 +162,6 @@ impl TrayMenu {
                     }
                 } else if overflow.is_none() {
                     menu.focus_handle(cx).focus(window, cx);
-                    window.activate_window();
                 }
                 let overflow = overflow.filter(|_| !cancelling && !activation_failed);
                 let popup =
@@ -210,25 +214,46 @@ impl MenuPopup {
         cx: &mut Context<Self>,
     ) -> Self {
         let dismiss = cx.subscribe_in(&menu, window, |_, _, _: &DismissEvent, window, _| {
+            #[cfg(test)]
+            eprintln!("tray menu emitted DismissEvent");
             window.remove_window();
         });
         let activation = cx.observe_window_activation(window, move |this, window, cx| {
             if overflow.is_some() {
                 return;
             }
-            if !window.is_window_active() {
-                window.remove_window();
-                return;
-            }
             let origin = this.placement.client_origin;
-            // Moving the native window sends WM_MOVE back into GPUI. Run after this update.
+            // Recheck after Win32 finishes changing focus. Moving the native window
+            // also sends WM_MOVE back into GPUI, so it must happen outside this update.
             cx.spawn_in(window, async move |_, cx| {
-                if let Ok(Some(hwnd)) = cx.update(|window, _| window_hwnd(window)) {
+                let Ok(Some(hwnd)) = cx.update(|window, _| window_hwnd(window)) else {
+                    return;
+                };
+                if unsafe { GetActiveWindow() == hwnd || GetForegroundWindow() == hwnd } {
                     align_client_origin(hwnd, origin);
+                } else {
+                    let _ = cx.update(|window, _| window.remove_window());
                 }
             })
             .detach();
         });
+        if overflow.is_none() {
+            let origin = placement.client_origin;
+            // Install the root and focus observers before calling reentrant Win32 APIs.
+            cx.spawn_in(window, async move |_, cx| {
+                let Ok(Some(hwnd)) = cx.update(|window, _| window_hwnd(window)) else {
+                    return;
+                };
+                align_client_origin(hwnd, origin);
+                if unsafe { SetForegroundWindow(hwnd) } == 0 {
+                    unsafe { SetActiveWindow(hwnd) };
+                    if unsafe { GetActiveWindow() } != hwnd {
+                        let _ = cx.update(|window, _| window.activate_window());
+                    }
+                }
+            })
+            .detach();
+        }
         let overflow_monitor = overflow.map(|overflow| {
             let origin = placement.client_origin;
             cx.spawn_in(window, async move |_, cx| {
@@ -246,6 +271,8 @@ impl MenuPopup {
                             {
                                 return true;
                             }
+                            #[cfg(test)]
+                            eprintln!("closing tray popup from overflow monitor");
                             window.remove_window();
                             false
                         })
@@ -437,11 +464,10 @@ mod tests {
     use windows_sys::Win32::Foundation::HINSTANCE;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, GA_ROOT, GWLP_HINSTANCE, GetAncestor,
-        GetForegroundWindow, GetWindowLongPtrW, HWND_TOPMOST, IsWindow, IsWindowVisible,
-        MA_NOACTIVATE, PostMessageW, RegisterClassW, SW_HIDE, SWP_NOMOVE, SWP_SHOWWINDOW,
-        SendMessageW, ShowWindowAsync, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WindowFromPoint,
+        GetClassNameW, GetWindowLongPtrW, IsWindow, IsWindowVisible, MA_NOACTIVATE, PostMessageW,
+        RegisterClassW, SW_HIDE, SendMessageW, ShowWindowAsync, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, WindowFromPoint,
     };
 
     struct MainWindow;
@@ -455,7 +481,7 @@ mod tests {
     struct TestPanel(HWND);
 
     impl TestPanel {
-        fn new(main: HWND, (x, y): (i32, i32), class: &str) -> Result<Self> {
+        fn new(main: HWND, owner: Option<HWND>, (x, y): (i32, i32), class: &str) -> Result<Self> {
             let class: Vec<u16> = class.encode_utf16().chain([0]).collect();
             let instance = unsafe { GetWindowLongPtrW(main, GWLP_HINSTANCE) } as HINSTANCE;
             let window_class = WNDCLASSW {
@@ -471,11 +497,11 @@ mod tests {
                     class.as_ptr(),
                     std::ptr::null(),
                     WS_POPUP | WS_VISIBLE,
-                    x - 12,
-                    y - 12,
+                    x - 48,
+                    y - 48,
                     96,
                     96,
-                    std::ptr::null_mut(),
+                    owner.unwrap_or(std::ptr::null_mut()),
                     std::ptr::null_mut(),
                     instance,
                     std::ptr::null(),
@@ -488,25 +514,40 @@ mod tests {
             Ok(Self(window))
         }
 
-        fn prepare_click(&self, (x, y): (i32, i32)) -> Result<()> {
+        fn center(&self) -> Result<(i32, i32)> {
+            let mut rect = RECT::default();
             ensure!(
-                unsafe {
-                    SetWindowPos(
-                        self.0,
-                        HWND_TOPMOST,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    )
-                } != 0,
-                "could not raise the simulated tray test panel"
+                unsafe { GetWindowRect(self.0, &mut rect) } != 0,
+                "could not locate the simulated tray test panel"
             );
-            ensure!(
-                unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) } == self.0,
-                "the simulated tray test panel did not receive the hit at ({x}, {y})"
-            );
+            Ok((
+                rect.left + (rect.right - rect.left) / 2,
+                rect.top + (rect.bottom - rect.top) / 2,
+            ))
+        }
+
+        fn check_hit(&self, (x, y): (i32, i32)) -> Result<()> {
+            let hit = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+            if hit != self.0 {
+                let mut rect = RECT::default();
+                unsafe { GetWindowRect(self.0, &mut rect) };
+                let class = |hwnd| {
+                    let mut name = [0; 96];
+                    let length =
+                        unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+                    String::from_utf16_lossy(&name[..length.max(0) as usize])
+                };
+                anyhow::bail!(
+                    "the simulated tray test panel did not receive the hit at ({x}, {y}); expected {:?} ({}, rect=({}, {}, {}, {})), hit {hit:?} ({})",
+                    self.0,
+                    class(self.0),
+                    rect.left,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    class(hit),
+                );
+            }
             Ok(())
         }
     }
@@ -528,7 +569,7 @@ mod tests {
                 crate::init_nyanq("dark", cx);
                 let main = gpui_kit::open_window(
                     WindowOptions {
-                        show: false,
+                        show: true,
                         focus: false,
                         ..Default::default()
                     },
@@ -576,27 +617,33 @@ mod tests {
             });
         };
 
+        activate_test_host(main, cx).await?;
         cx.update(|cx| {
             open(anchor, cx);
             open(anchor, cx);
         });
-        let hwnd = wait_for_popup(&tray, true, cx).await?;
+        let hwnd = wait_for_popup(&tray, anchor, true, cx)
+            .await
+            .context("opening the Escape test popup")?;
         check_position(&tray, hwnd, anchor, cx)?;
         check_hover(&tray, hwnd, cx).await?;
         send_key(hwnd, VK_ESCAPE)?;
-        wait_for_close(hwnd, cx)
+        wait_for_close(&tray, hwnd, cx)
             .await
             .context("dismissing with Escape")?;
         ensure!(action.borrow().is_none(), "Escape triggered a command");
 
         let anchor = (work.right - 6, monitor.rcMonitor.bottom - 2);
+        activate_test_host(main, cx).await?;
         cx.update(|cx| open(anchor, cx));
-        let hwnd = wait_for_popup(&tray, true, cx).await?;
+        let hwnd = wait_for_popup(&tray, anchor, true, cx)
+            .await
+            .context("opening the keyboard selection test popup")?;
         check_position(&tray, hwnd, anchor, cx)?;
         send_key(hwnd, VK_DOWN)?;
         send_key(hwnd, VK_DOWN)?;
         send_key(hwnd, VK_RETURN)?;
-        wait_for_close(hwnd, cx)
+        wait_for_close(&tray, hwnd, cx)
             .await
             .context("choosing the keyboard selection")?;
         ensure!(
@@ -605,34 +652,49 @@ mod tests {
         );
 
         let anchor = (work.left + 6, work.top + 6);
+        activate_test_host(main, cx).await?;
         cx.update(|cx| open(anchor, cx));
-        let hwnd = wait_for_popup(&tray, true, cx).await?;
+        let hwnd = wait_for_popup(&tray, anchor, true, cx)
+            .await
+            .context("opening the focus loss test popup")?;
         check_position(&tray, hwnd, anchor, cx)?;
-        main.update(cx, |_, window, _| window.activate_window())?;
-        wait_for_close(hwnd, cx)
+        activate_test_host(main, cx).await?;
+        wait_for_close(&tray, hwnd, cx)
             .await
             .context("dismissing on focus loss")?;
 
         let owner = main
             .update(cx, |_, window, _| window_hwnd(window))?
             .context("overflow test window has no native handle")?;
-        let anchor = (work.left + 40, work.top + 80);
-        let source = TestPanel::new(owner, anchor, "TopLevelWindowForOverflowXamlIsland")?;
-        // A visible overflow panel can still be covered by another topmost window.
-        let cover = TestPanel::new(owner, anchor, "NyanQTrayTestCover")?;
-        cover.prepare_click(anchor)?;
-        ensure!(
-            Overflow::at(anchor).is_none(),
-            "covered overflow was detected at the click position"
+        let center = (
+            work.left + (work.right - work.left) / 2,
+            work.top + (work.bottom - work.top) / 2,
         );
+        let source = TestPanel::new(owner, None, center, "TopLevelWindowForOverflowXamlIsland")?;
+        let anchor = source.center()?;
+        {
+            // Windows keeps the owned cover above the source within the topmost group.
+            let cover = TestPanel::new(owner, Some(source.0), anchor, "NyanQTrayTestCover")?;
+            cover
+                .check_hit(anchor)
+                .context("clicking the cover above the simulated overflow")?;
+            ensure!(
+                Overflow::at(anchor).is_none(),
+                "covered overflow was detected at the click position"
+            );
+        }
 
         let foreground = unsafe { GetForegroundWindow() };
         cx.update(|cx| {
-            source.prepare_click(anchor)?;
+            source
+                .check_hit(anchor)
+                .context("clicking the uncovered simulated overflow")?;
             open(anchor, cx);
             Ok::<_, anyhow::Error>(())
         })?;
-        let hwnd = wait_for_popup(&tray, false, cx).await?;
+        let hwnd = wait_for_popup(&tray, anchor, false, cx)
+            .await
+            .context("opening the passive selection test popup")?;
         let activation = unsafe { SendMessageW(hwnd, WM_MOUSEACTIVATE, 0, 0) };
         ensure!(
             activation == MA_NOACTIVATE as isize,
@@ -652,7 +714,7 @@ mod tests {
         let first_row = first_row_position(&tray, cx)?;
         ensure!(unsafe { PostMessageW(hwnd, WM_LBUTTONDOWN, 1, first_row) } != 0);
         ensure!(unsafe { PostMessageW(hwnd, WM_LBUTTONUP, 0, first_row) } != 0);
-        wait_for_close(hwnd, cx)
+        wait_for_close(&tray, hwnd, cx)
             .await
             .context("choosing an item in the passive popup")?;
         ensure!(
@@ -661,15 +723,38 @@ mod tests {
         );
 
         cx.update(|cx| {
-            source.prepare_click(anchor)?;
+            source
+                .check_hit(anchor)
+                .context("clicking the simulated overflow again")?;
             open(anchor, cx);
             Ok::<_, anyhow::Error>(())
         })?;
-        let hwnd = wait_for_popup(&tray, false, cx).await?;
+        let hwnd = wait_for_popup(&tray, anchor, false, cx)
+            .await
+            .context("opening the passive dismissal test popup")?;
         ensure!(unsafe { ShowWindowAsync(source.0, SW_HIDE) } != 0);
-        wait_for_close(hwnd, cx)
+        wait_for_close(&tray, hwnd, cx)
             .await
             .context("dismissing after the overflow source closes")
+    }
+
+    async fn activate_test_host(main: AnyWindowHandle, cx: &mut AsyncApp) -> Result<()> {
+        let hwnd = main
+            .update(cx, |_, window, _| window_hwnd(window))?
+            .context("test host has no native window")?;
+        // Switch the UI thread's active window without depending on the desktop foreground.
+        unsafe { SetActiveWindow(hwnd) };
+        for _ in 0..40 {
+            if unsafe { GetActiveWindow() } == hwnd
+                && main.update(cx, |_, window, _| window.is_window_active())?
+            {
+                return Ok(());
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+        }
+        anyhow::bail!("the test host did not become active on the UI thread")
     }
 
     fn check_position(
@@ -745,27 +830,47 @@ mod tests {
 
     async fn wait_for_popup(
         tray: &TrayController,
+        anchor: (i32, i32),
         active: bool,
         cx: &mut AsyncApp,
     ) -> Result<HWND> {
+        let target = popup_position(anchor)
+            .context("could not calculate the tray popup test position")?
+            .client_origin;
+        let mut observed = None;
         for _ in 0..40 {
             if let MenuWindow::Open(handle) = tray.popup.window.get() {
-                let hwnd = handle.update(cx, |_, window, _| {
-                    (!active || window.is_window_active())
-                        .then(|| window_hwnd(window))
-                        .flatten()
+                let (hwnd, activated) = handle.update(cx, |_, window, _| {
+                    (window_hwnd(window), window.is_window_active())
                 })?;
-                if let Some(hwnd) = hwnd
-                    && unsafe { IsWindowVisible(hwnd) } != 0
-                {
-                    return Ok(hwnd);
+                if let Some(hwnd) = hwnd {
+                    let visible = unsafe { IsWindowVisible(hwnd) } != 0;
+                    let native_active = unsafe { GetActiveWindow() } == hwnd;
+                    let foreground = unsafe { GetForegroundWindow() } == hwnd;
+                    let mut origin = POINT::default();
+                    let position = (unsafe { ClientToScreen(hwnd, &mut origin) } != 0)
+                        .then_some((origin.x, origin.y));
+                    observed = Some((visible, activated, native_active, foreground, position));
+                    // The activation handler and passive monitor apply frame alignment asynchronously.
+                    if visible
+                        && activated == active
+                        && native_active == active
+                        && (active || !foreground)
+                        && position == Some((target.x, target.y))
+                    {
+                        return Ok(hwnd);
+                    }
                 }
             }
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
         }
-        None.context("tray menu window did not become visible in the expected activation state")
+        anyhow::bail!(
+            "tray menu was not ready (expect active={active} at ({}, {}), last visible/GPUI active/Win32 active/foreground/position={observed:?})",
+            target.x,
+            target.y,
+        )
     }
 
     fn send_key(window: HWND, key: usize) -> Result<()> {
@@ -812,15 +917,22 @@ mod tests {
         })
     }
 
-    async fn wait_for_close(hwnd: HWND, cx: &mut AsyncApp) -> Result<()> {
+    async fn wait_for_close(tray: &TrayController, hwnd: HWND, cx: &mut AsyncApp) -> Result<()> {
         for _ in 0..40 {
-            if unsafe { IsWindow(hwnd) } == 0 {
+            // The next request is accepted only after the GPUI view releases the menu state.
+            if matches!(tray.popup.window.get(), MenuWindow::Closed)
+                && unsafe { IsWindow(hwnd) } == 0
+            {
                 return Ok(());
             }
             cx.background_executor()
                 .timer(Duration::from_millis(50))
                 .await;
         }
-        anyhow::bail!("tray menu window did not close")
+        anyhow::bail!(
+            "tray menu did not close (native window present={}, GPUI state closed={})",
+            unsafe { IsWindow(hwnd) } != 0,
+            matches!(tray.popup.window.get(), MenuWindow::Closed),
+        )
     }
 }
