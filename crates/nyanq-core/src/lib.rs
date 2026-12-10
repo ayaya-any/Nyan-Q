@@ -96,6 +96,75 @@ mod tests {
         assert!(old_yaml.is_file());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_profile_catalog_recovers_before_importing() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = b"rules:\n  - MATCH,DIRECT\n";
+        let mut store = ProfileStore::open(dir.path());
+        let existing = store
+            .import_raw_content("Existing", yaml, ProfileKind::Local, "", 0, None)
+            .unwrap();
+        let catalog = store.metadata_path();
+        let original = std::fs::read(&catalog).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&catalog)
+            .unwrap();
+
+        assert!(store.delete_profile(&existing.id).is_err());
+        assert!(store.profile_path(&existing).is_file());
+        let mut reopened = ProfileStore::open(dir.path());
+        let error = reopened
+            .import_raw_content("Blocked", yaml, ProfileKind::Local, "", 0, None)
+            .unwrap_err();
+        assert!(error.contains("读取配置目录索引"));
+        drop(lock);
+        assert_eq!(std::fs::read(&catalog).unwrap(), original);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        let new = reopened
+            .import_raw_content("New", yaml, ProfileKind::Local, "", 0, None)
+            .unwrap();
+        let saved = ProfileStore::open(dir.path());
+        assert!(saved.find(&existing.id).is_some());
+        assert!(saved.find(&new.id).is_some());
+        assert_eq!(
+            saved.read_config_content(&existing.id).unwrap().as_bytes(),
+            yaml
+        );
+    }
+
+    #[test]
+    fn invalid_profile_catalog_is_never_replaced_by_an_import() {
+        for bytes in [
+            b"{broken".as_slice(),
+            br#"{"version":999,"active_id":"","profiles":[]}"#,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("catalog.json");
+            std::fs::write(&path, bytes).unwrap();
+            let mut store = ProfileStore::open(dir.path());
+            assert!(
+                store
+                    .import_raw_content(
+                        "New",
+                        b"rules: [MATCH,DIRECT]\n",
+                        ProfileKind::Local,
+                        "",
+                        0,
+                        None,
+                    )
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
     #[test]
     fn completed_subscription_refresh_replaces_yaml_saved_during_download() {
         let dir = tempfile::tempdir().unwrap();
@@ -119,6 +188,30 @@ mod tests {
             .apply_remote_download(&profile.id, downloaded.as_bytes(), None)
             .unwrap();
         assert_eq!(store.read_config_content(&profile.id).unwrap(), downloaded);
+    }
+
+    #[test]
+    fn imported_profile_becomes_active_even_with_an_existing_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProfileStore::open(dir.path());
+        let yaml = b"rules:\n  - MATCH,DIRECT\n";
+        let first = store
+            .import_raw_content("First", yaml, ProfileKind::Local, "", 0, None)
+            .unwrap();
+        let second = store
+            .import_raw_content(
+                "Second",
+                yaml,
+                ProfileKind::Remote,
+                "https://example.test/new",
+                24,
+                None,
+            )
+            .unwrap();
+        assert!(second.active);
+        let reopened = ProfileStore::open(dir.path());
+        assert_eq!(reopened.active_id(), second.id);
+        assert!(!reopened.find(&first.id).unwrap().active);
     }
 
     #[test]
@@ -224,12 +317,13 @@ rules:
             .import_raw_content("Sub", yaml, ProfileKind::Local, "", 0, None)
             .unwrap();
         assert_eq!(p2.name, "Sub (2)");
-        assert!(!p2.active);
-
-        store.set_active(&p2.id).unwrap();
+        assert!(p2.active);
         assert_eq!(store.active_id(), p2.id);
-        store.delete_profile(&p2.id).unwrap();
+
+        store.set_active(&p.id).unwrap();
         assert_eq!(store.active_id(), p.id);
+        store.delete_profile(&p.id).unwrap();
+        assert_eq!(store.active_id(), p2.id);
     }
 
     #[test]

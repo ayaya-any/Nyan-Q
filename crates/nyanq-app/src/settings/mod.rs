@@ -15,126 +15,187 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, Styled as _, Subscription, Window, div, img,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, Styled as _, Subscription, Window, div, img,
     prelude::FluentBuilder as _, px, rems,
 };
 use nyanq_core::paths::AppPaths;
 use nyanq_core::types::{AppSettings, CoreState, LogLevel};
 
+#[derive(Clone, Copy)]
+enum SettingsInput {
+    MixedPort,
+    ControllerPort,
+    DelayUrl,
+    CorePath,
+}
+
+impl SettingsInput {
+    const ALL: [Self; 4] = [
+        Self::MixedPort,
+        Self::ControllerPort,
+        Self::DelayUrl,
+        Self::CorePath,
+    ];
+
+    fn value(self, settings: &AppSettings) -> String {
+        match self {
+            Self::MixedPort => settings.mixed_port.to_string(),
+            Self::ControllerPort => settings.controller_port.to_string(),
+            Self::DelayUrl => settings.delay_test_url.clone(),
+            Self::CorePath => settings.core_path.clone(),
+        }
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct SettingsDraft {
+    edited_inputs: [bool; 4],
+    allow_lan: Option<bool>,
+    ipv6: Option<bool>,
+    tun_enabled: Option<bool>,
+    auto_launch: Option<bool>,
+    start_minimized: Option<bool>,
+    close_to_tray: Option<bool>,
+    app_log_level: Option<&'static str>,
+    app_log_to_file: Option<bool>,
+    log_level: Option<&'static str>,
+    auto_check_update: Option<bool>,
+}
+
 pub struct SettingsView {
     app: Entity<AppState>,
-    draft: AppSettings,
-    dirty: bool,
-    mixed_port_input: Entity<InputState>,
-    controller_port_input: Entity<InputState>,
-    delay_url_input: Entity<InputState>,
-    core_path_input: Entity<InputState>,
+    draft: SettingsDraft,
+    inputs: [Entity<InputState>; 4],
     _subs: Vec<Subscription>,
 }
 
 impl SettingsView {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial = app.read(cx).settings.clone();
-        let mixed_port_input =
-            cx.new(|cx| InputState::new(window, cx).default_value(initial.mixed_port.to_string()));
-        let controller_port_input = cx.new(|cx| {
-            InputState::new(window, cx).default_value(initial.controller_port.to_string())
-        });
-        let delay_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(nyanq_core::types::DEFAULT_DELAY_TEST_URL)
-                .default_value(initial.delay_test_url.clone())
-        });
-        let core_path_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("留空自动查找应用目录内 mihomo.exe")
-                .default_value(initial.core_path.clone())
-        });
-
-        let mut subs = Vec::new();
-        subs.push(cx.observe(&app, |this, app, cx| {
-            let live = app.read(cx).settings.clone();
-            if !this.dirty {
-                this.draft = live;
-            } else {
-                this.draft.theme = live.theme;
-            }
-            cx.notify();
-        }));
-
-        for inp in [
-            &mixed_port_input,
-            &controller_port_input,
-            &delay_url_input,
-            &core_path_input,
-        ] {
-            subs.push(cx.subscribe(inp, |this, _, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.dirty = true;
-                    cx.notify();
+        let inputs = SettingsInput::ALL.map(|field| {
+            cx.new(|cx| {
+                let input = InputState::new(window, cx).default_value(field.value(&initial));
+                match field {
+                    SettingsInput::DelayUrl => {
+                        input.placeholder(nyanq_core::types::DEFAULT_DELAY_TEST_URL)
+                    }
+                    SettingsInput::CorePath => {
+                        input.placeholder("留空自动查找应用目录内 mihomo.exe")
+                    }
+                    _ => input,
                 }
-            }));
+            })
+        });
+
+        let mut subs = vec![cx.observe_in(&app, window, |this, _, window, cx| {
+            this.sync_inputs(window, cx);
+            cx.notify();
+        })];
+        for field in SettingsInput::ALL {
+            subs.push(
+                cx.subscribe(&inputs[field as usize], move |this, input, event, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let live = field.value(&this.app.read(cx).settings);
+                        this.draft.edited_inputs[field as usize] =
+                            input.read(cx).value().as_str() != live;
+                        cx.notify();
+                    }
+                }),
+            );
         }
 
         Self {
             app,
-            draft: initial,
-            dirty: false,
-            mixed_port_input,
-            controller_port_input,
-            delay_url_input,
-            core_path_input,
+            draft: SettingsDraft::default(),
+            inputs,
             _subs: subs,
         }
     }
 
-    fn apply_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mixed: u16 = match self.mixed_port_input.read(cx).value().trim().parse() {
-            Ok(p) if p >= 1 => p,
-            _ => {
-                self.app.update(cx, |s, cx| {
-                    s.emit_notify(
-                        LogLevel::Error,
-                        "混合代理端口需为 1 ~ 65535 之间的整数",
-                        cx,
-                    )
-                });
-                return;
-            }
-        };
-        let ctrl: u16 = match self.controller_port_input.read(cx).value().trim().parse() {
-            Ok(p) if p >= 1 => p,
-            _ => {
-                self.app.update(cx, |s, cx| {
-                    s.emit_notify(
-                        LogLevel::Error,
-                        "控制器端口需为 1 ~ 65535 之间的整数",
-                        cx,
-                    )
-                });
-                return;
-            }
-        };
-        let mut next = self.draft.clone();
-        next.mixed_port = mixed;
-        next.controller_port = ctrl;
-        next.delay_test_url = self.delay_url_input.read(cx).value().trim().to_string();
-        next.core_path = self.core_path_input.read(cx).value().trim().to_string();
-        next.theme = self.app.read(cx).settings.theme.clone();
+    fn input(&self, field: SettingsInput) -> &Entity<InputState> {
+        &self.inputs[field as usize]
+    }
 
-        self.app.update(cx, |s, cx| s.update_settings(next, cx));
-        let applied = self.app.read(cx).settings.clone();
-        self.draft = applied.clone();
-        self.dirty = false;
-        self.mixed_port_input.update(cx, |i, cx| {
-            i.set_value(applied.mixed_port.to_string(), window, cx)
-        });
-        self.controller_port_input.update(cx, |i, cx| {
-            i.set_value(applied.controller_port.to_string(), window, cx)
-        });
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for field in SettingsInput::ALL {
+            if self.draft.edited_inputs[field as usize] {
+                continue;
+            }
+            let live = field.value(&self.app.read(cx).settings);
+            let input = self.input(field);
+            if input.read(cx).value().as_str() != live {
+                input.update(cx, |input, cx| input.set_value(live, window, cx));
+            }
+        }
+    }
+
+    fn edited_settings(&self, cx: &App) -> Result<AppSettings, String> {
+        let mut settings = self.app.read(cx).settings.clone();
+        for field in SettingsInput::ALL {
+            if !self.draft.edited_inputs[field as usize] {
+                continue;
+            }
+            let value = self.input(field).read(cx).value();
+            let value = value.trim();
+            let port = || value.parse::<u16>().ok().filter(|&port| port > 0);
+            match field {
+                SettingsInput::MixedPort => {
+                    settings.mixed_port =
+                        port().ok_or_else(|| "混合代理端口需为 1 ~ 65535 之间的整数".to_string())?
+                }
+                SettingsInput::ControllerPort => {
+                    settings.controller_port =
+                        port().ok_or_else(|| "控制器端口需为 1 ~ 65535 之间的整数".to_string())?
+                }
+                SettingsInput::DelayUrl => settings.delay_test_url = value.to_string(),
+                SettingsInput::CorePath => settings.core_path = value.to_string(),
+            }
+        }
+        settings.allow_lan = self.draft.allow_lan.unwrap_or(settings.allow_lan);
+        settings.ipv6 = self.draft.ipv6.unwrap_or(settings.ipv6);
+        settings.tun_enabled = self.draft.tun_enabled.unwrap_or(settings.tun_enabled);
+        settings.auto_launch = self.draft.auto_launch.unwrap_or(settings.auto_launch);
+        settings.start_minimized = self
+            .draft
+            .start_minimized
+            .unwrap_or(settings.start_minimized);
+        settings.close_to_tray = self.draft.close_to_tray.unwrap_or(settings.close_to_tray);
+        settings.app_log_level = self
+            .draft
+            .app_log_level
+            .map(str::to_string)
+            .unwrap_or(settings.app_log_level);
+        settings.app_log_to_file = self
+            .draft
+            .app_log_to_file
+            .unwrap_or(settings.app_log_to_file);
+        settings.log_level = self
+            .draft
+            .log_level
+            .map(str::to_string)
+            .unwrap_or(settings.log_level);
+        settings.auto_check_update = self
+            .draft
+            .auto_check_update
+            .unwrap_or(settings.auto_check_update);
+        Ok(settings)
+    }
+
+    fn apply_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = self
+            .edited_settings(cx)
+            .and_then(|next| self.app.update(cx, |s, cx| s.update_settings(next, cx)));
+        if let Err(error) = result {
+            self.app
+                .update(cx, |s, cx| s.emit_notify(LogLevel::Error, error, cx));
+            return;
+        }
+
+        self.draft = SettingsDraft::default();
+        self.sync_inputs(window, cx);
         self.app
-            .update(cx, |s, cx| s.emit_notify(LogLevel::Info, "设置已保存并应用", cx));
+            .update(cx, |s, cx| s.emit_notify(LogLevel::Info, "设置已保存", cx));
         cx.notify();
     }
 
@@ -145,19 +206,18 @@ impl SettingsView {
             multiple: false,
             prompt: Some("选择 mihomo.exe 内核可执行文件".into()),
         });
-        let inp = self.core_path_input.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
+                && let Some(path) = paths.first()
             {
-                let path_str = path.to_string_lossy().into_owned();
-                let _ = cx.update(|window, cx| {
-                    inp.update(cx, |i, cx| i.set_value(path_str.clone(), window, cx));
-                    let _ = this.update(cx, |view, cx| {
-                        view.draft.core_path = path_str;
-                        view.dirty = true;
-                        cx.notify();
-                    });
+                let path = path.to_string_lossy().into_owned();
+                let _ = this.update_in(cx, |view, window, cx| {
+                    let field = SettingsInput::CorePath;
+                    view.draft.edited_inputs[field as usize] =
+                        path != field.value(&view.app.read(cx).settings);
+                    view.input(field)
+                        .update(cx, |input, cx| input.set_value(path, window, cx));
+                    cx.notify();
                 });
             }
         })
@@ -176,18 +236,23 @@ impl Render for SettingsView {
         let update_status = state.update_status_text.clone();
         let latest_update = state.latest_update.clone();
 
+        let dirty = self.draft != SettingsDraft::default();
         let mut header_actions = Vec::new();
-        if self.dirty {
+        if dirty {
             header_actions.push(m3_pill("未保存", PillTone::Warning, true, cx).into_any_element());
         }
         header_actions.push(
             Button::new("settings-apply")
-                .when(self.dirty, |button| button.primary())
+                .when(dirty, |button| button.primary())
                 .h_10()
                 .px_4()
                 .icon(IconName::Check)
-                .label(if self.dirty { "保存并应用" } else { "已应用" })
-                .disabled(!self.dirty)
+                .label(if dirty {
+                    "保存并应用"
+                } else {
+                    "已应用"
+                })
+                .disabled(!dirty)
                 .on_click(cx.listener(|this, _, window, cx| this.apply_draft(window, cx)))
                 .into_any_element(),
         );
@@ -236,9 +301,11 @@ impl Render for SettingsView {
                     IconName::ArrowLeftRight,
                     "混合代理端口",
                     "HTTP / SOCKS5 共用端口",
-                    div()
-                        .w(rems(7.25))
-                        .child(m3_text_input(&self.mixed_port_input, cx).text_center().aria_label("混合代理端口")),
+                    div().w(rems(7.25)).child(
+                        m3_text_input(self.input(SettingsInput::MixedPort), cx)
+                            .text_center()
+                            .aria_label("混合代理端口"),
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -246,9 +313,11 @@ impl Render for SettingsView {
                     IconName::SlidersHorizontal,
                     "外部控制器端口",
                     "本机 RESTful API，仅监听 127.0.0.1",
-                    div()
-                        .w(rems(7.25))
-                        .child(m3_text_input(&self.controller_port_input, cx).text_center().aria_label("外部控制器端口")),
+                    div().w(rems(7.25)).child(
+                        m3_text_input(self.input(SettingsInput::ControllerPort), cx)
+                            .text_center()
+                            .aria_label("外部控制器端口"),
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -259,10 +328,10 @@ impl Render for SettingsView {
                     Switch::new("settings-allow-lan")
                         .large()
                         .accessibility_label("允许局域网连接")
-                        .checked(self.draft.allow_lan)
+                        .checked(self.draft.allow_lan.unwrap_or(state.settings.allow_lan))
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
-                            this.draft.allow_lan = *c;
-                            this.dirty = true;
+                            this.draft.allow_lan =
+                                (*c != this.app.read(cx).settings.allow_lan).then_some(*c);
                             cx.notify();
                         })),
                     cx,
@@ -275,10 +344,9 @@ impl Render for SettingsView {
                     Switch::new("settings-ipv6")
                         .large()
                         .accessibility_label("启用 IPv6")
-                        .checked(self.draft.ipv6)
+                        .checked(self.draft.ipv6.unwrap_or(state.settings.ipv6))
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
-                            this.draft.ipv6 = *c;
-                            this.dirty = true;
+                            this.draft.ipv6 = (*c != this.app.read(cx).settings.ipv6).then_some(*c);
                             cx.notify();
                         })),
                     cx,
@@ -291,10 +359,10 @@ impl Render for SettingsView {
                     Switch::new("settings-tun")
                         .large()
                         .accessibility_label("TUN 模式")
-                        .checked(self.draft.tun_enabled)
+                        .checked(self.draft.tun_enabled.unwrap_or(state.settings.tun_enabled))
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
-                            this.draft.tun_enabled = *c;
-                            this.dirty = true;
+                            this.draft.tun_enabled =
+                                (*c != this.app.read(cx).settings.tun_enabled).then_some(*c);
                             cx.notify();
                         })),
                     cx,
@@ -304,9 +372,10 @@ impl Render for SettingsView {
                     IconName::Gauge,
                     "延迟测试地址",
                     "节点测速时请求的轻量 HTTP 204 端点",
-                    div()
-                        .w(px(310.))
-                        .child(m3_text_input(&self.delay_url_input, cx).aria_label("延迟测试地址")),
+                    div().w(px(310.)).child(
+                        m3_text_input(self.input(SettingsInput::DelayUrl), cx)
+                            .aria_label("延迟测试地址"),
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -326,10 +395,10 @@ impl Render for SettingsView {
                     Switch::new("settings-autolaunch")
                         .large()
                         .accessibility_label("开机自动启动")
-                        .checked(self.draft.auto_launch)
+                        .checked(self.draft.auto_launch.unwrap_or(state.settings.auto_launch))
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
-                            this.draft.auto_launch = *c;
-                            this.dirty = true;
+                            this.draft.auto_launch =
+                                (*c != this.app.read(cx).settings.auto_launch).then_some(*c);
                             cx.notify();
                         })),
                     cx,
@@ -342,10 +411,14 @@ impl Render for SettingsView {
                     Switch::new("settings-start-min")
                         .large()
                         .accessibility_label("启动时最小化到托盘")
-                        .checked(self.draft.start_minimized)
+                        .checked(
+                            self.draft
+                                .start_minimized
+                                .unwrap_or(state.settings.start_minimized),
+                        )
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
-                            this.draft.start_minimized = *c;
-                            this.dirty = true;
+                            this.draft.start_minimized =
+                                (*c != this.app.read(cx).settings.start_minimized).then_some(*c);
                             cx.notify();
                         })),
                     cx,
@@ -358,10 +431,14 @@ impl Render for SettingsView {
                     Switch::new("settings-close-tray")
                         .large()
                         .accessibility_label("关闭窗口时隐藏到托盘")
-                        .checked(self.draft.close_to_tray)
+                        .checked(
+                            self.draft
+                                .close_to_tray
+                                .unwrap_or(state.settings.close_to_tray),
+                        )
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
-                            this.draft.close_to_tray = *c;
-                            this.dirty = true;
+                            this.draft.close_to_tray =
+                                (*c != this.app.read(cx).settings.close_to_tray).then_some(*c);
                             cx.notify();
                         })),
                     cx,
@@ -372,7 +449,11 @@ impl Render for SettingsView {
         );
 
         // ---- 4. 日志 ----
-        let app_log_ix = match self.draft.app_log_level.as_str() {
+        let app_log_ix = match self
+            .draft
+            .app_log_level
+            .unwrap_or(state.settings.app_log_level.as_str())
+        {
             "error" => 0,
             "warning" => 1,
             "debug" => 3,
@@ -394,14 +475,15 @@ impl Render for SettingsView {
                         true,
                         move |ix, _, cx| {
                             view_for_app_log.update(cx, |this, cx| {
-                                this.draft.app_log_level = match ix {
+                                let level = match ix {
                                     0 => "error",
                                     1 => "warning",
                                     3 => "debug",
                                     _ => "info",
-                                }
-                                .to_string();
-                                this.dirty = true;
+                                };
+                                this.draft.app_log_level = (level
+                                    != this.app.read(cx).settings.app_log_level)
+                                    .then_some(level);
                                 cx.notify();
                             });
                         },
@@ -417,10 +499,14 @@ impl Render for SettingsView {
                     Switch::new("settings-log-file")
                         .large()
                         .accessibility_label("写入日志文件")
-                        .checked(self.draft.app_log_to_file)
+                        .checked(
+                            self.draft
+                                .app_log_to_file
+                                .unwrap_or(state.settings.app_log_to_file),
+                        )
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
-                            this.draft.app_log_to_file = *c;
-                            this.dirty = true;
+                            this.draft.app_log_to_file =
+                                (*c != this.app.read(cx).settings.app_log_to_file).then_some(*c);
                             cx.notify();
                         })),
                     cx,
@@ -431,14 +517,19 @@ impl Render for SettingsView {
         );
 
         // ---- 5. 内核 ----
-        let core_log_ix = match self.draft.log_level.as_str() {
+        let core_log_ix = match self
+            .draft
+            .log_level
+            .unwrap_or(state.settings.log_level.as_str())
+        {
             "silent" => 0,
             "error" => 1,
             "warning" => 2,
             "debug" => 4,
             _ => 3,
         };
-        let resolved_core = AppPaths::resolve_core_path(&self.core_path_input.read(cx).value());
+        let resolved_core =
+            AppPaths::resolve_core_path(&self.input(SettingsInput::CorePath).read(cx).value());
         let data_dir_str = AppPaths::data_dir().to_string_lossy().into_owned();
         let app_restart = self.app.clone();
         let view_for_core_log = cx.entity();
@@ -497,9 +588,10 @@ impl Render for SettingsView {
                         .items_center()
                         .gap_2()
                         .child(
-                            div()
-                                .w(rems(17.5))
-                                .child(m3_text_input(&self.core_path_input, cx).aria_label("Mihomo 可执行文件")),
+                            div().w(rems(17.5)).child(
+                                m3_text_input(self.input(SettingsInput::CorePath), cx)
+                                    .aria_label("Mihomo 可执行文件"),
+                            ),
                         )
                         .child(
                             m3_icon_btn(
@@ -525,15 +617,16 @@ impl Render for SettingsView {
                         true,
                         move |ix, _, cx| {
                             view_for_core_log.update(cx, |this, cx| {
-                                this.draft.log_level = match ix {
+                                let level = match ix {
                                     0 => "silent",
                                     1 => "error",
                                     2 => "warning",
                                     4 => "debug",
                                     _ => "info",
-                                }
-                                .to_string();
-                                this.dirty = true;
+                                };
+                                this.draft.log_level = (level
+                                    != this.app.read(cx).settings.log_level)
+                                    .then_some(level);
                                 cx.notify();
                             });
                         },
@@ -683,10 +776,14 @@ impl Render for SettingsView {
                     Switch::new("settings-auto-update")
                         .large()
                         .accessibility_label("自动检查更新")
-                        .checked(self.draft.auto_check_update)
+                        .checked(
+                            self.draft
+                                .auto_check_update
+                                .unwrap_or(state.settings.auto_check_update),
+                        )
                         .on_change(cx.listener(|this, c: &bool, _, cx| {
-                            this.draft.auto_check_update = *c;
-                            this.dirty = true;
+                            this.draft.auto_check_update =
+                                (*c != this.app.read(cx).settings.auto_check_update).then_some(*c);
                             cx.notify();
                         })),
                     cx,

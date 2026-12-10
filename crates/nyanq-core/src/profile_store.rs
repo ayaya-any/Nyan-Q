@@ -30,6 +30,7 @@ pub struct ProfileStore {
     dir: PathBuf,
     profiles: Vec<Profile>,
     active_id: String,
+    load_error: Option<String>,
 }
 
 impl ProfileStore {
@@ -38,8 +39,9 @@ impl ProfileStore {
             dir: dir.into(),
             profiles: Vec::new(),
             active_id: String::new(),
+            load_error: None,
         };
-        store.load();
+        let _ = store.load();
         store
     }
 
@@ -75,67 +77,86 @@ impl ProfileStore {
         self.profiles.iter().find(|p| p.id == id)
     }
 
-    pub fn load(&mut self) {
-        self.profiles.clear();
-        self.active_id.clear();
-        let meta_path = self.metadata_path();
-        let Ok(raw) = std::fs::read_to_string(&meta_path) else {
-            return;
-        };
-        let Ok(catalog) = serde_json::from_str::<ProfilesCatalog>(&raw) else {
-            return;
-        };
-
-        if catalog.version != CATALOG_VERSION {
-            return;
-        }
-
-        let count = catalog.profiles.len();
-        self.active_id = catalog.active_id;
-        self.profiles = catalog
-            .profiles
-            .into_iter()
-            .filter(|p| {
-                !p.id.is_empty() && !p.file_name.is_empty() && self.profile_path(p).is_file()
-            })
-            .collect();
-        for profile in &mut self.profiles {
-            profile.name = sanitize_name(&profile.name);
-            profile.update_interval_hours = clamp_interval(profile.update_interval_hours);
-        }
-        if self.ensure_active() || self.profiles.len() != count {
-            let _ = self.save_metadata();
-        }
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
-    fn ensure_active(&mut self) -> bool {
-        let mut changed = false;
-        let has_active = !self.active_id.is_empty()
-            && self.profiles.iter().any(|p| p.id == self.active_id);
-        if !has_active {
-            if let Some(first) = self.profiles.first() {
-                self.active_id = first.id.clone();
-            } else {
+    pub fn load(&mut self) -> Result<(), String> {
+        let result = self.load_catalog();
+        self.load_error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn load_catalog(&mut self) -> Result<(), String> {
+        let raw = match std::fs::read(self.metadata_path()) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.profiles.clear();
                 self.active_id.clear();
+                return Ok(());
             }
-            changed = true;
+            Err(error) => return Err(format!("读取配置目录索引失败：{error}")),
+        };
+        let catalog: ProfilesCatalog = serde_json::from_slice(&raw)
+            .map_err(|error| format!("解析配置目录索引失败：{error}"))?;
+        if catalog.version != CATALOG_VERSION {
+            return Err(format!("不支持的配置目录索引版本：{}", catalog.version));
+        }
+
+        let mut profiles = Vec::with_capacity(catalog.profiles.len());
+        for mut profile in catalog.profiles {
+            if profile.id.is_empty() || profile.file_name.is_empty() {
+                continue;
+            }
+            match std::fs::metadata(self.profile_path(&profile)) {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("检查配置文件失败：{error}")),
+            }
+            profile.name = sanitize_name(&profile.name);
+            profile.update_interval_hours = clamp_interval(profile.update_interval_hours);
+            profiles.push(profile);
+        }
+        self.active_id = catalog.active_id;
+        self.profiles = profiles;
+        self.ensure_active();
+        Ok(())
+    }
+
+    fn ensure_catalog_loaded(&mut self) -> Result<(), String> {
+        if self.load_error.is_some() {
+            self.load()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_active(&mut self) {
+        if self.find(&self.active_id).is_none() {
+            self.active_id = self
+                .profiles
+                .first()
+                .map_or_else(String::new, |p| p.id.clone());
         }
         for p in &mut self.profiles {
             p.active = p.id == self.active_id;
         }
-        changed
     }
 
-    pub fn save_metadata(&self) -> Result<(), String> {
+    fn commit_catalog<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> Result<T, String> {
+        let mut draft = self.clone();
+        let result = edit(&mut draft);
         let catalog = ProfilesCatalog {
             version: CATALOG_VERSION,
-            active_id: self.active_id.clone(),
-            profiles: self.profiles.clone(),
+            active_id: draft.active_id.clone(),
+            profiles: draft.profiles.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&catalog)
             .map_err(|e| format!("序列化配置元数据失败：{e}"))?;
         write_file_atomic(&self.metadata_path(), &bytes)
-            .map_err(|e| format!("写入配置目录索引失败：{e}"))
+            .map_err(|e| format!("写入配置目录索引失败：{e}"))?;
+        *self = draft;
+        Ok(result)
     }
 
     pub fn unique_name(&self, desired: &str, exclude_id: Option<&str>) -> String {
@@ -207,6 +228,7 @@ impl ProfileStore {
         update_interval_hours: u32,
         user_info: Option<SubscriptionUserInfo>,
     ) -> Result<Profile, String> {
+        self.ensure_catalog_loaded()?;
         Self::validate_content(data)?;
         std::fs::create_dir_all(&self.dir)
             .map_err(|e| format!("创建配置目录失败：{e}"))?;
@@ -236,26 +258,49 @@ impl ProfileStore {
             },
             active: false,
         };
-        self.profiles.push(profile);
-        if self.active_id.is_empty() {
-            self.active_id = id.clone();
+        let result = self.commit_catalog(|draft| {
+            draft.profiles.push(profile);
+            draft.active_id = id;
+            draft.ensure_active();
+            draft.profiles.last().cloned().expect("inserted profile")
+        });
+        if result.is_err() {
+            let _ = std::fs::remove_file(&target);
         }
-        self.ensure_active();
-        self.save_metadata()?;
-        Ok(self.find(&id).cloned().expect("inserted profile"))
+        result
     }
 
     pub fn set_active(&mut self, id: &str) -> Result<Profile, String> {
-        if !self.profiles.iter().any(|p| p.id == id) {
-            return Err("未找到指定配置".to_string());
-        }
-        self.active_id = id.to_string();
-        self.ensure_active();
-        self.save_metadata()?;
-        Ok(self.find(id).cloned().expect("active profile"))
+        self.ensure_catalog_loaded()?;
+        let index = self.profile_index(id)?;
+        self.commit_catalog(|draft| {
+            draft.active_id = id.to_string();
+            draft.ensure_active();
+            draft.profiles[index].clone()
+        })
+    }
+
+    fn profile_index(&self, id: &str) -> Result<usize, String> {
+        self.profiles
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| "未找到指定配置".to_string())
+    }
+
+    fn commit_profile(
+        &mut self,
+        index: usize,
+        edit: impl FnOnce(&mut Profile),
+    ) -> Result<Profile, String> {
+        self.commit_catalog(|draft| {
+            let profile = &mut draft.profiles[index];
+            edit(profile);
+            profile.clone()
+        })
     }
 
     pub fn rename_profile(&mut self, id: &str, new_name: &str) -> Result<Profile, String> {
+        self.ensure_catalog_loaded()?;
         let cleaned = sanitize_name(new_name);
         if cleaned.is_empty() || new_name.trim().is_empty() {
             return Err("配置名称不能为空".to_string());
@@ -267,13 +312,8 @@ impl ProfileStore {
         {
             return Err(format!("已存在名为“{cleaned}”的配置"));
         }
-        let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) else {
-            return Err("未找到指定配置".to_string());
-        };
-        p.name = cleaned;
-        let cloned = p.clone();
-        self.save_metadata()?;
-        Ok(cloned)
+        let index = self.profile_index(id)?;
+        self.commit_profile(index, |p| p.name = cleaned)
     }
 
     pub fn update_remote_settings(
@@ -283,6 +323,7 @@ impl ProfileStore {
         new_url: &str,
         update_interval_hours: u32,
     ) -> Result<Profile, String> {
+        self.ensure_catalog_loaded()?;
         validate_subscription_url(new_url)?;
         let cleaned = sanitize_name(new_name);
         if new_name.trim().is_empty() {
@@ -295,25 +336,18 @@ impl ProfileStore {
         {
             return Err(format!("已存在名为“{cleaned}”的配置"));
         }
-        let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) else {
-            return Err("未找到指定配置".to_string());
-        };
-        p.name = cleaned;
-        p.url = new_url.trim().to_string();
-        p.update_interval_hours = clamp_interval(update_interval_hours);
-        let cloned = p.clone();
-        self.save_metadata()?;
-        Ok(cloned)
+        let index = self.profile_index(id)?;
+        self.commit_profile(index, |p| {
+            p.name = cleaned;
+            p.url = new_url.trim().to_string();
+            p.update_interval_hours = clamp_interval(update_interval_hours);
+        })
     }
 
     pub fn set_update_interval(&mut self, id: &str, hours: u32) -> Result<Profile, String> {
-        let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) else {
-            return Err("未找到指定配置".to_string());
-        };
-        p.update_interval_hours = clamp_interval(hours);
-        let cloned = p.clone();
-        self.save_metadata()?;
-        Ok(cloned)
+        self.ensure_catalog_loaded()?;
+        let index = self.profile_index(id)?;
+        self.commit_profile(index, |p| p.update_interval_hours = clamp_interval(hours))
     }
 
     pub fn read_config_content(&self, id: &str) -> Result<String, String> {
@@ -325,23 +359,18 @@ impl ProfileStore {
     }
 
     pub fn save_config_content(&mut self, id: &str, content: &str) -> Result<Profile, String> {
+        self.ensure_catalog_loaded()?;
         let normalized = if content.ends_with('\n') {
             content.to_string()
         } else {
             format!("{content}\n")
         };
         Self::validate_content(normalized.as_bytes())?;
-        let Some(profile) = self.find(id).cloned() else {
-            return Err("未找到指定配置".to_string());
-        };
-        let path = self.profile_path(&profile);
+        let index = self.profile_index(id)?;
+        let path = self.profile_path(&self.profiles[index]);
         write_file_atomic(&path, normalized.as_bytes())
             .map_err(|e| format!("写入配置文件失败：{e}"))?;
-        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) {
-            p.updated_at = Some(Utc::now());
-        }
-        self.save_metadata()?;
-        Ok(self.find(id).cloned().expect("saved profile"))
+        self.commit_profile(index, |p| p.updated_at = Some(Utc::now()))
     }
 
     pub fn apply_remote_download(
@@ -350,14 +379,13 @@ impl ProfileStore {
         data: &[u8],
         user_info: Option<SubscriptionUserInfo>,
     ) -> Result<Profile, String> {
+        self.ensure_catalog_loaded()?;
         Self::validate_content(data)?;
-        let Some(profile) = self.find(id).cloned() else {
-            return Err("未找到指定配置".to_string());
-        };
-        let path = self.profile_path(&profile);
+        let index = self.profile_index(id)?;
+        let path = self.profile_path(&self.profiles[index]);
         // A successful subscription refresh replaces the local YAML, including any edits saved while downloading.
         write_file_atomic(&path, data).map_err(|e| format!("写入订阅文件失败：{e}"))?;
-        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) {
+        self.commit_profile(index, |p| {
             p.updated_at = Some(Utc::now());
             if let Some(ui) = user_info {
                 p.upload = ui.upload;
@@ -365,22 +393,18 @@ impl ProfileStore {
                 p.total = ui.total;
                 p.expire_at = ui.expire_at;
             }
-        }
-        self.save_metadata()?;
-        Ok(self.find(id).cloned().expect("refreshed profile"))
+        })
     }
 
     pub fn delete_profile(&mut self, id: &str) -> Result<(), String> {
-        let Some(pos) = self.profiles.iter().position(|p| p.id == id) else {
-            return Err("未找到指定配置".to_string());
-        };
-        let removed = self.profiles.remove(pos);
+        self.ensure_catalog_loaded()?;
+        let index = self.profile_index(id)?;
+        let removed = self.commit_catalog(|draft| {
+            let removed = draft.profiles.remove(index);
+            draft.ensure_active();
+            removed
+        })?;
         let _ = std::fs::remove_file(self.profile_path(&removed));
-        if self.active_id == id {
-            self.active_id.clear();
-        }
-        self.ensure_active();
-        self.save_metadata()?;
         Ok(())
     }
 

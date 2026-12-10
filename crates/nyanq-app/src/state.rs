@@ -48,6 +48,11 @@ struct PendingCoreUpdate {
     mode: bool,
 }
 
+struct PendingTunRequest {
+    enabled: bool,
+    start_core: bool,
+}
+
 struct ScriptRollback {
     remote_version: String,
     previous_version: String,
@@ -336,7 +341,7 @@ pub struct AppState {
     core_operations: Arc<CoreOperations>,
     active_core_api: Option<MihomoApi>,
     pending_core_update: PendingCoreUpdate,
-    pending_tun_request: Option<bool>,
+    pending_tun_request: Option<PendingTunRequest>,
     shutting_down: bool,
 
     _tasks: Vec<Task<()>>,
@@ -446,6 +451,10 @@ impl AppState {
         if demo {
             state.populate_demo_data();
         } else {
+            if let Some(error) = state.profiles.load_error() {
+                let message = format!("配置目录索引未能加载，已保留原文件：{error}");
+                state.append_log(LogLevel::Error, message);
+            }
             if let Some(error) = state.scripts.load_error() {
                 let message = format!("脚本目录未能加载，已保留原文件：{error}");
                 state.append_log(LogLevel::Error, message);
@@ -584,8 +593,32 @@ impl AppState {
     // Core Lifecycle: Start / Stop / Restart / Hot-Reload
     // =========================================================================
 
+    pub fn start_on_launch(&mut self, cx: &mut Context<Self>) {
+        self.start_on_launch_with(SettingsStore::is_elevated(), ensure_tun_helper, cx);
+    }
+
+    fn start_on_launch_with(
+        &mut self,
+        elevated: bool,
+        ensure_helper: impl FnOnce() -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.demo || self.profiles.active_profile().is_none() {
+            return;
+        }
+        if !self.settings.tun_enabled || elevated {
+            self.start_core(cx);
+            return;
+        }
+        self.prepare_tun_helper(true, ensure_helper, cx);
+    }
+
     pub fn start_core(&mut self, cx: &mut Context<Self>) {
         if self.shutting_down {
+            return;
+        }
+        if let Some(request) = &mut self.pending_tun_request {
+            request.start_core = true;
             return;
         }
         if self.demo {
@@ -600,6 +633,12 @@ impl AppState {
             return;
         }
 
+        if self.profiles.load_error().is_some()
+            && let Err(error) = self.profiles.load()
+        {
+            self.emit_notify(LogLevel::Error, error, cx);
+            return;
+        }
         let Some(active) = self.profiles.active_profile().cloned() else {
             self.emit_notify(
                 LogLevel::Warning,
@@ -868,6 +907,10 @@ impl AppState {
         let operations = self.core_operations.clone();
         let request = operations.begin_lifecycle();
         if self.core_state == CoreState::Stopped {
+            if let Some(pending) = &mut self.pending_tun_request {
+                pending.start_core = restart_after;
+                return;
+            }
             if restart_after {
                 self.start_core(cx);
             }
@@ -1219,17 +1262,7 @@ impl AppState {
     }
 
     pub fn set_tun_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.set_tun_enabled_with(
-            enabled,
-            SettingsStore::is_elevated(),
-            || {
-                if token_path().is_file() && ServiceClient::wait_until_available(1200) {
-                    return Ok(());
-                }
-                ServiceInstaller::install()
-            },
-            cx,
-        );
+        self.set_tun_enabled_with(enabled, SettingsStore::is_elevated(), ensure_tun_helper, cx);
     }
 
     fn set_tun_enabled_with(
@@ -1242,8 +1275,11 @@ impl AppState {
         if self.shutting_down {
             return;
         }
-        if let Some(requested) = &mut self.pending_tun_request {
-            *requested = enabled;
+        if let Some(request) = &mut self.pending_tun_request {
+            request.enabled = enabled;
+            if !enabled && self.settings.tun_enabled {
+                self.apply_tun_enabled(false, cx);
+            }
             return;
         }
         if self.settings.tun_enabled == enabled {
@@ -1254,7 +1290,26 @@ impl AppState {
             return;
         }
 
-        self.pending_tun_request = Some(enabled);
+        self.prepare_tun_helper(false, ensure_helper, cx);
+    }
+
+    fn prepare_tun_helper(
+        &mut self,
+        start_core: bool,
+        ensure_helper: impl FnOnce() -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shutting_down {
+            return;
+        }
+        if let Some(request) = &mut self.pending_tun_request {
+            request.start_core |= start_core;
+            return;
+        }
+        self.pending_tun_request = Some(PendingTunRequest {
+            enabled: true,
+            start_core,
+        });
         self.append_log(LogLevel::Info, "正在检查或安装 NyanQHelperService…");
         cx.notify();
 
@@ -1262,18 +1317,34 @@ impl AppState {
             let ready = cx.background_spawn(async move { ensure_helper() }).await;
 
             let _ = this.update(cx, |state, cx| {
-                let requested = state.pending_tun_request.take();
-                if requested != Some(true) || state.shutting_down {
+                let Some(request) = state.pending_tun_request.take() else {
+                    return;
+                };
+                if state.shutting_down {
                     return;
                 }
-                match ready {
-                    Ok(()) => {
-                        state.append_log(LogLevel::Info, "Helper 服务已就绪，正在启用 TUN 模式");
-                        state.apply_tun_enabled(true, cx);
+                if request.enabled {
+                    match ready {
+                        Ok(()) if !state.settings.tun_enabled => {
+                            state
+                                .append_log(LogLevel::Info, "Helper 服务已就绪，正在启用 TUN 模式");
+                            state.apply_tun_enabled(true, cx);
+                        }
+                        Ok(()) => {}
+                        Err(error) => {
+                            if state.settings.tun_enabled {
+                                state.apply_tun_enabled(false, cx);
+                            }
+                            state.emit_notify(
+                                LogLevel::Error,
+                                format!("启用 TUN 失败：{error}"),
+                                cx,
+                            );
+                        }
                     }
-                    Err(error) => {
-                        state.emit_notify(LogLevel::Error, format!("启用 TUN 失败：{error}"), cx);
-                    }
+                }
+                if request.start_core {
+                    state.start_core(cx);
                 }
             });
         })
@@ -1308,7 +1379,15 @@ impl AppState {
         cx.notify();
     }
 
-    pub fn update_settings(&mut self, mut next: AppSettings, cx: &mut Context<Self>) {
+    pub fn update_settings(
+        &mut self,
+        mut next: AppSettings,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.shutting_down {
+            return Err("应用正在退出，暂时无法保存设置".to_string());
+        }
+        next.core_path = next.core_path.trim().to_string();
         if next.delay_test_url.trim().is_empty() {
             next.delay_test_url = nyanq_core::types::DEFAULT_DELAY_TEST_URL.to_string();
         }
@@ -1316,6 +1395,12 @@ impl AppState {
             next.controller_port = if next.mixed_port == 9090 { 9091 } else { 9090 };
         }
         let prev = self.settings.clone();
+        if next.core_path != prev.core_path
+            && !next.core_path.is_empty()
+            && AppPaths::resolve_core_path(&next.core_path).is_none()
+        {
+            return Err("指定的 Mihomo 路径不存在或无法访问".to_string());
+        }
         let tun_toggled = next.tun_enabled != prev.tun_enabled;
         let needs_restart = next.controller_port != prev.controller_port
             || next.secret != prev.secret
@@ -1325,24 +1410,25 @@ impl AppState {
             || next.ipv6 != prev.ipv6
             || next.log_level != prev.log_level;
 
-        if next.auto_launch != prev.auto_launch
-            && !self.demo
-            && let Err(e) = SettingsStore::apply_launch_at_login(next.auto_launch)
-        {
-            self.emit_notify(LogLevel::Warning, e, cx);
-            next.auto_launch = prev.auto_launch;
-        }
-
         // Preserve TUN transition through dedicated helper-installer path
         let desired_tun = next.tun_enabled;
-        if tun_toggled {
-            next.tun_enabled = prev.tun_enabled;
-        }
+        next.tun_enabled = prev.tun_enabled;
 
-        self.settings = next;
         if !self.demo {
-            let _ = SettingsStore::default_store().save(&self.settings);
+            let store = SettingsStore::default_store();
+            store
+                .save(&next)
+                .map_err(|error| format!("保存设置失败：{error}"))?;
+            if next.auto_launch != prev.auto_launch
+                && let Err(error) = SettingsStore::apply_launch_at_login(next.auto_launch)
+            {
+                return match store.save(&prev) {
+                    Ok(()) => Err(error),
+                    Err(restore_error) => Err(format!("{error}。恢复原设置失败：{restore_error}")),
+                };
+            }
         }
+        self.settings = next;
 
         if !self.demo
             && needs_restart
@@ -1356,6 +1442,7 @@ impl AppState {
             self.set_tun_enabled(desired_tun, cx);
         }
         cx.notify();
+        Ok(())
     }
 
     // =========================================================================
@@ -1560,14 +1647,10 @@ impl AppState {
     // =========================================================================
 
     pub fn import_profile_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let had_active = self.profiles.active_profile().is_some();
         match self.profiles.import_local_file(&path, None) {
             Ok(p) => {
                 self.emit_notify(LogLevel::Info, format!("已导入配置「{}」", p.name), cx);
-                if !had_active && !self.demo {
-                    self.start_core(cx);
-                }
-                cx.notify();
+                self.apply_active_profile(cx);
             }
             Err(e) => {
                 self.emit_notify(LogLevel::Error, e, cx);
@@ -1600,7 +1683,6 @@ impl AppState {
                 state.profile_busy = false;
                 match dl {
                     Ok(sub) => {
-                        let had_active = state.profiles.active_profile().is_some();
                         let desired_name = if !name.trim().is_empty() {
                             name
                         } else if let Some(t) = sub.title {
@@ -1622,9 +1704,7 @@ impl AppState {
                                     format!("已导入订阅「{}」", p.name),
                                     cx,
                                 );
-                                if !had_active && !state.demo {
-                                    state.start_core(cx);
-                                }
+                                state.apply_active_profile(cx);
                             }
                             Err(e) => state.emit_notify(LogLevel::Error, e, cx),
                         }
@@ -1691,19 +1771,23 @@ impl AppState {
     pub fn activate_profile(&mut self, id: String, cx: &mut Context<Self>) {
         match self.profiles.set_active(&id) {
             Ok(p) => {
-                self.pending_script_rollback.clear();
                 self.append_log(LogLevel::Info, format!("已切换配置为「{}」", p.name));
-                if !self.demo {
-                    if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
-                        self.schedule_config_reload(cx);
-                    } else if self.core_state == CoreState::Stopped {
-                        self.start_core(cx);
-                    }
-                }
-                cx.notify();
+                self.apply_active_profile(cx);
             }
             Err(e) => self.emit_notify(LogLevel::Error, e, cx),
         }
+    }
+
+    fn apply_active_profile(&mut self, cx: &mut Context<Self>) {
+        self.pending_script_rollback.clear();
+        if !self.demo {
+            match self.core_state {
+                CoreState::Starting | CoreState::Running => self.schedule_config_reload(cx),
+                CoreState::Stopped | CoreState::Failed => self.start_core(cx),
+                CoreState::Stopping => {}
+            }
+        }
+        cx.notify();
     }
 
     pub fn delete_profile(&mut self, id: String, cx: &mut Context<Self>) {
@@ -2965,6 +3049,14 @@ impl Drop for AppState {
     }
 }
 
+fn ensure_tun_helper() -> Result<(), String> {
+    if token_path().is_file() && ServiceClient::wait_until_available(1200) {
+        Ok(())
+    } else {
+        ServiceInstaller::install()
+    }
+}
+
 #[cfg(test)]
 mod core_state_tests {
     use super::*;
@@ -3042,6 +3134,66 @@ mod core_state_tests {
         .unwrap_err();
         assert_eq!(error.outcome, None);
         assert!(error.message.contains("registry unavailable"));
+    }
+
+    #[gpui_kit::test]
+    fn startup_and_manual_tun_enable_share_one_helper_install(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path());
+        let app = cx.new(|cx| AppState::new(false, true, cx));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        app.update(cx, |state, cx| {
+            state.settings.tun_enabled = true;
+            state.settings.core_path = directory.path().join("missing.exe").display().to_string();
+            state
+                .profiles
+                .import_raw_content(
+                    "Startup",
+                    b"rules:\n  - MATCH,DIRECT\n",
+                    ProfileKind::Local,
+                    "",
+                    0,
+                    None,
+                )
+                .unwrap();
+            let startup_attempts = attempts.clone();
+            state.start_on_launch_with(
+                false,
+                move || {
+                    startup_attempts.fetch_add(1, Ordering::SeqCst);
+                    Err("UAC canceled during startup".to_string())
+                },
+                cx,
+            );
+
+            state.set_tun_enabled_with(false, false, || unreachable!(), cx);
+            let manual_attempts = attempts.clone();
+            state.set_tun_enabled_with(
+                true,
+                false,
+                move || {
+                    manual_attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                cx,
+            );
+        });
+
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        app.update(cx, |state, _| {
+            assert!(!state.settings.tun_enabled);
+            assert!(
+                state
+                    .logs
+                    .iter()
+                    .any(|entry| entry.message.contains("UAC canceled during startup"))
+            );
+            assert_eq!(state.core_state, CoreState::Failed);
+        });
+        AppPaths::clear_data_dir_override();
     }
 
     #[gpui_kit::test]
@@ -3239,6 +3391,60 @@ mod core_state_tests {
     }
 
     #[gpui_kit::test]
+    fn missing_mihomo_path_cannot_replace_working_settings_or_stop_the_core(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path());
+        let entity = cx.new(|cx| AppState::new(false, true, cx));
+        entity.update(cx, |state, cx| {
+            state.core_state = CoreState::Running;
+            let applied = state.settings.clone();
+            let store = SettingsStore::default_store();
+            store.save(&applied).unwrap();
+
+            let mut next = applied.clone();
+            next.core_path = directory.path().join("missing.exe").display().to_string();
+            assert!(state.update_settings(next, cx).is_err());
+            assert_eq!(state.core_state, CoreState::Running);
+            assert_eq!(state.settings.core_path, applied.core_path);
+            assert_eq!(store.load(), applied);
+        });
+        AppPaths::clear_data_dir_override();
+    }
+
+    #[gpui_kit::test]
+    fn selecting_another_profile_retries_the_failed_core(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path());
+        let entity = cx.new(|cx| AppState::new(false, true, cx));
+        entity.update(cx, |state, cx| {
+            state.core_state = CoreState::Failed;
+            state.settings.core_path = directory.path().join("missing.exe").display().to_string();
+            let yaml = b"rules:\n  - MATCH,DIRECT\n";
+            let previous = state
+                .profiles
+                .import_raw_content("Previous", yaml, ProfileKind::Local, "", 0, None)
+                .unwrap();
+            let other = state
+                .profiles
+                .import_raw_content("Other", yaml, ProfileKind::Local, "", 0, None)
+                .unwrap();
+            state.profiles.set_active(&previous.id).unwrap();
+
+            state.activate_profile(other.id.clone(), cx);
+            assert_eq!(state.profiles.active_id(), other.id);
+            assert!(
+                state
+                    .logs
+                    .iter()
+                    .any(|entry| entry.message.contains("未找到 mihomo.exe"))
+            );
+        });
+        AppPaths::clear_data_dir_override();
+    }
+
+    #[gpui_kit::test]
     fn controller_changes_invalidate_start_and_mode_changes_keep_the_pending_reload(
         cx: &mut TestAppContext,
     ) {
@@ -3252,7 +3458,7 @@ mod core_state_tests {
             let mut settings = state.settings.clone();
             settings.controller_port = settings.controller_port.saturating_add(1);
             let port = settings.controller_port;
-            state.update_settings(settings, cx);
+            state.update_settings(settings, cx).unwrap();
             assert_eq!(state.settings.controller_port, port);
             assert_eq!(state.core_state, CoreState::Stopping);
             assert!(!state.core_operations.is_current(old_start));

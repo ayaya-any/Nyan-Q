@@ -14,8 +14,9 @@ use nyanq_core::paths::AppPaths;
 use std::cell::Cell;
 use std::rc::Rc;
 
-async fn open_demo_window(
+async fn open_test_window(
     cx: &mut TestAppContext,
+    demo: bool,
 ) -> (
     tempfile::TempDir,
     gpui_kit::AnyWindowHandle,
@@ -27,7 +28,7 @@ async fn open_demo_window(
     AppPaths::ensure_directories().expect("ensure dirs");
 
     cx.update(|cx| init_nyanq("dark", cx));
-    let app_state = cx.new(|cx| AppState::new(true, false, cx));
+    let app_state = cx.new(|cx| AppState::new(demo, true, cx));
     let app_for_win = app_state.clone();
 
     let (handle, main_view) = cx
@@ -49,14 +50,80 @@ async fn open_demo_window(
             )
         })
         .await
-        .expect("open demo window");
+        .expect("open test window");
 
     (tmp, handle, app_state, main_view)
 }
 
 #[gpui_kit::test]
+async fn failed_settings_save_keeps_the_edit_available_for_retry(cx: &mut TestAppContext) {
+    let (directory, handle, app, _) = open_test_window(cx, false).await;
+    let settings_file = directory.path().join("settings.json");
+    let invalid = b"{unfinished";
+    std::fs::write(&settings_file, invalid).unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("nav-settings", cx);
+        window.click("settings-allow-lan", cx);
+        window.click("settings-apply", cx);
+        assert!(!app.read(cx).settings.allow_lan);
+        assert_eq!(std::fs::read(&settings_file).unwrap(), invalid);
+        assert_ne!(window.find("settings-apply").disabled(), Some(true));
+        assert!(
+            app.read(cx)
+                .logs
+                .iter()
+                .any(|entry| entry.message.contains("保存设置失败"))
+        );
+    })
+    .unwrap();
+
+    std::fs::remove_file(&settings_file).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.click("settings-apply", cx);
+        assert!(app.read(cx).settings.allow_lan);
+        assert!(settings_file.is_file());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn saving_one_setting_preserves_live_proxy_and_tun_changes(cx: &mut TestAppContext) {
+    let (_directory, handle, app, _) = open_test_window(cx, true).await;
+    let (allow_lan, proxy, tun) = cx
+        .update_window(handle, |_, window, cx| {
+            let settings = &app.read(cx).settings;
+            let initial = (
+                settings.allow_lan,
+                settings.system_proxy_enabled,
+                settings.tun_enabled,
+            );
+            window.render_frame(cx);
+            window.click("nav-settings", cx);
+            window.click("settings-allow-lan", cx);
+            initial
+        })
+        .unwrap();
+
+    app.update(cx, |state, cx| {
+        state.set_system_proxy(!proxy, cx);
+        state.set_tun_enabled(!tun, cx);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-apply", cx);
+        let settings = &app.read(cx).settings;
+        assert_eq!(settings.allow_lan, !allow_lan);
+        assert_eq!(settings.system_proxy_enabled, !proxy);
+        assert_eq!(settings.tun_enabled, !tun);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 async fn settings_apply_stays_visible_while_sections_scroll(cx: &mut TestAppContext) {
-    let (_tmp, handle, _, _) = open_demo_window(cx).await;
+    let (_tmp, handle, _, _) = open_test_window(cx, true).await;
     let mut visual = VisualTestContext::from_window(handle, cx);
     let (apply_top, section_top) = visual.update(|window, cx| {
         window.render_frame(cx);
@@ -125,7 +192,7 @@ async fn assert_list_hover<V: Render>(
 
 #[gpui_kit::test]
 async fn rule_and_connection_rows_repaint_on_hover_without_polling(cx: &mut TestAppContext) {
-    let (_tmp, _, app_state, _) = open_demo_window(cx).await;
+    let (_tmp, _, app_state, _) = open_test_window(cx, true).await;
     assert_list_hover(cx, app_state.clone(), RulesView::new).await;
     assert_list_hover(cx, app_state, ConnectionsView::new).await;
 }
@@ -145,7 +212,7 @@ fn notifications_are_bottom_centered_in_both_themes(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn navigates_all_eight_pages_and_toggles_dashboard_switches(cx: &mut TestAppContext) {
-    let (_tmp, handle, app_state, main_view) = open_demo_window(cx).await;
+    let (_tmp, handle, app_state, main_view) = open_test_window(cx, true).await;
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -183,7 +250,7 @@ async fn navigates_all_eight_pages_and_toggles_dashboard_switches(cx: &mut TestA
 
 #[gpui_kit::test]
 async fn profile_import_dialog_validates_invalid_url_and_closes(cx: &mut TestAppContext) {
-    let (_tmp, handle, app_state, _main_view) = open_demo_window(cx).await;
+    let (_tmp, handle, app_state, _main_view) = open_test_window(cx, true).await;
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -209,7 +276,7 @@ async fn profile_import_dialog_validates_invalid_url_and_closes(cx: &mut TestApp
 
 #[gpui_kit::test]
 async fn switches_theme_and_opens_yaml_editor(cx: &mut TestAppContext) {
-    let (_tmp, handle, app_state, _main_view) = open_demo_window(cx).await;
+    let (_tmp, handle, app_state, _main_view) = open_test_window(cx, true).await;
 
     let first_pid = cx
         .update_window(handle, |_, window, cx| {

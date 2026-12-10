@@ -13,7 +13,6 @@ use nyanq_core::mihomo_api::MihomoApi;
 use nyanq_core::mihomo_process::MihomoProcess;
 use nyanq_core::paths::{APP_NAME, AppPaths};
 use nyanq_core::profile_store::ProfileStore;
-use nyanq_core::service_protocol::{ServiceClient, ServiceInstaller, token_path};
 use nyanq_core::settings::SettingsStore;
 use nyanq_core::types::{AppSettings, ProfileKind};
 use nyanq_scripting::pipeline::{ConfigComposer, PipelineRequest};
@@ -294,42 +293,7 @@ fn main() {
             })
             .detach_and_log_err(cx);
 
-            // Auto-start Mihomo core when an active profile exists (non-demo mode)
-            if !cli.demo {
-                let should_auto_start = app_state
-                    .read(cx)
-                    .profiles
-                    .active_profile()
-                    .is_some();
-                if should_auto_start {
-                    let tun_enabled = app_state.read(cx).settings.tun_enabled;
-                    if tun_enabled
-                        && !SettingsStore::is_elevated()
-                        && (!token_path().is_file() || !ServiceClient::is_available())
-                    {
-                        // Attempt silent helper availability wait / install before starting
-                        let app_c = app_state.clone();
-                        cx.spawn(async move |cx| {
-                            let ok = cx
-                                .background_spawn(async move {
-                                    ServiceClient::wait_until_available(1500)
-                                        || ServiceInstaller::install().is_ok()
-                                })
-                                .await;
-                            app_c.update(cx, |s, cx| {
-                                if !ok {
-                                    s.settings.tun_enabled = false;
-                                    let _ = SettingsStore::default_store().save(&s.settings);
-                                }
-                                s.start_core(cx);
-                            });
-                        })
-                        .detach();
-                    } else {
-                        app_state.update(cx, |s, cx| s.start_core(cx));
-                    }
-                }
-            }
+            app_state.update(cx, |state, cx| state.start_on_launch(cx));
         });
 }
 
