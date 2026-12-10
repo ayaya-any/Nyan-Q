@@ -130,7 +130,7 @@ pub struct ScriptVersion {
     pub id: String,
     pub sha256: String,
     pub size: usize,
-    #[serde(rename = "savedAt")]
+    #[serde(rename = "savedAt", default, deserialize_with = "optional_timestamp")]
     pub saved_at: Option<DateTime<Utc>>,
     #[serde(rename = "sourceUrl", default)]
     pub source_url: String,
@@ -173,14 +173,30 @@ pub struct ScriptMetadata {
     pub trusted: bool,
     #[serde(rename = "lastError", default)]
     pub last_error: String,
-    #[serde(rename = "createdAt", default)]
+    #[serde(rename = "createdAt", default, deserialize_with = "optional_timestamp")]
     pub created_at: Option<DateTime<Utc>>,
-    #[serde(rename = "updatedAt", default)]
+    #[serde(rename = "updatedAt", default, deserialize_with = "optional_timestamp")]
     pub updated_at: Option<DateTime<Utc>>,
-    #[serde(rename = "lastCheckedAt", default)]
+    #[serde(
+        rename = "lastCheckedAt",
+        default,
+        deserialize_with = "optional_timestamp"
+    )]
     pub last_checked_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub versions: Vec<ScriptVersion>,
+}
+
+fn optional_timestamp<'de, D>(deserializer: D) -> Result<Option<DateTime<Utc>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    // Qt serializes unset QDateTime values as empty strings.
+    value
+        .filter(|value| !value.is_empty())
+        .map(|value| value.parse().map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 fn default_update_interval() -> u32 {

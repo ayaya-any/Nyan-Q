@@ -149,6 +149,66 @@ fn restore_proxy_on_failed_stop(
     Ok(())
 }
 
+#[derive(Debug)]
+struct StopFailure {
+    outcome: Option<CoreStopOutcome>,
+    proxy_lost: bool,
+    message: String,
+}
+
+fn stop_with_proxy(
+    had_proxy: bool,
+    release_proxy: impl FnOnce() -> Result<(), String>,
+    stop: impl FnOnce() -> CoreStopOutcome,
+    live_port: impl FnOnce() -> Result<u16, String>,
+    enable_proxy: impl FnOnce(u16) -> Result<(), String>,
+) -> Result<(), StopFailure> {
+    release_proxy().map_err(|error| StopFailure {
+        outcome: None,
+        proxy_lost: had_proxy,
+        message: format!("恢复 Windows 原代理设置失败：{error}"),
+    })?;
+
+    let outcome = stop();
+    if outcome == CoreStopOutcome::Stopped {
+        return Ok(());
+    }
+    let restored = restore_proxy_on_failed_stop(outcome, had_proxy, live_port, enable_proxy);
+    let proxy_lost = had_proxy && (outcome != CoreStopOutcome::StillRunning || restored.is_err());
+    let mut message = match outcome {
+        CoreStopOutcome::StillRunning => "Mihomo 仍在运行，停止失败".to_string(),
+        _ => "未能确认 Mihomo 已停止".to_string(),
+    };
+    if let Err(error) = restored {
+        message = format!("{message}。无法重新启用系统代理：{error}");
+    }
+    Err(StopFailure {
+        outcome: Some(outcome),
+        proxy_lost,
+        message,
+    })
+}
+
+fn stop_active_core(
+    process: &MihomoProcess,
+    proxy: &SystemProxy,
+    runtime: &tokio::runtime::Runtime,
+    api: &MihomoApi,
+) -> Result<(), StopFailure> {
+    stop_with_proxy(
+        proxy.applied_port().is_some(),
+        || {
+            if proxy.applied_by_us() {
+                proxy.disable()?;
+            }
+            Ok(())
+        },
+        || process.stop_and_confirm(4000),
+        || read_live_proxy_port(runtime, api.get_configs()),
+        |port| proxy.enable(port),
+    )
+}
+
 fn read_live_proxy_port(
     runtime: &tokio::runtime::Runtime,
     configs: impl std::future::Future<Output = Result<serde_json::Value, String>>,
@@ -276,6 +336,7 @@ pub struct AppState {
     core_operations: Arc<CoreOperations>,
     active_core_api: Option<MihomoApi>,
     pending_core_update: PendingCoreUpdate,
+    pending_tun_request: Option<bool>,
     shutting_down: bool,
 
     _tasks: Vec<Task<()>>,
@@ -377,6 +438,7 @@ impl AppState {
             core_operations: Arc::default(),
             active_core_api: None,
             pending_core_update: PendingCoreUpdate::default(),
+            pending_tun_request: None,
             shutting_down: false,
             _tasks: Vec::new(),
         };
@@ -384,6 +446,10 @@ impl AppState {
         if demo {
             state.populate_demo_data();
         } else {
+            if let Some(error) = state.scripts.load_error() {
+                let message = format!("脚本目录未能加载，已保留原文件：{error}");
+                state.append_log(LogLevel::Error, message);
+            }
             state.append_log(
                 LogLevel::Info,
                 format!("Nyan-Q {} 已就绪（GPUI Kit）", nyanq_core::VERSION),
@@ -808,34 +874,63 @@ impl AppState {
             return;
         }
 
+        let was_running = self.core_state == CoreState::Running
+            || (self.core_state == CoreState::Stopping && self.active_core_api.is_some());
         self.core_state = CoreState::Stopping;
         self.stop_traffic_stream();
-        if self.system_proxy.applied_by_us() {
-            let _ = self.system_proxy.disable();
-        }
         cx.notify();
 
         let process = self.process.clone();
+        let proxy = self.system_proxy.clone();
+        let rt = self.rt.clone();
+        let api = self.api();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let Some(ok) = cx
+            let Some(outcome) = cx
                 .background_spawn(async move {
                     operations.with_session(request, |session| {
-                        let stopped = process.stop_and_wait(4000);
-                        if stopped {
+                        let api = session.as_ref().map(CoreSession::api).unwrap_or(api);
+                        let outcome = stop_active_core(&process, &proxy, &rt, &api);
+                        if outcome.is_ok() {
                             *session = None;
                         }
-                        stopped
+                        outcome
                     })
                 })
                 .await
             else {
                 return;
             };
+            let stopped = outcome.is_ok();
             let _ = this.update(cx, |state, cx| {
                 if !state.core_operations.is_current(request) {
                     return;
                 }
-                if ok {
+                if let Err(failure) = outcome {
+                    if failure.proxy_lost && state.settings.system_proxy_enabled {
+                        state.settings.system_proxy_enabled = false;
+                        let _ = SettingsStore::default_store().save(&state.settings);
+                    }
+                    let still_running = match failure.outcome {
+                        Some(CoreStopOutcome::StillRunning) => true,
+                        None => was_running,
+                        _ => false,
+                    };
+                    state.core_state = if still_running {
+                        CoreState::Running
+                    } else {
+                        CoreState::Failed
+                    };
+                    if still_running {
+                        if !state.settings.system_proxy_enabled
+                            && state.system_proxy.applied_port().is_some()
+                            && let Err(error) = state.system_proxy.disable()
+                        {
+                            state.emit_notify(LogLevel::Warning, error, cx);
+                        }
+                        state.start_traffic_stream();
+                    }
+                    state.emit_notify(LogLevel::Warning, failure.message, cx);
+                } else {
                     state.core_state = CoreState::Stopped;
                     state.active_core_api = None;
                     state.started_at = None;
@@ -844,24 +939,10 @@ impl AppState {
                     state.traffic_history.clear();
                     state.replace_connections(ConnectionsSnapshot::default());
                     state.append_log(LogLevel::Info, "Mihomo 内核已停止");
-                } else {
-                    state.core_state = if state.process.is_running() {
-                        CoreState::Running
-                    } else {
-                        CoreState::Failed
-                    };
-                    if state.core_state == CoreState::Running {
-                        state.start_traffic_stream();
-                    }
-                    state.emit_notify(
-                        LogLevel::Warning,
-                        "停止 Helper 托管的内核未获确认，仍保持监控",
-                        cx,
-                    );
                 }
                 cx.notify();
             });
-            if ok && restart_after {
+            if stopped && restart_after {
                 cx.background_executor()
                     .timer(Duration::from_millis(220))
                     .await;
@@ -1138,69 +1219,79 @@ impl AppState {
     }
 
     pub fn set_tun_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.set_tun_enabled_with(
+            enabled,
+            SettingsStore::is_elevated(),
+            || {
+                if token_path().is_file() && ServiceClient::wait_until_available(1200) {
+                    return Ok(());
+                }
+                ServiceInstaller::install()
+            },
+            cx,
+        );
+    }
+
+    fn set_tun_enabled_with(
+        &mut self,
+        enabled: bool,
+        already_elevated: bool,
+        ensure_helper: impl FnOnce() -> Result<(), String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shutting_down {
+            return;
+        }
+        if let Some(requested) = &mut self.pending_tun_request {
+            *requested = enabled;
+            return;
+        }
         if self.settings.tun_enabled == enabled {
             return;
         }
-        if self.demo {
-            self.settings.tun_enabled = enabled;
-            cx.notify();
-            return;
-        }
-        if !enabled {
-            self.settings.tun_enabled = false;
-            let _ = SettingsStore::default_store().save(&self.settings);
-            self.append_log(LogLevel::Info, "已关闭 TUN 模式，正在切回普通权限内核…");
-            if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
-                self.restart_core(cx);
-            }
-            cx.notify();
+        if !enabled || self.demo || already_elevated {
+            self.apply_tun_enabled(enabled, cx);
             return;
         }
 
-        // Enabling TUN: check elevation or Helper service; install Helper via single UAC if needed
-        let already_elevated = SettingsStore::is_elevated();
-        if already_elevated {
-            self.settings.tun_enabled = true;
-            let _ = SettingsStore::default_store().save(&self.settings);
-            if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
-                self.restart_core(cx);
-            }
-            cx.notify();
-            return;
-        }
-
+        self.pending_tun_request = Some(enabled);
         self.append_log(LogLevel::Info, "正在检查或安装 NyanQHelperService…");
         cx.notify();
 
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let ready = cx
-                .background_spawn(async move {
-                    if token_path().is_file() && ServiceClient::wait_until_available(1200) {
-                        return Ok(());
-                    }
-                    ServiceInstaller::install()
-                })
-                .await;
+            let ready = cx.background_spawn(async move { ensure_helper() }).await;
 
-            let _ = this.update(cx, |state, cx| match ready {
-                Ok(()) => {
-                    state.settings.tun_enabled = true;
-                    let _ = SettingsStore::default_store().save(&state.settings);
-                    state.append_log(LogLevel::Info, "Helper 服务已就绪，正在启用 TUN 模式");
-                    if matches!(state.core_state, CoreState::Starting | CoreState::Running) {
-                        state.restart_core(cx);
-                    }
-                    cx.notify();
+            let _ = this.update(cx, |state, cx| {
+                let requested = state.pending_tun_request.take();
+                if requested != Some(true) || state.shutting_down {
+                    return;
                 }
-                Err(e) => {
-                    state.settings.tun_enabled = false;
-                    let _ = SettingsStore::default_store().save(&state.settings);
-                    state.emit_notify(LogLevel::Error, format!("启用 TUN 失败：{e}"), cx);
-                    cx.notify();
+                match ready {
+                    Ok(()) => {
+                        state.append_log(LogLevel::Info, "Helper 服务已就绪，正在启用 TUN 模式");
+                        state.apply_tun_enabled(true, cx);
+                    }
+                    Err(error) => {
+                        state.emit_notify(LogLevel::Error, format!("启用 TUN 失败：{error}"), cx);
+                    }
                 }
             });
         })
         .detach();
+    }
+
+    fn apply_tun_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.settings.tun_enabled = enabled;
+        if !self.demo {
+            let _ = SettingsStore::default_store().save(&self.settings);
+            if !enabled {
+                self.append_log(LogLevel::Info, "已关闭 TUN 模式，正在切回普通权限内核…");
+            }
+            if matches!(self.core_state, CoreState::Starting | CoreState::Running) {
+                self.restart_core(cx);
+            }
+        }
+        cx.notify();
     }
 
     pub fn set_theme(&mut self, theme: &str, cx: &mut Context<Self>) {
@@ -2620,32 +2711,19 @@ impl AppState {
                         .with_session(request, |session| {
                             let restore_proxy = proxy.applied_port().is_some();
                             if !demo {
-                                if proxy.applied_by_us() {
-                                    proxy.disable().map_err(|message| QuitError {
-                                        message,
-                                        recovery: QuitRecovery::Continue,
-                                    })?;
-                                }
-                                let outcome = process.stop_and_confirm(4000);
-                                if outcome != CoreStopOutcome::Stopped {
-                                    let mut message =
-                                        "未能确认 Mihomo 已停止，请稍后重试退出".to_string();
-                                    if let Err(error) = restore_proxy_on_failed_stop(
-                                        outcome,
-                                        restore_proxy,
-                                        || read_live_proxy_port(&rt, api.get_configs()),
-                                        |port| proxy.enable(port),
-                                    ) {
-                                        message =
-                                            format!("{message}。无法重新启用系统代理：{error}");
-                                    }
-                                    let recovery = if outcome == CoreStopOutcome::StillRunning {
-                                        QuitRecovery::Continue
-                                    } else {
-                                        QuitRecovery::Unconfirmed
-                                    };
-                                    return Err(QuitError { message, recovery });
-                                }
+                                let api = session.as_ref().map(CoreSession::api).unwrap_or(api);
+                                stop_active_core(&process, &proxy, &rt, &api).map_err(
+                                    |failure| QuitError {
+                                        message: failure.message,
+                                        recovery: if failure.outcome
+                                            == Some(CoreStopOutcome::Unconfirmed)
+                                        {
+                                            QuitRecovery::Unconfirmed
+                                        } else {
+                                            QuitRecovery::Continue
+                                        },
+                                    },
+                                )?;
                             }
                             let previous = session
                                 .take()
@@ -2891,6 +2969,146 @@ impl Drop for AppState {
 mod core_state_tests {
     use super::*;
     use gpui_kit::TestAppContext;
+
+    #[test]
+    fn failed_stop_restores_proxy_at_the_live_port_after_releasing_it() {
+        let applied_port = std::cell::Cell::new(Some(7890));
+        let error = stop_with_proxy(
+            true,
+            || {
+                assert_eq!(applied_port.replace(None), Some(7890));
+                Ok(())
+            },
+            || {
+                assert_eq!(applied_port.get(), None);
+                CoreStopOutcome::StillRunning
+            },
+            || Ok(8891),
+            |port| {
+                applied_port.set(Some(port));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error.outcome, Some(CoreStopOutcome::StillRunning));
+        assert!(!error.proxy_lost);
+        assert_eq!(applied_port.get(), Some(8891));
+    }
+
+    #[test]
+    fn failed_stop_tracks_lost_proxy_and_aborts_if_original_proxy_cannot_be_restored() {
+        let error = stop_with_proxy(
+            true,
+            || Ok(()),
+            || CoreStopOutcome::Unconfirmed,
+            || panic!("cannot read an unconfirmed controller"),
+            |_| panic!("cannot re-enable the proxy without a live core"),
+        )
+        .unwrap_err();
+        assert_eq!(error.outcome, Some(CoreStopOutcome::Unconfirmed));
+        assert!(error.proxy_lost);
+
+        let error = stop_with_proxy(
+            true,
+            || Ok(()),
+            || CoreStopOutcome::StillRunning,
+            || Err("cannot read configs".into()),
+            |_| panic!("cannot use the configured port as a fallback"),
+        )
+        .unwrap_err();
+        assert_eq!(error.outcome, Some(CoreStopOutcome::StillRunning));
+        assert!(error.proxy_lost);
+        assert!(error.message.contains("cannot read configs"));
+
+        let error = stop_with_proxy(
+            true,
+            || Ok(()),
+            || CoreStopOutcome::StillRunning,
+            || Ok(8891),
+            |_| Err("Windows proxy update failed".into()),
+        )
+        .unwrap_err();
+        assert!(error.proxy_lost);
+        assert!(error.message.contains("Windows proxy update failed"));
+
+        let error = stop_with_proxy(
+            true,
+            || Err("registry unavailable".into()),
+            || panic!("stopping would leave Windows pointing at a dead proxy"),
+            || unreachable!(),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+        assert_eq!(error.outcome, None);
+        assert!(error.message.contains("registry unavailable"));
+    }
+
+    #[gpui_kit::test]
+    fn repeated_tun_enable_shares_one_helper_install_and_allows_retry(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path());
+        let app = cx.new(|cx| AppState::new(false, true, cx));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        app.update(cx, |state, cx| {
+            for result in [Err("UAC canceled".to_string()), Ok(())] {
+                let attempts = attempts.clone();
+                state.set_tun_enabled_with(
+                    true,
+                    false,
+                    move || {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        result
+                    },
+                    cx,
+                );
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        app.update(cx, |state, _| {
+            assert!(!state.settings.tun_enabled);
+            assert!(
+                state
+                    .logs
+                    .iter()
+                    .any(|entry| entry.message.contains("UAC canceled"))
+            );
+        });
+
+        app.update(cx, |state, cx| {
+            state.set_tun_enabled_with(true, false, || Ok(()), cx);
+            state.set_tun_enabled(false, cx);
+        });
+        cx.run_until_parked();
+        app.update(cx, |state, _| assert!(!state.settings.tun_enabled));
+
+        app.update(cx, |state, cx| {
+            let attempts = attempts.clone();
+            state.set_tun_enabled_with(
+                true,
+                false,
+                move || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                cx,
+            );
+            state.set_tun_enabled_with(
+                true,
+                false,
+                || panic!("a duplicate request must not run and overwrite a successful retry"),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(SettingsStore::default_store().load().tun_enabled);
+        app.update(cx, |state, _| assert!(state.settings.tun_enabled));
+        AppPaths::clear_data_dir_override();
+    }
 
     #[test]
     fn uncertain_or_confirmed_stop_does_not_restore_a_cached_proxy() {

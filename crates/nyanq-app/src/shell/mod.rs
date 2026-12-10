@@ -194,6 +194,7 @@ pub struct MainWindow {
     tray: Option<TrayController>,
     single_instance: Option<Arc<SingleInstanceGuard>>,
     hidden_to_tray: bool,
+    quit_confirmation_open: bool,
     focus_handle: FocusHandle,
     _tray_task: Task<()>,
     _subs: Vec<Subscription>,
@@ -304,27 +305,17 @@ impl MainWindow {
             let Some(entity) = weak_close.upgrade() else {
                 return true;
             };
-            let (demo, close_to_tray, has_tray, editor_dirty) = {
+            let hide_to_tray = {
                 let this = entity.read(cx);
                 let st = this.app.read(cx);
-                if st.shutdown_in_progress() {
+                if st.shutdown_in_progress() || this.quit_confirmation_open {
                     return false;
                 }
-                let dirty = match &this.editor {
-                    Some(ActiveEditor::Config(v)) => v.read(cx).is_dirty(),
-                    Some(ActiveEditor::Script(v)) => v.read(cx).is_dirty(),
-                    None => false,
-                };
-                (
-                    st.demo,
-                    st.settings.close_to_tray,
-                    this.tray.is_some(),
-                    dirty,
-                )
+                !st.demo && st.settings.close_to_tray && this.tray.is_some()
             };
 
-            if !demo && close_to_tray && has_tray {
-                entity.update(cx, |this, cx| {
+            entity.update(cx, |this, cx| {
+                if hide_to_tray {
                     if set_window_shown(window, false) {
                         this.hidden_to_tray = true;
                         this.app.update(cx, |s, cx| s.set_window_visible(false, cx));
@@ -333,30 +324,10 @@ impl MainWindow {
                             s.emit_notify(LogLevel::Error, "无法将主窗口隐藏到托盘", cx);
                         });
                     }
-                });
-                return false;
-            }
-
-            if editor_dirty {
-                let ent_c = entity.clone();
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    let e_ok = ent_c.clone();
-                    alert
-                        .confirm()
-                        .title("放弃未保存的修改并退出？")
-                        .description("编辑器中有尚未保存的更改，确认退出将丢弃这些修改。")
-                        .ok_text("退出 Nyan-Q")
-                        .ok_variant(ButtonVariant::Danger)
-                        .cancel_text("取消")
-                        .on_ok(move |_, window, cx| {
-                            e_ok.update(cx, |this, cx| this.perform_quit(window, cx));
-                            true
-                        })
-                });
-                return false;
-            }
-
-            entity.update(cx, |this, cx| this.perform_quit(window, cx));
+                } else {
+                    this.request_quit(window, cx);
+                }
+            });
             false
         });
 
@@ -411,6 +382,7 @@ impl MainWindow {
             tray,
             single_instance,
             hidden_to_tray: false,
+            quit_confirmation_open: false,
             focus_handle: cx.focus_handle(),
             _tray_task: tray_task,
             _subs: subs,
@@ -485,7 +457,7 @@ impl MainWindow {
             TrayAction::ToggleTun(enabled) => {
                 self.app.update(cx, |s, cx| s.set_tun_enabled(enabled, cx));
             }
-            TrayAction::Quit => self.perform_quit(window, cx),
+            TrayAction::Quit => self.request_quit(window, cx),
         }
     }
 
@@ -527,10 +499,49 @@ impl MainWindow {
         }
     }
 
-    fn perform_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.app.read(cx).shutdown_in_progress() {
+    fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.app.read(cx).shutdown_in_progress() || self.quit_confirmation_open {
             return;
         }
+        let dirty = match &self.editor {
+            Some(ActiveEditor::Config(view)) => view.read(cx).is_dirty(),
+            Some(ActiveEditor::Script(view)) => view.read(cx).is_dirty(),
+            None => false,
+        };
+        if !dirty {
+            self.perform_quit(window, cx);
+            return;
+        }
+
+        if self.hidden_to_tray {
+            self.show_main_window(window, cx);
+            if self.hidden_to_tray {
+                return;
+            }
+        }
+        self.quit_confirmation_open = true;
+        let owner = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let confirm = owner.clone();
+            let close = owner.clone();
+            alert
+                .confirm()
+                .title("放弃未保存的修改并退出？")
+                .description("编辑器中有尚未保存的更改，确认退出将丢弃这些修改。")
+                .ok_text("退出 Nyan-Q")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("取消")
+                .on_ok(move |_, window, cx| {
+                    let _ = confirm.update(cx, |this, cx| this.perform_quit(window, cx));
+                    true
+                })
+                .on_close(move |_, _, cx| {
+                    let _ = close.update(cx, |this, _| this.quit_confirmation_open = false);
+                })
+        });
+    }
+
+    fn perform_quit(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.persist_window_bounds(window, cx);
         self.app.update(cx, |s, cx| s.request_quit(None, cx));
     }
@@ -973,9 +984,103 @@ impl Render for MainWindow {
                 this.set_page(NavPage::Settings, cx);
             }))
             .on_action(cx.listener(|this, _: &QuitApp, window, cx| {
-                this.perform_quit(window, cx);
+                this.request_quit(window, cx);
             }))
             .child(title_bar)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowOptions, point, size};
+    use nyanq_core::paths::AppPaths;
+
+    #[gpui_kit::test]
+    async fn tray_and_shortcut_quit_keep_unsaved_yaml_and_script_on_cancel(
+        cx: &mut TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        AppPaths::set_data_dir_override(directory.path());
+        cx.update(|cx| crate::init_nyanq("dark", cx));
+        let app = cx.new(|cx| AppState::new(true, false, cx));
+        let app_for_window = app.clone();
+        let (window, view) = cx
+            .update(|cx| {
+                gpui_kit::open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(0.), px(0.)),
+                            size(px(1200.), px(800.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |window, cx| {
+                        cx.new(|cx| {
+                            MainWindow::new(
+                                app_for_window,
+                                NavPage::Dashboard,
+                                false,
+                                None,
+                                window,
+                                cx,
+                            )
+                        })
+                    },
+                )
+            })
+            .await
+            .unwrap();
+
+        for (script, save_id) in [(false, "cfg-ed-save"), (true, "scr-ed-save")] {
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    if script {
+                        let id = app.read(cx).scripts.scripts()[0].id.clone();
+                        view.open_script_editor(id, window, cx);
+                    } else {
+                        let id = app.read(cx).profiles.active_id().to_string();
+                        view.open_config_editor(id, window, cx);
+                    }
+                });
+                window.render_frame(cx);
+                let code = point(px(520.), px(180.));
+                window.drag(code, code, cx);
+                window.input("draft", cx);
+            })
+            .unwrap();
+
+            for tray in [false, true] {
+                cx.update_window(window, |_, window, cx| {
+                    window.render_frame(cx);
+                    assert_ne!(window.find(save_id).disabled(), Some(true));
+                    if tray {
+                        view.update(cx, |view, cx| {
+                            view.handle_tray_action(TrayAction::Quit, window, cx)
+                        });
+                    } else {
+                        window.press("ctrl-q", cx);
+                    }
+                    assert!(
+                        window.has_active_dialog(cx),
+                        "quit must confirm unsaved changes"
+                    );
+                    assert!(!app.read(cx).shutdown_in_progress());
+                    view.update(cx, |view, cx| {
+                        view.handle_tray_action(TrayAction::Quit, window, cx)
+                    });
+                    window.render_frame(cx);
+                    window.press("escape", cx);
+                    assert!(!window.has_active_dialog(cx));
+                    assert!(!app.read(cx).shutdown_in_progress());
+                    assert_ne!(window.find(save_id).disabled(), Some(true));
+                })
+                .unwrap();
+            }
+        }
+        AppPaths::clear_data_dir_override();
     }
 }

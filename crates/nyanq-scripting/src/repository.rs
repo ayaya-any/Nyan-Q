@@ -56,6 +56,7 @@ struct ScriptsCatalog {
 #[derive(Debug, Clone)]
 pub struct ScriptRepository {
     root: PathBuf,
+    load_error: Option<String>,
     settings: ScriptSettings,
     scripts: Vec<ScriptMetadata>,
     bindings: Vec<ScriptBinding>,
@@ -67,6 +68,7 @@ impl ScriptRepository {
         let root = root.into();
         let mut repo = Self {
             root,
+            load_error: None,
             settings: ScriptSettings::default(),
             scripts: Vec::new(),
             bindings: Vec::new(),
@@ -84,6 +86,10 @@ impl ScriptRepository {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
     pub fn ensure_dirs(&self) -> std::io::Result<()> {
@@ -171,12 +177,17 @@ impl ScriptRepository {
     }
 
     pub fn load(&mut self) -> Result<(), String> {
-        let path = self.catalog_path();
-        if !path.is_file() {
-            return Ok(());
-        }
-        let raw = std::fs::read_to_string(&path)
-            .map_err(|e| format!("读取 scripts.json 失败：{e}"))?;
+        let result = self.load_catalog();
+        self.load_error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn load_catalog(&mut self) -> Result<(), String> {
+        let raw = match std::fs::read_to_string(self.catalog_path()) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(format!("读取 scripts.json 失败：{error}")),
+        };
         let catalog: ScriptsCatalog =
             serde_json::from_str(&raw).map_err(|e| format!("解析 scripts.json 失败：{e}"))?;
         if catalog.version > CATALOG_VERSION {
@@ -248,6 +259,7 @@ impl ScriptRepository {
     }
 
     pub fn save_catalog(&self) -> Result<(), String> {
+        self.ensure_catalog_loaded()?;
         let catalog = ScriptsCatalog {
             version: CATALOG_VERSION,
             settings: self.settings.clamped(),
@@ -260,7 +272,15 @@ impl ScriptRepository {
             .map_err(|e| format!("写入 scripts.json 失败：{e}"))
     }
 
+    fn ensure_catalog_loaded(&self) -> Result<(), String> {
+        if let Some(error) = self.load_error() {
+            return Err(format!("脚本目录未能加载，已保留原文件：{error}"));
+        }
+        Ok(())
+    }
+
     pub fn update_settings(&mut self, settings: ScriptSettings) -> Result<(), String> {
+        self.ensure_catalog_loaded()?;
         self.settings = settings.clamped();
         let cap = self.settings.log_retention;
         if self.logs.len() > cap {
@@ -303,6 +323,7 @@ impl ScriptRepository {
         etag: &str,
         last_modified: &str,
     ) -> Result<ScriptMetadata, String> {
+        self.ensure_catalog_loaded()?;
         let bytes = content.as_bytes();
         if bytes.is_empty() {
             return Err("脚本内容不能为空".to_string());
@@ -414,6 +435,7 @@ impl ScriptRepository {
         clear_http_cache: bool,
         remote_check: Option<RemoteCheckMetadata>,
     ) -> Result<(ScriptMetadata, bool), String> {
+        self.ensure_catalog_loaded()?;
         let bytes = content.as_bytes();
         if bytes.is_empty() {
             return Err("脚本内容不能为空".to_string());
@@ -505,6 +527,7 @@ impl ScriptRepository {
     }
 
     pub fn rename_script(&mut self, id: &str, new_name: &str) -> Result<ScriptMetadata, String> {
+        self.ensure_catalog_loaded()?;
         let trimmed = new_name.trim();
         if trimmed.is_empty() {
             return Err("脚本名称不能为空".to_string());
@@ -527,6 +550,7 @@ impl ScriptRepository {
     }
 
     pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<ScriptMetadata, String> {
+        self.ensure_catalog_loaded()?;
         let Some(s) = self.scripts.iter_mut().find(|s| s.id == id) else {
             return Err("未找到指定脚本".to_string());
         };
@@ -537,6 +561,7 @@ impl ScriptRepository {
     }
 
     pub fn set_auto_update(&mut self, id: &str, auto_update: bool) -> Result<ScriptMetadata, String> {
+        self.ensure_catalog_loaded()?;
         let Some(s) = self.scripts.iter_mut().find(|s| s.id == id) else {
             return Err("未找到指定脚本".to_string());
         };
@@ -547,6 +572,7 @@ impl ScriptRepository {
     }
 
     pub fn set_update_interval(&mut self, id: &str, hours: u32) -> Result<ScriptMetadata, String> {
+        self.ensure_catalog_loaded()?;
         let Some(s) = self.scripts.iter_mut().find(|s| s.id == id) else {
             return Err("未找到指定脚本".to_string());
         };
@@ -557,6 +583,7 @@ impl ScriptRepository {
     }
 
     pub fn set_expected_sha256(&mut self, id: &str, expected: &str) -> Result<ScriptMetadata, String> {
+        self.ensure_catalog_loaded()?;
         let trimmed = expected.trim().to_ascii_lowercase();
         if !trimmed.is_empty()
             && (trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -664,6 +691,7 @@ impl ScriptRepository {
     }
 
     pub fn move_script(&mut self, id: &str, delta: i32) -> Result<bool, String> {
+        self.ensure_catalog_loaded()?;
         let mut sorted = self.sorted_scripts();
         let Some(pos) = sorted.iter().position(|s| s.id == id) else {
             return Err("未找到指定脚本".to_string());
@@ -748,6 +776,7 @@ impl ScriptRepository {
         enabled_profiles: &[String],
         all_profile_ids: &[String],
     ) -> Result<(), String> {
+        self.ensure_catalog_loaded()?;
         self.bindings.retain(|b| b.script_id != script_id);
         if global {
             self.bindings.push(ScriptBinding {
@@ -777,6 +806,7 @@ impl ScriptRepository {
     }
 
     pub fn retain_profiles(&mut self, known_profile_ids: &HashSet<String>) -> Result<(), String> {
+        self.ensure_catalog_loaded()?;
         let before = self.bindings.len();
         self.bindings
             .retain(|b| b.profile_id == "*" || known_profile_ids.contains(&b.profile_id));
@@ -941,6 +971,81 @@ impl ScriptRepository {
         }
         format!("{base}-{}", uuid::Uuid::new_v4().simple())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_qt_script_dates_preserve_scripts_versions_and_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let source = "function main(config) { return config; }";
+    let sha = sha256_hex(source.as_bytes());
+    std::fs::create_dir(root.join("files")).unwrap();
+    std::fs::create_dir_all(root.join("versions/legacy")).unwrap();
+    std::fs::write(root.join("files/script-legacy.js"), source).unwrap();
+    std::fs::write(root.join("versions/legacy/v1.js"), source).unwrap();
+    let catalog = serde_json::json!({
+        "version": 2,
+        "scripts": [{
+            "id": "legacy", "name": "Legacy", "kind": "local", "fileName": "script-legacy.js",
+            "clientSha256": sha, "createdAt": "2025-01-01T00:00:00.000Z",
+            "updatedAt": "", "lastCheckedAt": "", "versions": [{
+                "id": "v1", "sha256": sha, "size": source.len(), "savedAt": "", "current": true
+            }]
+        }],
+        "bindings": [{"scriptId": "legacy", "profileId": "profile-1", "enabled": true}]
+    });
+    std::fs::write(root.join("scripts.json"), catalog.to_string()).unwrap();
+
+    let mut repository = ScriptRepository::open(root);
+    assert_eq!(repository.scripts().len(), 1);
+    repository
+        .create_script("New", source, ScriptSourceKind::Local, "", "", true, "", "")
+        .unwrap();
+
+    let reopened = ScriptRepository::open(root);
+    let legacy = reopened.find("legacy").unwrap();
+    assert!(legacy.created_at.is_some());
+    assert!(legacy.updated_at.is_none());
+    assert!(legacy.last_checked_at.is_none());
+    assert!(legacy.versions[0].saved_at.is_none());
+    assert_eq!(
+        reopened.read_version_content("legacy", "v1").unwrap(),
+        source
+    );
+    assert!(reopened.is_bound_to_profile("legacy", "profile-1"));
+}
+
+#[cfg(test)]
+#[test]
+fn unreadable_script_catalog_rejects_writes_until_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scripts.json");
+    let original = br#"{"version":999,"scripts":[]}"#;
+    std::fs::write(&path, original).unwrap();
+    let mut repository = ScriptRepository::open(dir.path());
+    assert!(
+        repository
+            .update_settings(ScriptSettings::default())
+            .is_err()
+    );
+    let source = "function main(config) { return config; }";
+    assert!(
+        repository
+            .create_script("New", source, ScriptSourceKind::Local, "", "", true, "", "")
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(
+        std::fs::read_dir(repository.files_dir()).unwrap().count(),
+        0
+    );
+
+    std::fs::write(path, br#"{"version":2}"#).unwrap();
+    repository.load().unwrap();
+    repository
+        .create_script("New", source, ScriptSourceKind::Local, "", "", true, "", "")
+        .unwrap();
 }
 
 #[cfg(test)]
