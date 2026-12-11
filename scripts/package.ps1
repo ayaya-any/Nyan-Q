@@ -188,13 +188,10 @@ if ($Installer) {
                 name = "Microsoft VC++ 2015-2022 运行库 (x64)"
                 enabled = $true
                 condition = [ordered]@{
-                    kind = "registry"
-                    root = "hklm"
-                    subkey = "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
-                    value_name = "Installed"
-                    arch_view = "x64"
-                    operator = "equals"
-                    expected = "1"
+                    kind = "file"
+                    path = "%SystemRoot%\System32\vcruntime140.dll"
+                    operator = "greater_or_equal"
+                    expected_version = "14.44.35211.0"
                 }
                 action = [ordered]@{
                     kind = "run_bundled_exe"
