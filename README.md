@@ -111,7 +111,7 @@ Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通�
 6. 在 **设置 → 关于** 中可开启自动检查更新、手动检测并校验安装新版本，或一键打开 Nyan-Q 项目仓库与 Mihomo 内核仓库。
 
 详细设计、示例和安全边界见
-[JavaScript 配置覆写](docs/2026-11-09-javascript-overrides.md)。
+[JavaScript 配置覆写](docs/javascript-overrides.md)。
 
 | 脚本列表 | 脚本编辑器 | 测试与差异 |
 |:---:|:---:|:---:|
