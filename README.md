@@ -247,9 +247,9 @@ cargo test --workspace
 - `crates/nyanq-core`：应用设置、配置存储、顺序保持 YAML DOM、运行时配置合成、系统代理、Mihomo REST API / 进程管理、网络探针与更新校验
 - `crates/nyanq-scripting`：QuickJS-ng 沙箱引擎、版本化脚本仓库、远程脚本下载器与合成流水线
 - `crates/nyanq-lang`：YAML / JavaScript 诊断、补全与语义校验格式化插件
-- `crates/nyanq-service`：纯 Rust 独立 Windows Helper 服务（`nyanq-service.exe`，零外部运行库依赖）
-- `crates/nyanq-migrate`：0.2.x 到 0.3.x 的安装期数据/配置迁移器（`nyanq-migrate.exe`）
-- `crates/nyanq-app`：基于 GPUI Kit 的桌面主程序、8 个功能页、全窗口编辑器与系统托盘
+- `apps/nyanq-service`：纯 Rust 独立 Windows Helper 服务（`nyanq-service.exe`，零外部运行库依赖）
+- `apps/nyanq-migrate`：0.2.x 到 0.3.x 的安装期数据/配置迁移器（`nyanq-migrate.exe`）
+- `apps/nyanq-app`：基于 GPUI Kit 的桌面主程序、8 个功能页、全窗口编辑器与系统托盘
 
 ## 已知限制
 

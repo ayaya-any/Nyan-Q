@@ -4,9 +4,9 @@ members = [
     "crates/nyanq-core",
     "crates/nyanq-scripting",
     "crates/nyanq-lang",
-    "crates/nyanq-service",
-    "crates/nyanq-migrate",
-    "crates/nyanq-app",
+    "apps/nyanq-service",
+    "apps/nyanq-migrate",
+    "apps/nyanq-app",
 ]
 
 [workspace.package]
