@@ -10,6 +10,8 @@ pub mod settings;
 pub mod system_proxy;
 pub mod types;
 pub mod update_checker;
+#[cfg(windows)]
+mod windows_startup;
 pub mod yaml_doc;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

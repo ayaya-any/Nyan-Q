@@ -108,58 +108,11 @@ impl SettingsStore {
     pub fn apply_launch_at_login(enabled: bool) -> Result<(), String> {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-            use windows_sys::Win32::System::Registry::{
-                HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegDeleteValueW,
-                RegOpenKeyExW, RegSetValueExW,
-            };
-
-            let command = if enabled {
-                let path =
-                    std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-                Some(wide(&format!("\"{}\" --autostart", path.to_string_lossy())))
-            } else {
-                None
-            };
-            let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-            let mut hkey: HKEY = std::ptr::null_mut();
-            let rc = unsafe {
-                RegOpenKeyExW(
-                    HKEY_CURRENT_USER,
-                    subkey.as_ptr(),
-                    0,
-                    KEY_SET_VALUE,
-                    &mut hkey,
-                )
-            };
-            if rc == ERROR_FILE_NOT_FOUND && !enabled {
-                return Ok(());
-            }
-            if rc != ERROR_SUCCESS {
-                return Err(format!("无法打开开机启动注册表项（错误码 {rc}）"));
-            }
-
-            let name = wide(crate::paths::APP_NAME);
-            let result = if let Some(cmd_w) = command {
-                let byte_len = (cmd_w.len() * 2) as u32;
-                unsafe {
-                    RegSetValueExW(
-                        hkey,
-                        name.as_ptr(),
-                        0,
-                        REG_SZ,
-                        cmd_w.as_ptr().cast(),
-                        byte_len,
-                    )
-                }
-            } else {
-                unsafe { RegDeleteValueW(hkey, name.as_ptr()) }
-            };
-
-            unsafe {
-                RegCloseKey(hkey);
-            }
-            launch_registry_result(enabled, result)
+            let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+            crate::windows_startup::reconcile(&exe, Some(enabled)).map_err(|e| {
+                let action = if enabled { "启用" } else { "关闭" };
+                format!("{action}开机启动失败：{e}")
+            })
         }
 
         #[cfg(not(windows))]
@@ -201,24 +154,6 @@ impl SettingsStore {
             false
         }
     }
-}
-
-#[cfg(windows)]
-fn launch_registry_result(enabled: bool, result: u32) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-
-    if result == ERROR_SUCCESS || (!enabled && result == ERROR_FILE_NOT_FOUND) {
-        return Ok(());
-    }
-    let action = if enabled { "启用" } else { "关闭" };
-    Err(format!("{action}开机启动失败（错误码 {result}）"))
-}
-
-#[cfg(windows)]
-fn wide(s: &str) -> Vec<u16> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
 pub fn normalize_mode(raw: &str) -> String {
@@ -323,22 +258,5 @@ mod tests {
         });
         assert!(settings.auto_launch);
         assert_eq!(error.as_deref(), Some("无法更新注册表"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn removing_launch_at_login_tolerates_an_absent_value_and_reports_access_denied() {
-        use windows_sys::Win32::Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS,
-        };
-
-        assert!(launch_registry_result(false, ERROR_SUCCESS).is_ok());
-        assert!(launch_registry_result(false, ERROR_FILE_NOT_FOUND).is_ok());
-        assert!(
-            launch_registry_result(false, ERROR_ACCESS_DENIED)
-                .unwrap_err()
-                .contains("关闭开机启动失败")
-        );
-        assert!(launch_registry_result(true, ERROR_FILE_NOT_FOUND).is_err());
     }
 }

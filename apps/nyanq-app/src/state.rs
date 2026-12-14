@@ -199,11 +199,12 @@ fn stop_active_core(
     proxy: &SystemProxy,
     runtime: &tokio::runtime::Runtime,
     api: &MihomoApi,
+    keep_proxy: bool,
 ) -> Result<(), StopFailure> {
     stop_with_proxy(
-        proxy.applied_port().is_some(),
+        !keep_proxy && proxy.applied_port().is_some(),
         || {
-            if proxy.applied_by_us() {
+            if !keep_proxy && proxy.applied_by_us() {
                 proxy.disable()?;
             }
             Ok(())
@@ -362,6 +363,7 @@ pub struct AppState {
     pub groups: Vec<ProxyGroup>,
     pub selected_group: Option<String>,
     pub testing_group: bool,
+    pending_delay_tests: HashSet<String>,
     // Row revisions are independent of traffic totals and other app updates.
     connections: ConnectionsSnapshot,
     connections_revision: u64,
@@ -394,6 +396,8 @@ pub struct AppState {
     incoming_traffic: Arc<Mutex<Vec<TrafficSample>>>,
 
     last_probe_at: Option<Instant>,
+    site_probe: Option<NetworkProbe>,
+    site_probe_generation: u64,
     pending_probe_refresh: bool,
     last_sub_attempt: HashMap<String, Instant>,
     pending_script_rollback: HashMap<String, ScriptRollback>,
@@ -401,6 +405,7 @@ pub struct AppState {
     active_core_api: Option<MihomoApi>,
     pending_core_update: PendingCoreUpdate,
     pending_tun_request: Option<PendingTunRequest>,
+    switching_to_system_proxy: bool,
     shutting_down: bool,
 
     _tasks: Vec<Task<()>>,
@@ -469,6 +474,7 @@ impl AppState {
             groups: Vec::new(),
             selected_group: None,
             testing_group: false,
+            pending_delay_tests: HashSet::new(),
             connections: ConnectionsSnapshot::default(),
             connections_revision: 0,
             rules: Vec::new(),
@@ -494,6 +500,8 @@ impl AppState {
             incoming_exit,
             incoming_traffic,
             last_probe_at: None,
+            site_probe: None,
+            site_probe_generation: 0,
             pending_probe_refresh: false,
             last_sub_attempt: HashMap::new(),
             pending_script_rollback: HashMap::new(),
@@ -501,6 +509,7 @@ impl AppState {
             active_core_api: None,
             pending_core_update: PendingCoreUpdate::default(),
             pending_tun_request: None,
+            switching_to_system_proxy: false,
             shutting_down: false,
             _tasks: Vec::new(),
         };
@@ -551,8 +560,19 @@ impl AppState {
     }
 
     pub fn tray_status(&self) -> TrayStatus {
+        // The regular core takes over the same Windows proxy from the TUN core.
+        // Keep showing the selected mode while the listener is being replaced.
+        let switching = self.switching_to_system_proxy
+            && !self.settings.tun_enabled
+            && self.settings.system_proxy_enabled
+            && !self.shutting_down
+            && self.core_state != CoreState::Failed;
         TrayStatus::from_state(
-            self.core_state,
+            if switching {
+                CoreState::Running
+            } else {
+                self.core_state
+            },
             self.settings.tun_enabled,
             self.settings.system_proxy_enabled,
             &self.settings.mode,
@@ -673,6 +693,13 @@ impl AppState {
         self.prepare_tun_helper(true, ensure_helper, cx);
     }
 
+    fn begin_core_lifecycle(&mut self) -> CoreRequest {
+        // Cancelled probes cannot clear these flags in their stale callbacks.
+        self.pending_delay_tests.clear();
+        self.testing_group = false;
+        self.core_operations.begin_lifecycle()
+    }
+
     pub fn start_core(&mut self, cx: &mut Context<Self>) {
         if self.shutting_down {
             return;
@@ -696,10 +723,12 @@ impl AppState {
         if self.profiles.load_error().is_some()
             && let Err(error) = self.profiles.load()
         {
+            self.cancel_proxy_handoff(cx);
             self.emit_notify(LogLevel::Error, error, cx);
             return;
         }
         let Some(active) = self.profiles.active_profile().cloned() else {
+            self.cancel_proxy_handoff(cx);
             self.emit_notify(
                 LogLevel::Warning,
                 "请先在「配置」页导入 Clash / Mihomo 订阅或本地 YAML 文件",
@@ -710,6 +739,7 @@ impl AppState {
 
         let Some(core_path) = AppPaths::resolve_core_path(&self.settings.core_path) else {
             self.core_state = CoreState::Failed;
+            self.cancel_proxy_handoff(cx);
             self.emit_notify(
                 LogLevel::Error,
                 "未找到 mihomo.exe，请在「设置 → 内核」中指定路径",
@@ -723,6 +753,7 @@ impl AppState {
             Ok(c) => c,
             Err(e) => {
                 self.core_state = CoreState::Failed;
+                self.cancel_proxy_handoff(cx);
                 self.emit_notify(LogLevel::Error, e, cx);
                 cx.notify();
                 return;
@@ -738,7 +769,7 @@ impl AppState {
         cx.notify();
 
         let operations = self.core_operations.clone();
-        let request = operations.begin_lifecycle();
+        let request = self.begin_core_lifecycle();
         self.pending_core_update = PendingCoreUpdate::default();
         let config = self.core_config(active, raw_yaml);
         let data_dir = AppPaths::data_dir();
@@ -796,6 +827,7 @@ impl AppState {
                     }
                     Err((err, failing_sid)) => {
                         state.core_state = CoreState::Failed;
+                        state.cancel_proxy_handoff(cx);
                         if let Some(sid) = failing_sid {
                             state.try_auto_rollback_script(&sid);
                         }
@@ -889,6 +921,7 @@ impl AppState {
                     return;
                 }
                 state.core_state = CoreState::Failed;
+                state.cancel_proxy_handoff(cx);
                 let message = if exited {
                     "Mihomo 内核在控制器就绪前退出，请检查日志"
                 } else {
@@ -901,7 +934,20 @@ impl AppState {
         .detach();
     }
 
+    fn cancel_proxy_handoff(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.switching_to_system_proxy) {
+            return;
+        }
+        if self.system_proxy.applied_by_us()
+            && let Err(error) = self.system_proxy.disable()
+        {
+            self.emit_notify(LogLevel::Warning, error, cx);
+        }
+        cx.notify();
+    }
+
     fn on_core_ready(&mut self, version: String, ready: CoreReady, cx: &mut Context<Self>) {
+        self.invalidate_site_probe();
         self.core_state = CoreState::Running;
         self.active_core_api = Some(ready.api);
         self.core_version = version.clone();
@@ -915,12 +961,15 @@ impl AppState {
 
         if ready.restore_proxy
             && self.settings.system_proxy_enabled
+            && self.system_proxy.applied_port() != Some(ready.mixed_port)
             && let Err(e) = self.system_proxy.enable(ready.mixed_port)
         {
+            self.cancel_proxy_handoff(cx);
             self.settings.system_proxy_enabled = false;
             let _ = SettingsStore::default_store().save(&self.settings);
             self.emit_notify(LogLevel::Warning, format!("开启系统代理失败：{e}"), cx);
         }
+        self.switching_to_system_proxy = false;
 
         self.start_traffic_stream();
         self.refresh_api_snapshot(cx);
@@ -969,7 +1018,10 @@ impl AppState {
             return;
         }
         let operations = self.core_operations.clone();
-        let request = operations.begin_lifecycle();
+        let request = self.begin_core_lifecycle();
+        if !restart_after {
+            self.cancel_proxy_handoff(cx);
+        }
         if self.core_state == CoreState::Stopped {
             if let Some(pending) = &mut self.pending_tun_request {
                 pending.start_core = restart_after;
@@ -989,6 +1041,7 @@ impl AppState {
 
         let process = self.process.clone();
         let proxy = self.system_proxy.clone();
+        let keep_proxy = self.switching_to_system_proxy;
         let rt = self.rt.clone();
         let api = self.api();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
@@ -996,7 +1049,7 @@ impl AppState {
                 .background_spawn(async move {
                     operations.with_session(request, |session| {
                         let api = session.as_ref().map(CoreSession::api).unwrap_or(api);
-                        let outcome = stop_active_core(&process, &proxy, &rt, &api);
+                        let outcome = stop_active_core(&process, &proxy, &rt, &api, keep_proxy);
                         if outcome.is_ok() {
                             *session = None;
                         }
@@ -1013,6 +1066,16 @@ impl AppState {
                     return;
                 }
                 if let Err(failure) = outcome {
+                    if state.switching_to_system_proxy
+                        && failure.outcome == Some(CoreStopOutcome::StillRunning)
+                    {
+                        // The privileged instance never stopped, so TUN is still active.
+                        state.switching_to_system_proxy = false;
+                        state.settings.tun_enabled = true;
+                        let _ = SettingsStore::default_store().save(&state.settings);
+                    } else {
+                        state.cancel_proxy_handoff(cx);
+                    }
                     if failure.proxy_lost && state.settings.system_proxy_enabled {
                         state.settings.system_proxy_enabled = false;
                         let _ = SettingsStore::default_store().save(&state.settings);
@@ -1210,6 +1273,7 @@ impl AppState {
                 state.pending_core_update = PendingCoreUpdate::default();
                 match reload {
                     Some(Ok(warnings)) => {
+                        state.invalidate_site_probe();
                         for w in warnings {
                             state.append_log(LogLevel::Warning, w);
                         }
@@ -1232,7 +1296,12 @@ impl AppState {
                     None => {}
                 }
                 match mode {
-                    Some(Ok(())) if state.window_visible => state.refresh_network_probes(cx),
+                    Some(Ok(())) => {
+                        state.invalidate_site_probe();
+                        if state.window_visible {
+                            state.refresh_network_probes(cx);
+                        }
+                    }
                     Some(Err(error)) => state.emit_notify(LogLevel::Error, error, cx),
                     _ => {}
                 }
@@ -1291,6 +1360,9 @@ impl AppState {
             return;
         }
         self.settings.system_proxy_enabled = enabled;
+        if !enabled {
+            self.cancel_proxy_handoff(cx);
+        }
         if self.demo {
             cx.notify();
             return;
@@ -1426,6 +1498,12 @@ impl AppState {
     fn apply_tun_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.tun_enabled = enabled;
         if !self.demo {
+            if !enabled
+                && self.settings.system_proxy_enabled
+                && matches!(self.core_state, CoreState::Starting | CoreState::Running)
+            {
+                self.switching_to_system_proxy = true;
+            }
             let _ = SettingsStore::default_store().save(&self.settings);
             if !enabled {
                 self.append_log(LogLevel::Info, "已关闭 TUN 模式，正在切回普通权限内核…");
@@ -1502,7 +1580,10 @@ impl AppState {
         }
         self.settings = next;
 
-        if !self.demo
+        if tun_toggled && !desired_tun {
+            // The TUN restart also applies any other pending settings.
+            self.set_tun_enabled(false, cx);
+        } else if !self.demo
             && needs_restart
             && matches!(self.core_state, CoreState::Starting | CoreState::Running)
         {
@@ -1510,7 +1591,7 @@ impl AppState {
         } else if needs_reload {
             self.schedule_config_reload(cx);
         }
-        if tun_toggled {
+        if tun_toggled && desired_tun {
             self.set_tun_enabled(desired_tun, cx);
         }
         cx.notify();
@@ -1539,6 +1620,7 @@ impl AppState {
             if let Err(e) = res {
                 let _ = this.update(cx, |s, cx| s.emit_notify(LogLevel::Error, e, cx));
             } else {
+                let _ = this.update(cx, |s, _| s.invalidate_site_probe());
                 cx.background_executor()
                     .timer(Duration::from_millis(1000))
                     .await;
@@ -1583,47 +1665,10 @@ impl AppState {
             return;
         }
 
-        if self.core_state != CoreState::Running {
+        if self.core_state != CoreState::Running || self.testing_group {
             return;
         }
-        self.testing_group = true;
-        cx.notify();
-
-        let api = self.api();
-        let rt = self.rt.clone();
-        let test_url = self.settings.delay_test_url.clone();
-        cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let results = cx
-                .background_spawn(async move {
-                    rt.block_on(async {
-                        let futs = nodes.into_iter().map(|node| {
-                            let api = api.clone();
-                            let url = test_url.clone();
-                            async move {
-                                let d = api.test_delay(&node, &url).await;
-                                (node, d)
-                            }
-                        });
-                        futures_util::future::join_all(futs).await
-                    })
-                })
-                .await;
-
-            let _ = this.update(cx, |state, cx| {
-                state.testing_group = false;
-                for (node_name, delay) in results {
-                    for g in &mut state.groups {
-                        for n in &mut g.nodes {
-                            if n.name == node_name {
-                                n.delay = delay;
-                            }
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        self.measure_node_delays(nodes, true, cx);
     }
 
     pub fn test_single_node_delay(&mut self, node_name: String, cx: &mut Context<Self>) {
@@ -1645,22 +1690,56 @@ impl AppState {
         if self.core_state != CoreState::Running {
             return;
         }
+        self.measure_node_delays(vec![node_name], false, cx);
+    }
+
+    fn measure_node_delays(&mut self, mut nodes: Vec<String>, group: bool, cx: &mut Context<Self>) {
+        nodes.retain(|name| !name.is_empty() && self.pending_delay_tests.insert(name.clone()));
+        if nodes.is_empty() {
+            return;
+        }
+        if group {
+            self.testing_group = true;
+            cx.notify();
+        }
+        let operations = self.core_operations.clone();
+        let request = operations.current_lifecycle();
         let api = self.api();
         let rt = self.rt.clone();
         let test_url = self.settings.delay_test_url.clone();
         cx.spawn(async move |this, cx: &mut AsyncApp| {
-            let delay = cx
-                .background_spawn({
-                    let node = node_name.clone();
-                    async move { rt.block_on(api.test_delay(&node, &test_url)) }
+            let results = cx
+                .background_spawn(async move {
+                    let tests = nodes.into_iter().map(|node| {
+                        let api = &api;
+                        let url = &test_url;
+                        async move {
+                            let delay = api.test_delay(&node, url).await;
+                            (node, delay)
+                        }
+                    });
+                    rt.block_on(
+                        operations.until_lifecycle_changes(
+                            request,
+                            futures_util::future::join_all(tests),
+                        ),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |state, cx| {
-                for g in &mut state.groups {
-                    for n in &mut g.nodes {
-                        if n.name == node_name {
-                            n.delay = delay;
-                        }
+                if !state.core_operations.is_current_lifecycle(request) {
+                    return;
+                }
+                if group {
+                    state.testing_group = false;
+                }
+                let results: HashMap<_, _> = results.unwrap_or_default().into_iter().collect();
+                state
+                    .pending_delay_tests
+                    .retain(|name| !results.contains_key(name));
+                for node in state.groups.iter_mut().flat_map(|g| &mut g.nodes) {
+                    if let Some(delay) = results.get(&node.name) {
+                        node.delay = *delay;
                     }
                 }
                 cx.notify();
@@ -2345,21 +2424,50 @@ impl AppState {
         .detach();
     }
 
+    fn invalidate_site_probe(&mut self) {
+        self.site_probe = None;
+        self.site_probe_generation = self.site_probe_generation.wrapping_add(1);
+        self.pending_probe_refresh = true;
+    }
+
     pub fn refresh_site_latencies(&mut self, cx: &mut Context<Self>) {
         if self.demo || self.core_state != CoreState::Running {
             return;
         }
+        let port = Some(self.core_mixed_port());
+        let probe = match &self.site_probe {
+            Some(probe) if probe.proxy_port() == port => probe.clone(),
+            _ => match NetworkProbe::new(port) {
+                Ok(probe) => {
+                    self.site_probe = Some(probe.clone());
+                    probe
+                }
+                Err(error) => {
+                    self.site_latencies = initial_site_latencies();
+                    self.emit_notify(LogLevel::Warning, error, cx);
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        self.pending_probe_refresh = false;
+        self.site_probe_generation = self.site_probe_generation.wrapping_add(1);
+        let generation = self.site_probe_generation;
         for s in &mut self.site_latencies {
             s.probing = true;
         }
         cx.notify();
         let rt = self.rt.clone();
-        let port = Some(self.core_mixed_port());
         cx.spawn(async move |this, cx: &mut AsyncApp| {
             let results = cx
-                .background_spawn(async move { rt.block_on(NetworkProbe::probe_all_sites(port)) })
+                .background_spawn(async move { rt.block_on(probe.probe_all_sites()) })
                 .await;
             let _ = this.update(cx, |state, cx| {
+                if state.site_probe_generation != generation
+                    || state.core_state != CoreState::Running
+                {
+                    return;
+                }
                 state.site_latencies = results;
                 state.last_probe_at = Some(Instant::now());
                 cx.notify();
@@ -2539,7 +2647,7 @@ impl AppState {
                             && state.core_state == CoreState::Running
                             && !state.process.is_running()
                         {
-                            state.core_operations.begin_lifecycle();
+                            state.begin_core_lifecycle();
                             state.stop_traffic_stream();
                             state.active_core_api = None;
                             if state.system_proxy.applied_by_us() {
@@ -2775,6 +2883,7 @@ impl AppState {
                 let _ = this.update(cx, |s, cx| {
                     if s.settings.mode != norm {
                         s.settings.mode = norm;
+                        s.invalidate_site_probe();
                         cx.notify();
                     }
                 });
@@ -2857,7 +2966,7 @@ impl AppState {
         }
         self.shutting_down = true;
         let operations = self.core_operations.clone();
-        let request = operations.begin_lifecycle();
+        let request = self.begin_core_lifecycle();
         self.stop_traffic_stream();
         let demo = self.demo;
         let process = self.process.clone();
@@ -2877,7 +2986,7 @@ impl AppState {
                             let restore_proxy = proxy.applied_port().is_some();
                             if !demo {
                                 let api = session.as_ref().map(CoreSession::api).unwrap_or(api);
-                                stop_active_core(&process, &proxy, &rt, &api).map_err(
+                                stop_active_core(&process, &proxy, &rt, &api, false).map_err(
                                     |failure| QuitError {
                                         message: failure.message,
                                         recovery: if failure.outcome
@@ -3361,6 +3470,111 @@ mod core_state_tests {
     use super::*;
     use crate::test_support::TestDataDir;
     use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn overlapping_node_and_group_tests_measure_each_node_once(cx: &mut TestAppContext) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let _directory = TestDataDir::new();
+        let app = cx.new(|cx| AppState::new(false, true, cx));
+        let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+        app.update(cx, |state, cx| {
+            let listener = state.rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+            state.settings.controller_port = listener.local_addr().unwrap().port();
+            state.rt.spawn(async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    let mut socket = BufReader::new(socket);
+                    let mut request = String::new();
+                    while !request.ends_with("\r\n\r\n") {
+                        if socket.read_line(&mut request).await.unwrap() == 0 {
+                            break;
+                        }
+                    }
+                    requests.send(request).unwrap();
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 12\r\n\r\n{\"delay\":42}").await.unwrap();
+                }
+            });
+            state.core_state = CoreState::Running;
+            state.groups.push(ProxyGroup {
+                name: "test".into(),
+                nodes: ["a", "a", "b"].into_iter().map(|name| ProxyNode {
+                    name: name.into(), ..Default::default()
+                }).collect(),
+                ..Default::default()
+            });
+            state.test_group_delays("test".into(), cx);
+            state.test_single_node_delay("a".into(), cx);
+        });
+        cx.run_until_parked();
+        app.update(cx, |state, _| {
+            assert!(!state.testing_group);
+            assert!(state.groups[0].nodes.iter().all(|node| node.delay == 42));
+        });
+        let mut paths = Vec::new();
+        while let Ok(request) = received.try_recv() {
+            paths.push(request.split('?').next().unwrap().to_owned());
+        }
+        paths.sort();
+        assert_eq!(paths, ["GET /proxies/a/delay", "GET /proxies/b/delay"]);
+    }
+
+    #[gpui_kit::test]
+    fn unexpected_core_exit_releases_pending_node_tests(cx: &mut TestAppContext) {
+        let _directory = TestDataDir::new();
+        let app = cx.new(|cx| AppState::new(false, true, cx));
+        app.update(cx, |state, _| {
+            state.core_state = CoreState::Running;
+            state.testing_group = true;
+            state.pending_delay_tests.insert("a".into());
+            *state.incoming_exit.lock().unwrap() = Some(ProcessExitReason::Crashed("test".into()));
+        });
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        app.update(cx, |state, _| {
+            assert_eq!(state.core_state, CoreState::Failed);
+            assert!(!state.testing_group);
+            assert!(state.pending_delay_tests.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn disabling_tun_keeps_the_selected_proxy_mode_during_restart(cx: &mut TestAppContext) {
+        let _directory = TestDataDir::new();
+        let app = cx.new(|cx| AppState::new(false, true, cx));
+        app.update(cx, |state, cx| {
+            state.core_state = CoreState::Running;
+            state.settings.tun_enabled = true;
+            state.settings.system_proxy_enabled = true;
+            assert_eq!(state.tray_status(), TrayStatus::Tun);
+            state.set_tun_enabled(false, cx);
+            assert_eq!(state.core_state, CoreState::Stopping);
+            assert!(SettingsStore::default_store().load().system_proxy_enabled);
+            assert_eq!(state.tray_status(), TrayStatus::Rule);
+            state.settings.mode = "global".into();
+            state.core_state = CoreState::Stopped;
+            assert_eq!(state.tray_status(), TrayStatus::Global);
+            state.settings.mode = "direct".into();
+            state.core_state = CoreState::Starting;
+            assert_eq!(state.tray_status(), TrayStatus::Direct);
+            state.core_state = CoreState::Failed;
+            assert_eq!(state.tray_status(), TrayStatus::Default);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn stopping_during_tun_handoff_cancels_proxy_status(cx: &mut TestAppContext) {
+        let _directory = TestDataDir::new();
+        let app = cx.new(|cx| AppState::new(false, true, cx));
+        app.update(cx, |state, cx| {
+            state.core_state = CoreState::Running;
+            state.settings.tun_enabled = true;
+            state.settings.system_proxy_enabled = true;
+            state.set_tun_enabled(false, cx);
+            assert_eq!(state.tray_status(), TrayStatus::Rule);
+            state.stop_core(false, cx);
+            assert_eq!(state.tray_status(), TrayStatus::Default);
+        });
+    }
 
     #[test]
     fn failed_stop_restores_proxy_at_the_live_port_after_releasing_it() {

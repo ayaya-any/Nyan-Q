@@ -38,7 +38,7 @@ QuickJS-ng 以静态库形式通过 `rquickjs` 编译链接进 Nyan-Q。脚本�
 
 ## Nyan Setup
 
-- 版本：v0.1.5（`nyan-setup.exe`，由 `scripts/fetch-deps.ps1` 下载并校验）。
+- 版本：v0.1.5（提交 `604939cdee381d873e7d25ee88c72c4e6385aa50`）。由 `scripts/fetch-deps.ps1` 校验源码并应用 `scripts/installer/` 中的安装、卸载及解包校验补丁，随后由 `scripts/package.ps1` 编译。
 - 用途：构建 Windows 安装包的自解压安装器生成器。
 - 授权：MIT License。
 - 许可证：`licenses/Nyan-Setup-LICENSE.txt`。
@@ -67,7 +67,7 @@ Nyan Setup 本身不随应用运行；其生成的安装器 Stub 使用静态 CR
 
 `tools/` 和 `third_party/` 不随源码提交。打包脚本按
 `scripts/fetch-deps.ps1` 中的固定版本从官方来源下载 Mihomo 和 Wintun（及安装包模式下的
-Nyan Setup 与 `vc_redist.x64.exe`），并按 SHA-256 校验。
+Nyan Setup 源码与 `vc_redist.x64.exe`），并按 SHA-256 校验。
 
 本文件不构成法律意见。分发二进制包前，请根据实际分发方式重新审阅所有
 许可证的要求，并确保相应的源代码获取方式与许可证文本随包提供。

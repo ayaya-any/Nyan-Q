@@ -12,6 +12,8 @@
 [CmdletBinding()]
 param(
     [string]$TargetDir = "",
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')]
+    [string]$OutputSubdirectory,
     [switch]$SkipTests,
     [switch]$SkipInstallerVerify,
     [switch]$Installer
@@ -21,6 +23,9 @@ $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DistRoot = Join-Path $Root "dist"
+if ($OutputSubdirectory) {
+    $DistRoot = Join-Path $DistRoot $OutputSubdirectory
+}
 $OutDir = Join-Path $DistRoot "Nyan-Q"
 
 $cargoToml = Get-Content -LiteralPath (Join-Path $Root "Cargo.toml") -Raw
@@ -47,10 +52,20 @@ $env:CARGO_TARGET_DIR = $TargetDir
 
 & (Join-Path $PSScriptRoot "fetch-deps.ps1") -Installer:$Installer
 
-function Resolve-NyanSetup {
-    $candidate = Join-Path $Root "tools\nyan-setup\nyan-setup.exe"
-    if (Test-Path -LiteralPath $candidate) { return $candidate }
-    throw "nyan-setup.exe not found. Run scripts\fetch-deps.ps1 -Installer."
+function Build-NyanSetup {
+    # Run in the source directory so Cargo picks up Nyan Setup's static CRT config.
+    $setupTarget = Join-Path $TargetDir "nyan-setup"
+    Push-Location (Join-Path $Root "tools\nyan-setup\source\nyan-setup")
+    try {
+        if (-not $SkipTests) {
+            & cargo test --locked --target-dir $setupTarget nyanq_registration_tests -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw "Nyan-Q installer registration tests failed." }
+        }
+        & cargo build --locked --release --target-dir $setupTarget
+        if ($LASTEXITCODE -ne 0) { throw "Failed to build Nyan Setup." }
+    } finally {
+        Pop-Location
+    }
 }
 
 Push-Location $Root
@@ -135,7 +150,8 @@ Write-Host "  $ZipPath ($sizeMb MB)"
 if ($Installer) {
     Write-Host ""
     Write-Host "== Nyan-Q / installer ==" -ForegroundColor Cyan
-    $NyanSetup = Resolve-NyanSetup
+    Build-NyanSetup
+    $NyanSetup = Join-Path $TargetDir "nyan-setup\release\nyan-setup.exe"
     $VCRedist = Join-Path $Root "third_party\vcredist\vc_redist.x64.exe"
     if (-not (Test-Path -LiteralPath $VCRedist)) {
         throw "VC++ redistributable not found: $VCRedist"

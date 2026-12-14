@@ -252,6 +252,11 @@ impl MihomoProcess {
             .map_err(|e| format!("无法启动 Mihomo 内核（{}）：{e}", core_path.display()))?;
 
         let pid = child.id();
+        #[cfg(windows)]
+        let exit_handle = {
+            use std::os::windows::io::AsHandle;
+            child.as_handle().try_clone_to_owned().ok()
+        };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -295,6 +300,13 @@ impl MihomoProcess {
         std::thread::Builder::new()
             .name("mihomo-exit-watcher".into())
             .spawn(move || {
+                // Wait outside the mutex so stop_and_confirm can take the child.
+                #[cfg(windows)]
+                if let Some(handle) = exit_handle {
+                    use std::os::windows::io::AsRawHandle;
+                    use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+                    unsafe { WaitForSingleObject(handle.as_raw_handle(), INFINITE) };
+                }
                 loop {
                     {
                         let Some(inner) = inner.upgrade() else {
@@ -324,6 +336,8 @@ impl MihomoProcess {
                             Err(_) => break,
                         }
                     }
+                    // Fallback if the OS handle could not be duplicated or waited on.
+                    std::thread::sleep(Duration::from_millis(100));
                 }
             })
             .ok();

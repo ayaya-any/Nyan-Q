@@ -1,0 +1,119 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index d2cf4d6..8cf6b21 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -8,4 +8,5 @@ authors = ["Nyan Setup Team"]
+
+ [dependencies]
++winreg = "0.56"
+ lzma-rust = "0.1.7"
+ crc32fast = "1.4"
+@@ -49,2 +50,4 @@ codegen-units = 1
+ panic = "abort"
+ strip = true
++
++[workspace]
+diff --git a/Cargo.lock b/Cargo.lock
+index f4fef26..e7b4728 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -54,4 +54,5 @@ dependencies = [
+  "serde_json",
+  "windows",
++ "winreg",
+ ]
+
+@@ -190,4 +191,10 @@ dependencies = [
+ ]
+
++[[package]]
++name = "windows-link"
++version = "0.2.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
++
+ [[package]]
+ name = "windows-result"
+@@ -209,4 +216,13 @@ dependencies = [
+ ]
+
++[[package]]
++name = "windows-sys"
++version = "0.61.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
++dependencies = [
++ "windows-link",
++]
++
+ [[package]]
+ name = "windows-targets"
+@@ -273,4 +289,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
++[[package]]
++name = "winreg"
++version = "0.56.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
++dependencies = [
++ "cfg-if",
++ "windows-sys",
++]
++
+ [[package]]
+ name = "zmij"
+diff --git a/src/main.rs b/src/main.rs
+index 9978a79..88fa17a 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -8,4 +8,8 @@ pub mod icon;
+ pub mod package;
+ pub mod win32_ops;
++mod nyanq_registration;
++mod windows_startup;
++#[cfg(test)]
++mod nyanq_registration_tests;
+
+ use crate::cli::{attach_parent_console, handle_cli_subcommands};
+@@ -228,9 +232,12 @@ fn main() {
+                 std::process::exit(1);
+             };
++            // Archive verification must never run migration, VC setup or service operations.
++            let mut manifest = manifest;
++            manifest.config.prerequisites.clear();
+             match extract_package_files_with_context(
+                 &current_exe,
+                 &manifest,
+                 Path::new(target_dir),
+-                true,
++                false,
+                 None,
+                 Some(footer),
+diff --git a/src/win32_ops/registry_clean.rs b/src/win32_ops/registry_clean.rs
+index bd5aca7..c497f8a 100644
+--- a/src/win32_ops/registry_clean.rs
++++ b/src/win32_ops/registry_clean.rs
+@@ -857,4 +857,7 @@ pub fn clean_all_application_registry_residue(receipt: &UninstallReceipt) -> Vec
+
+     // 1. Uninstall registry keys (HKCU & HKLM, 64-bit & 32-bit views)
++    if app_id == crate::nyanq_registration::ID && !install_dir_norm.is_empty() {
++        logs.extend(crate::nyanq_registration::reconcile(Path::new(&receipt.install_dir), true));
++    }
+     let mut targets = Vec::new();
+     if !app_id.is_empty() {
+diff --git a/src/win32_ops/uninstall.rs b/src/win32_ops/uninstall.rs
+index 53095bb..413d954 100644
+--- a/src/win32_ops/uninstall.rs
++++ b/src/win32_ops/uninstall.rs
+@@ -92,4 +92,10 @@ pub fn register_uninstall_entry(entry: &UninstallEntry<'_>) -> Result<(), String
+     }
+
++    if entry.app_id == crate::nyanq_registration::ID {
++        let warnings = crate::nyanq_registration::reconcile(entry.install_dir, false);
++        if !warnings.is_empty() {
++            return Err(warnings.join("；"));
++        }
++    }
+     Ok(())
+ }

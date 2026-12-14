@@ -34,6 +34,7 @@
 环境：
 
 - Windows 10 / 11 x64
+- Git（构建安装包时用于应用 Nyan Setup 补丁）
 - Rust 工具链（`stable`，`x86_64-pc-windows-msvc`）
 - Visual Studio Build Tools / MSVC 链接器
 
@@ -59,7 +60,8 @@ target\release\nyanq-migrate.exe
 ```
 
 打包脚本会自动从官方来源下载固定版本的 Mihomo 和 Wintun，制作安装包时还会下载
-Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通过 `rquickjs`）、
+Nyan Setup 源码和 VC++ x64 运行库（均经 SHA-256 校验）。构建脚本会应用
+`scripts/installer/` 中的注册表清理补丁并编译安装器。QuickJS-ng（通过 `rquickjs`）、
 顺序保持 YAML 解析器（`saphyr-parser`）与编辑器语言插件均为 Cargo 管理的纯 Rust/静态编译依赖，
 不依赖 Node.js、Python、Qt 或任何外部 LSP 进程。
 `tools/`、`third_party/` 和 `.cache/deps/` 仅作为本地生成目录，不提交到仓库。
@@ -81,6 +83,7 @@ Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通�
 - `dist\Nyan-Q-0.3.0-win64-setup.exe`
 - 默认安装到 `%LOCALAPPDATA%\Programs\Nyan-Q`
 - 安装前检测并安装所需的 MSVC x64 运行库
+- 注册新版本后清理同目录或已失效的旧版卸载记录，保留其他目录中仍可运行的独立副本
 - 卸载默认保留 `%LOCALAPPDATA%\Nyan-Q` 中的配置和订阅
 
 安装包由 `nyan-setup.exe pack` 生成，可用以下命令无界面校验归档完整性：
@@ -132,6 +135,12 @@ Nyan Setup 和 VC++ x64 运行库（均经 SHA-256 校验）。QuickJS-ng（通�
 | 全局模式 | 湛蓝 · 温柔微笑 | 内核运行中，开启系统代理（未开启 TUN）且处于全局模式 |
 | 直连模式 | 青蓝 · 半垂眼冷静 | 内核运行中，开启系统代理（未开启 TUN）且处于直连模式 |
 | TUN 模式 | 紫罗兰 · 星芒瞳小圆嘴 | 内核运行中且已开启 TUN（优先级高于系统代理模式） |
+
+同时开启系统代理和 TUN 时，关闭 TUN 会直接显示当前代理模式的图标。内核切换期间
+Windows 代理保持启用，连接可能短暂中断。如果普通权限内核启动失败，应用会恢复接管前的代理设置。
+
+仪表盘通过本地混合端口发送 HTTP HEAD 请求，重复探测同一线路时可复用连接。
+节点延时取自 Mihomo 的 `/delay` 接口。单节点测速和分组测速会合并正在进行的同名节点请求。
 
 ## TUN 与 Helper 服务
 

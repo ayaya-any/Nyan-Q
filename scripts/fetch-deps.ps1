@@ -55,8 +55,9 @@ $WintunZipSha256 = "07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24
 $WintunDllSha256 = "E5DA8447DC2C320EDC0FC52FA01885C103DE8C118481F683643CACC3220DAFCE"
 
 $NyanSetupVersion = "0.1.5"
-$NyanSetupUrl = "https://github.com/ayaya-any/Nyan-setup/releases/download/v$NyanSetupVersion/nyan-setup.exe"
-$NyanSetupSha256 = "1E1FE061D84627F32200B52D9D37D01AE6F3CDC1A0B14AE1E0486186A77BD7D6"
+$NyanSetupCommit = "604939cdee381d873e7d25ee88c72c4e6385aa50"
+$NyanSetupUrl = "https://codeload.github.com/ayaya-any/Nyan-setup/zip/$NyanSetupCommit"
+$NyanSetupSha256 = "7C9575859274C670D3147A4D9BBB56BB6F007A00335F6387A4A6C5C852601002"
 
 $VCRedistUrl = "https://download.visualstudio.microsoft.com/download/pr/990c720a-46ce-4dc7-87b9-c2eb615d34b9/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe"
 $VCRedistSha256 = "CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B"
@@ -138,7 +139,7 @@ function Reset-ToolDirectory([string]$Directory)
 {
     $target = [System.IO.Path]::GetFullPath($Directory)
     $allowed = @(
-        (Join-Path $ToolsDir "nyan-setup")
+        (Join-Path $ToolsDir "nyan-setup\source")
     )
     if ($target -notin $allowed) {
         throw "Refusing to clean an unexpected dependency directory: $target"
@@ -214,22 +215,29 @@ function Install-VCRedist
 
 function Install-NyanSetup
 {
-    $directory = Join-Path $ToolsDir "nyan-setup"
-    $executable = Join-Path $directory "nyan-setup.exe"
-    if (-not $Force -and (Test-Sha256 $executable $NyanSetupSha256)) {
-        Write-Host "  Nyan Setup $NyanSetupVersion (cached)"
-        return
-    }
-
     Write-Step "Nyan Setup $NyanSetupVersion"
     $download = Get-DependencyFile -Url $NyanSetupUrl `
-        -FileName "nyan-setup-v$NyanSetupVersion.exe" -Sha256 $NyanSetupSha256
+        -FileName "nyan-setup-v$NyanSetupVersion-src.zip" -Sha256 $NyanSetupSha256
+    # Work on a pristine copy. The release stub has no install/uninstall callbacks.
+    $directory = Join-Path $ToolsDir "nyan-setup\source"
     Reset-ToolDirectory $directory
-    Copy-Item -LiteralPath $download -Destination $executable -Force
-    if (-not (Test-Sha256 $executable $NyanSetupSha256)) {
-        throw "nyan-setup.exe failed SHA256 verification after extraction."
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($download, $directory)
+    $relative = "tools/nyan-setup/source/Nyan-setup-$NyanSetupCommit"
+    Push-Location $Root
+    try {
+        & git apply "--directory=$relative" scripts/installer/nyan-setup.patch
+        if ($LASTEXITCODE -ne 0) { throw "Failed to apply Nyan-Q installer hooks." }
+        Copy-Item -LiteralPath @(
+            "scripts/installer/nyanq_registration.rs",
+            "scripts/installer/nyanq_registration_tests.rs",
+            "crates/nyanq-core/src/windows_startup.rs"
+        ) -Destination "$relative/src"
+        # Keep the working directory stable for Cargo's incremental cache.
+        Rename-Item -LiteralPath $relative -NewName "nyan-setup"
+    } finally {
+        Pop-Location
     }
-    Write-Host "  installed $executable"
 }
 
 Write-Host "Nyan-Q dependencies"

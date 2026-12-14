@@ -114,8 +114,8 @@ impl TrayController {
     ) {
         if self.current_status != status
             && let Ok(icon) = load_tray_icon(status)
+            && self.tray.set_icon(Some(icon)).is_ok()
         {
-            let _ = self.tray.set_icon(Some(icon));
             self.current_status = status;
         }
         if self.current_tooltip != tooltip {

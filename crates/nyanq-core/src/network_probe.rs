@@ -42,9 +42,25 @@ pub fn initial_site_latencies() -> Vec<SiteLatency> {
         .collect()
 }
 
-pub struct NetworkProbe;
+/// Reuse HTTP connections only while the proxy route is unchanged.
+#[derive(Clone)]
+pub struct NetworkProbe {
+    proxy_port: Option<u16>,
+    client: reqwest::Client,
+}
 
 impl NetworkProbe {
+    pub fn new(proxy_port: Option<u16>) -> Result<Self, String> {
+        Ok(Self {
+            proxy_port,
+            client: Self::build_client(proxy_port)?,
+        })
+    }
+
+    pub fn proxy_port(&self) -> Option<u16> {
+        self.proxy_port
+    }
+
     fn build_client(proxy_port: Option<u16>) -> Result<reqwest::Client, String> {
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(7))
@@ -202,7 +218,7 @@ impl NetworkProbe {
         }
     }
 
-    pub async fn probe_site(def: &SiteDefinition, proxy_port: Option<u16>) -> SiteLatency {
+    pub async fn probe_site(&self, def: &SiteDefinition) -> SiteLatency {
         let mut entry = SiteLatency {
             id: def.id.to_string(),
             name: def.name.to_string(),
@@ -214,11 +230,9 @@ impl NetworkProbe {
             updated_at: Some(Utc::now()),
         };
 
-        let Ok(client) = Self::build_client(proxy_port) else {
-            return entry;
-        };
         let started = Instant::now();
-        let resp = client
+        let resp = self
+            .client
             .head(def.url)
             .header(ACCEPT, "text/html,application/json;q=0.9,*/*;q=0.8")
             .header(CACHE_CONTROL, "no-cache")
@@ -237,11 +251,58 @@ impl NetworkProbe {
         entry
     }
 
-    pub async fn probe_all_sites(proxy_port: Option<u16>) -> Vec<SiteLatency> {
+    pub async fn probe_all_sites(&self) -> Vec<SiteLatency> {
         let mut tasks = Vec::with_capacity(SITE_DEFINITIONS.len());
         for def in SITE_DEFINITIONS {
-            tasks.push(Self::probe_site(def, proxy_port));
+            tasks.push(self.probe_site(def));
         }
         futures_util::future::join_all(tasks).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn repeated_site_checks_send_fresh_requests_over_one_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = Some(listener.local_addr().unwrap().port());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, peer) = listener.accept().await.unwrap();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    while socket.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        if line == "\r\n" {
+                            tx.send(peer).unwrap();
+                            socket
+                                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                                .await
+                                .unwrap();
+                        }
+                        line.clear();
+                    }
+                });
+            }
+        });
+        let site = SiteDefinition {
+            id: "test",
+            name: "Test",
+            short_code: "T",
+            url: "http://site.invalid/check",
+        };
+        let probe = NetworkProbe::new(port).unwrap();
+        for _ in 0..2 {
+            let result = probe.clone().probe_site(&site).await;
+            assert!(result.ok && result.delay_ms > 0);
+        }
+        server.abort();
+        assert_eq!(rx.try_recv().unwrap(), rx.try_recv().unwrap());
     }
 }
