@@ -6,6 +6,8 @@
 
 面向 Windows 的 Clash / Mihomo 桌面客户端，使用 **Rust** 与 **GPUI Kit** 构建原生 GPU 加速桌面界面，通过本机 REST API 与独立 Rust Helper 服务管理 Mihomo 内核。
 
+[下载 Windows x64 版本](https://github.com/ayaya-any/Nyan-Q/releases/latest) · [查看 v0.3.1 更新说明](docs/release-notes/v0.3.1.md)
+
 | 深色主题 | 浅色主题 |
 |:---:|:---:|
 | ![深色仪表盘](docs/screenshots/dashboard.png) | ![浅色仪表盘](docs/screenshots/dashboard-light.png) |
@@ -70,7 +72,7 @@ Nyan Setup 源码和 VC++ x64 运行库（均经 SHA-256 校验）。构建脚�
 输出：
 
 - `dist\Nyan-Q\`
-- `dist\Nyan-Q-0.3.0-win64.zip`
+- `dist\Nyan-Q-0.3.1-win64.zip`
 
 制作简体中文安装包：
 
@@ -80,16 +82,16 @@ Nyan Setup 源码和 VC++ x64 运行库（均经 SHA-256 校验）。构建脚�
 
 输出：
 
-- `dist\Nyan-Q-0.3.0-win64-setup.exe`
+- `dist\Nyan-Q-0.3.1-win64-setup.exe`
 - 默认安装到 `%LOCALAPPDATA%\Programs\Nyan-Q`
-- 安装前检测并安装所需的 MSVC x64 运行库
+- 安装时检查 `vcruntime140.dll`，缺失或版本低于 `14.44.35211.0` 时运行随包提供的 VC++ x64 安装程序
 - 注册新版本后清理同目录或已失效的旧版卸载记录，保留其他目录中仍可运行的独立副本
-- 卸载默认保留 `%LOCALAPPDATA%\Nyan-Q` 中的配置和订阅
+- 卸载时清理 Nyan-Q 的卸载信息、登录启动项和关联的启动状态，默认保留 `%LOCALAPPDATA%\Nyan-Q` 中的配置和订阅
 
-安装包由 `nyan-setup.exe pack` 生成，可用以下命令无界面校验归档完整性：
+安装包由 `nyan-setup.exe pack` 生成。以下命令只解压文件，便于校验归档，不会安装运行库、执行数据迁移或启停 Helper 服务。
 
 ```powershell
-.\dist\Nyan-Q-0.3.0-win64-setup.exe --extract-to .\dist\installer-verify
+.\dist\Nyan-Q-0.3.1-win64-setup.exe --extract-to .\dist\installer-verify
 ```
 
 ### 发布
@@ -139,8 +141,20 @@ Nyan Setup 源码和 VC++ x64 运行库（均经 SHA-256 校验）。构建脚�
 同时开启系统代理和 TUN 时，关闭 TUN 会直接显示当前代理模式的图标。内核切换期间
 Windows 代理保持启用，连接可能短暂中断。如果普通权限内核启动失败，应用会恢复接管前的代理设置。
 
-仪表盘通过本地混合端口发送 HTTP HEAD 请求，重复探测同一线路时可复用连接。
-节点延时取自 Mihomo 的 `/delay` 接口。单节点测速和分组测速会合并正在进行的同名节点请求。
+### 延时测试
+
+| 测试入口 | 如何计时 |
+| --- | --- |
+| 仪表盘常用网站 | 通过本地混合端口发送 HTTP HEAD 请求，记录收到响应所需的时间。重复测试时可复用连接，切换节点或代理模式后重新建连。 |
+| 代理页节点 | 显示 Mihomo 的 `/proxies/{name}/delay` 返回值。单节点与分组测速会合并正在进行的同名节点请求。 |
+
+首次请求可能包含建连和 TLS 握手耗时。比较不同版本时，请使用相同节点、代理模式和测试地址，并分开比较首次测试与重复测试。
+
+### 开机启动
+
+在 **设置 → 启动与行为 → 开机自动启动** 中控制登录启动。启用后，Nyan-Q 只为主程序写入
+`Nyan-Q.exe --autostart`。升级会保留任务管理器中主程序已有的禁用状态。
+如果 Windows 11 的“启动应用”中出现重复子项，参见 [登录启动项与 Helper 服务](docs/helper-service.md#登录启动项与-helper-服务)。
 
 ## TUN 与 Helper 服务
 
@@ -211,7 +225,7 @@ nyan-q.log         应用日志
 备份到 `migration-backup\<时间戳>\`，旧文件不会删除。便携包没有安装器，替换文件后需在
 应用目录手动运行一次 `nyanq-migrate.exe`；自定义数据目录可使用
 `nyanq-migrate.exe --data-dir <目录>`。迁移仅覆盖 0.2.x，更早的 `Clash-Q` 目录不会自动处理。
-详见 [0.3.0 数据迁移](docs/migration-0.3.md)。
+详见 [0.3.x 数据迁移](docs/migration-0.3.md)。
 
 便携模式：在 `Nyan-Q.exe` 同目录放置空文件 `portable.flag`，数据目录改为 `.\data`。
 也可以设置环境变量：
@@ -237,11 +251,14 @@ cargo run -p nyanq-app -- --demo --page proxies --theme light
 .\target\release\Nyan-Q.exe --smoke-test
 ```
 
-单元与 UI 集成测试：
+工作区测试包含本机回环测速、Mihomo 进程监测和隔离注册表测试。首次运行前请先下载测试所需的内核。
 
 ```powershell
-cargo test --workspace
+.\scripts\fetch-deps.ps1
+cargo test --workspace --locked
 ```
+
+`.\scripts\package.ps1 -Installer` 还会在独立进程内把注册表操作重定向到临时测试键，验证重复升级和卸载。需要创建真实托盘图标的交互测试默认跳过。
 
 ## 语言支持
 

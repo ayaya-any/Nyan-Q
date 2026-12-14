@@ -10,7 +10,7 @@ Nyan-Q 的 TUN 模式不再让整个 GUI 以管理员身份重启。首次启用
 Nyan-Q.exe（普通用户权限）
     │ 命名管道 \\.\pipe\nyanq-service
     ▼
-NyanQHelperService.exe（Windows 服务，LocalSystem）
+nyanq-service.exe（Windows 服务 NyanQHelperService，LocalSystem）
     │ 创建子进程
     ▼
 mihomo.exe（TUN 配置）
@@ -20,6 +20,21 @@ mihomo.exe（TUN 配置）
 - 后续启动：服务已注册为 `AutoStart`，GUI 直接连接服务，不再请求 UAC。
 - 服务只负责启动/停止内核，不重启 Nyan-Q。
 - 关闭 TUN 时，GUI 停止服务中的内核并切回普通权限内核；服务本身继续常驻。
+
+## 登录启动项与 Helper 服务
+
+Windows 服务管理器负责启动 `NyanQHelperService`。登录启动项只用于打开 Nyan-Q 主程序。
+关闭“开机自动启动”后，Helper 仍可在后台运行，后续手动打开 Nyan-Q 时可以继续使用 TUN。
+
+安装升级、加载已保存的启动偏好或更改该偏好时，Nyan-Q 会核对当前用户的
+`Run` 和 `RunOnce`。它按可执行文件路径识别本应用的重复启动命令，包括安装目录和
+`%ProgramData%\Nyan-Q` 下的 Helper 与 Mihomo 副本，并移除对应的
+`StartupApproved\Run` 和 `StartupApproved\Run32` 状态。其他目录中客户端使用的
+同名内核会保留。卸载还会移除主程序对应的启动状态。
+
+如果 Windows 11 的 **任务管理器 → 启动应用** 在升级后仍显示多个 Nyan-Q 子项，
+请展开该组，核对每项的文件位置和命令行。反馈时附上 Windows 版本、展开后的截图和可执行文件路径，
+并遮盖命令行中的密钥或订阅地址。仅凭同名子项无法判断是否存在多条登录启动命令。
 
 ## 安装位置
 
